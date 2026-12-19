@@ -44,10 +44,16 @@ public final class StatusPillController {
     private var visibilityToken: UInt64 = 0
     private var isTemporarilyDodged: Bool = false
     private let panelWidth: CGFloat = 368
+    /// Display chosen when the pill appeared (the one in use), kept until it hides again so the
+    /// pill never jumps between displays mid-task.
+    private var pinnedScreenFrame: NSRect?
+    /// Horizontal offset applied while the pill is being dragged.
+    private var dragOriginX: CGFloat?
 
     /// Fixed, transcription-free set of 1-word action labels permitted in the floating status pill during `.acting`.
     public nonisolated static let allowedActingLabels: Set<String> = [
-        "Opening", "Clicking", "Typing", "Scrolling", "Searching", "Reading", "Waiting", "Working", "Noted"
+        "Opening", "Clicking", "Typing", "Scrolling", "Searching", "Reading", "Waiting", "Working", "Noted",
+        PausePolicy.pausedStatusLabel
     ]
 
     /// Resolves the floating status pill title to a strict fixed-word vocabulary so spoken user transcripts
@@ -58,13 +64,20 @@ public final class StatusPillController {
         isScreenRecording: Bool,
         recordingCountdown: Int?,
         isGuideActive: Bool,
-        guideProgressLabel: String
+        guideProgressLabel: String,
+        liveStatusTarget: String = "",
+        errorLabel: String? = nil
     ) -> String {
         if let cd = recordingCountdown, cd > 0 {
             return "Recording in \(cd)…"
         }
         if isScreenRecording && phase == .sleeping {
             return "Recording"
+        }
+        // A recent failure owns the pill until it is dismissed or something new starts.
+        if let errorLabel, phase == .error || phase == .sleeping {
+            let clean = errorLabel.trimmingCharacters(in: .whitespacesAndNewlines)
+            return clean.isEmpty ? "Error" : String(clean.prefix(24))
         }
         switch phase {
         case .listening:
@@ -73,7 +86,13 @@ public final class StatusPillController {
             return "Thinking"
         case .acting:
             let live = liveStatusText.trimmingCharacters(in: .whitespacesAndNewlines)
-            return allowedActingLabels.contains(live) ? live : "Working"
+            guard allowedActingLabels.contains(live) else { return "Working" }
+            // Verb plus a known app or site ("Opening YouTube"). The target only ever comes from
+            // Benson's own table of apps and sites, never from the transcript or the screen.
+            if live == "Opening", let target = sanitizedPillTarget(liveStatusTarget) {
+                return "Opening \(target)"
+            }
+            return live
         case .confirming:
             return "Confirm action"
         case .error:
@@ -86,6 +105,140 @@ public final class StatusPillController {
         }
     }
 
+    /// Accepts only short, plain names for the pill ("YouTube", "Google Chrome", "poki.com").
+    public nonisolated static func sanitizedPillTarget(_ raw: String) -> String? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard (2...24).contains(trimmed.count),
+              trimmed.allSatisfy({ $0.isLetter || $0.isNumber || $0 == " " || $0 == "." || $0 == "-" }) else {
+            return nil
+        }
+        return trimmed
+    }
+
+    /// The known app or site a command names, resolved through the same fixed table the instant
+    /// "open X" commands use. Returns nil for anything that is not in that table.
+    public nonisolated static func knownTarget(inCommand command: String) -> String? {
+        let edgeTrim = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: ".!?,;:"))
+        var low = command.lowercased().trimmingCharacters(in: edgeTrim)
+        guard !low.isEmpty, !WakeAndSTTManager.looksLikeThirdPersonOrHypothetical(low) else { return nil }
+        for polite in ["please ", "can you ", "could you ", "would you "] where low.hasPrefix(polite) {
+            low = String(low.dropFirst(polite.count))
+            break
+        }
+        func label(_ target: SpeculativeTarget?) -> String? {
+            switch target {
+            case .app(let name): return sanitizedPillTarget(name)
+            case .url(_, let name): return sanitizedPillTarget(name)
+            case .none: return nil
+            }
+        }
+        if let lead = label(WakeAndSTTManager.extractSpeculativeTarget(from: low)) {
+            return lead
+        }
+        for prefix in VoiceLexicon.active.lexicon.endpoint.instantNavigationPrefixes where low.hasPrefix(prefix) {
+            var rest = String(low.dropFirst(prefix.count)).trimmingCharacters(in: edgeTrim)
+            for article in ["the ", "my "] where rest.hasPrefix(article) {
+                rest = String(rest.dropFirst(article.count))
+            }
+            if rest.split(separator: " ").count <= 2, let direct = label(WakeAndSTTManager.resolveSiteOrAppTarget(for: rest)) {
+                return direct
+            }
+        }
+        return nil
+    }
+
+    /// True when the compact undo chip should own the pill instead of the full orb and status bar.
+    /// An active error, user pause, confirmation, recording or guide always takes priority.
+    public nonisolated static func showsUndoChipOnly(
+        phase: JarvisPhase,
+        canUndoLastTask: Bool,
+        hasPendingConfirmation: Bool,
+        isScreenRecording: Bool,
+        recordingCountdown: Int?,
+        isGuideActive: Bool,
+        errorPillLabel: String?,
+        pausedByUserTakeover: Bool
+    ) -> Bool {
+        canUndoLastTask
+            && phase == .sleeping
+            && !hasPendingConfirmation
+            && !isScreenRecording
+            && (recordingCountdown ?? 0) == 0
+            && !isGuideActive
+            && errorPillLabel == nil
+            && !pausedByUserTakeover
+    }
+
+    /// True when any higher-priority pill content (active phase, error, user pause, confirm, undo,
+    /// recording or guide) should take the pill instead of the open-mic indicator.
+    public nonisolated static func hasBlockingPillContent(
+        phase: JarvisPhase,
+        hasPendingConfirmation: Bool,
+        isScreenRecording: Bool,
+        recordingCountdown: Int?,
+        canUndoLastTask: Bool,
+        errorPillLabel: String?,
+        pausedByUserTakeover: Bool,
+        isGuideActive: Bool
+    ) -> Bool {
+        phase == .listening
+            || phase == .thinking
+            || phase == .acting
+            || phase == .confirming
+            || phase == .error
+            || hasPendingConfirmation
+            || isScreenRecording
+            || (recordingCountdown ?? 0) > 0
+            || canUndoLastTask
+            || errorPillLabel != nil
+            || pausedByUserTakeover
+            || isGuideActive
+    }
+
+    /// The open-mic window used to be invisible: for up to a minute after each command Benson
+    /// accepts follow-ups without the wake word. A small dimmed orb with a countdown shows it,
+    /// and a click ends it.
+    public nonisolated static func showsOpenMicIndicator(
+        phase: JarvisPhase,
+        isSessionAwake: Bool,
+        isListeningEnabled: Bool,
+        isPausedForLock: Bool,
+        hasOtherPillContent: Bool
+    ) -> Bool {
+        phase == .sleeping && isSessionAwake && isListeningEnabled && !isPausedForLock && !hasOtherPillContent
+    }
+
+    /// Left edge of the pill panel for a placement on a given screen.
+    public nonisolated static func panelOriginX(
+        placement: StatusPillPlacement,
+        screenFrame: NSRect,
+        panelWidth: CGFloat,
+        margin: CGFloat = 8
+    ) -> CGFloat {
+        switch placement {
+        case .topLeft:
+            return screenFrame.minX + margin
+        case .topCenter:
+            return screenFrame.midX - panelWidth / 2.0
+        case .topRight:
+            return screenFrame.maxX - panelWidth - margin
+        }
+    }
+
+    /// Which slot a pill dropped with its center at `centerX` snaps to (thirds of the screen).
+    public nonisolated static func placement(forCenterX centerX: CGFloat, screenFrame: NSRect) -> StatusPillPlacement {
+        guard screenFrame.width > 0 else { return .topCenter }
+        let fraction = (centerX - screenFrame.minX) / screenFrame.width
+        if fraction < 1.0 / 3.0 { return .topLeft }
+        if fraction > 2.0 / 3.0 { return .topRight }
+        return .topCenter
+    }
+
+    /// The screen the user is working on: the one under the mouse, else the main one.
+    public nonisolated static func screenFrameInUse(mouseLocation: NSPoint, screenFrames: [NSRect]) -> NSRect? {
+        screenFrames.first(where: { $0.contains(mouseLocation) }) ?? screenFrames.first
+    }
+
     private init() {}
 
     public func start(appState: AppState) {
@@ -96,6 +249,16 @@ public final class StatusPillController {
             .combineLatest(GuideModeController.shared.$activeSteps)
             .receive(on: RunLoop.main)
             .sink { [weak self] _, _ in
+                self?.sync(appState: appState)
+            }
+            .store(in: &cancellables)
+
+        // The open-mic indicator, the error state, user pause and the chosen position also drive the pill.
+        appState.$isSessionAwake
+            .combineLatest(appState.$errorPillLabel, appState.$statusPillPlacement, appState.$isWakeListeningEnabled)
+            .combineLatest(appState.$isListeningPausedForLock, appState.$pausedByUserTakeover)
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _, _, _ in
                 self?.sync(appState: appState)
             }
             .store(in: &cancellables)
@@ -227,41 +390,90 @@ public final class StatusPillController {
         AccessibilityEngine.setConfirmationCardVisible(false)
     }
 
+    /// Everything that shows the full pill (or the undo chip, guide bar or confirm card).
+    private func hasPillContent(appState: AppState) -> Bool {
+        Self.hasBlockingPillContent(
+            phase: appState.phase,
+            hasPendingConfirmation: appState.pendingConfirmation != nil,
+            isScreenRecording: appState.isScreenRecording,
+            recordingCountdown: appState.screenRecordingCountdown,
+            canUndoLastTask: appState.canUndoLastTask,
+            errorPillLabel: appState.errorPillLabel,
+            pausedByUserTakeover: appState.pausedByUserTakeover,
+            isGuideActive: GuideModeController.shared.isActive
+        )
+    }
+
+    private func isOpenMicIndicatorOnly(appState: AppState) -> Bool {
+        Self.showsOpenMicIndicator(
+            phase: appState.phase,
+            isSessionAwake: appState.isSessionAwake,
+            isListeningEnabled: appState.isWakeListeningEnabled,
+            isPausedForLock: appState.isListeningPausedForLock,
+            hasOtherPillContent: hasPillContent(appState: appState)
+        )
+    }
+
     private func isActiveState(appState: AppState) -> Bool {
-        appState.phase == .listening
-            || appState.phase == .thinking
-            || appState.phase == .acting
-            || appState.phase == .confirming
-            || appState.pendingConfirmation != nil
-            || appState.isScreenRecording
-            || (appState.screenRecordingCountdown ?? 0) > 0
-            || appState.canUndoLastTask
-            || GuideModeController.shared.isActive
+        hasPillContent(appState: appState) || isOpenMicIndicatorOnly(appState: appState)
     }
 
     private func desiredPanelHeight(for appState: AppState) -> CGFloat {
         if appState.pendingConfirmation != nil {
-            return 248
+            return 288
         }
         if appState.backgroundPiPThumbnail != nil {
-            return 250
+            return 268
         }
         if GuideModeController.shared.isActive {
             return 146
         }
-        let isUndoChipOnly = appState.canUndoLastTask
-            && appState.phase == .sleeping
-            && !appState.isScreenRecording
-            && (appState.screenRecordingCountdown ?? 0) == 0
-        if isUndoChipOnly {
-            return 52
+        let isUndoChipOnly = Self.showsUndoChipOnly(
+            phase: appState.phase,
+            canUndoLastTask: appState.canUndoLastTask,
+            hasPendingConfirmation: appState.pendingConfirmation != nil,
+            isScreenRecording: appState.isScreenRecording,
+            recordingCountdown: appState.screenRecordingCountdown,
+            isGuideActive: GuideModeController.shared.isActive,
+            errorPillLabel: appState.errorPillLabel,
+            pausedByUserTakeover: appState.pausedByUserTakeover
+        )
+        if isUndoChipOnly || isOpenMicIndicatorOnly(appState: appState) {
+            return 74
         }
-        return 92
+        return 128
+    }
+
+    // MARK: - Dragging the pill to another slot along the top edge
+
+    /// Follows the pointer horizontally while the pill is dragged.
+    func continueDrag() {
+        guard let panel, let screenFrame = pinnedScreenFrame ?? NSScreen.main?.frame else { return }
+        let mouseX = NSEvent.mouseLocation.x
+        let minX = screenFrame.minX + 4
+        let maxX = screenFrame.maxX - panelWidth - 4
+        let originX = min(max(mouseX - panelWidth / 2.0, minX), max(minX, maxX))
+        dragOriginX = originX
+        panel.setFrameOrigin(NSPoint(x: originX, y: panel.frame.origin.y))
+    }
+
+    /// Snaps the pill to the nearest slot (left, center or right) and remembers it.
+    func finishDrag(appState: AppState) {
+        defer {
+            dragOriginX = nil
+            sync(appState: appState)
+        }
+        guard let panel, let screenFrame = pinnedScreenFrame ?? NSScreen.main?.frame else { return }
+        let slot = Self.placement(forCenterX: panel.frame.midX, screenFrame: screenFrame)
+        if appState.statusPillPlacement != slot {
+            appState.statusPillPlacement = slot
+        }
     }
 
     private func sync(appState: AppState) {
         let shouldShow = isActiveState(appState: appState)
         guard shouldShow else {
+            pinnedScreenFrame = nil
             AccessibilityEngine.setConfirmationCardVisible(false)
             presentTask?.cancel()
             presentTask = nil
@@ -310,8 +522,15 @@ public final class StatusPillController {
         presentTask?.cancel()
         presentTask = nil
 
-        // Pin to primary display so activating an app on a secondary monitor never teleports/hides the status pill mid-task
-        let screen = NSScreen.screens.first ?? NSScreen.main
+        // Show the pill on the display in use (the one under the pointer when it appears), then keep
+        // it there until it hides, so activating an app on another monitor never teleports it mid-task.
+        if pinnedScreenFrame == nil || !NSScreen.screens.contains(where: { $0.frame == pinnedScreenFrame }) {
+            pinnedScreenFrame = Self.screenFrameInUse(
+                mouseLocation: NSEvent.mouseLocation,
+                screenFrames: NSScreen.screens.map(\.frame)
+            )
+        }
+        let screen = NSScreen.screens.first(where: { $0.frame == pinnedScreenFrame }) ?? NSScreen.screens.first ?? NSScreen.main
         guard let screen else {
             syncConfirmationCardAccessibility(appState: appState, panelFrame: nil)
             return
@@ -319,7 +538,11 @@ public final class StatusPillController {
 
         let targetHeight = desiredPanelHeight(for: appState)
         let notchTop = max(screen.safeAreaInsets.top, 24)
-        let originX = screen.frame.midX - panelWidth / 2.0
+        let originX = dragOriginX ?? Self.panelOriginX(
+            placement: appState.statusPillPlacement,
+            screenFrame: screen.frame,
+            panelWidth: panelWidth
+        )
         let originY = screen.frame.maxY - notchTop - targetHeight - 2
         let frame = NSRect(x: originX, y: originY, width: panelWidth, height: targetHeight)
 
@@ -359,7 +582,7 @@ public final class StatusPillController {
     @discardableResult
     private func ensurePanelCreated(appState: AppState, initialFrame: NSRect? = nil) -> StatusPillPanel {
         if let existing = panel { return existing }
-        let defaultHeight: CGFloat = 92
+        let defaultHeight: CGFloat = 128
         let frame: NSRect
         if let initialFrame {
             frame = initialFrame
@@ -382,6 +605,7 @@ public final class StatusPillController {
             defer: false
         )
         p.level = NSWindow.Level(rawValue: NSWindow.Level.statusBar.rawValue + 1)
+        p.appearance = NSAppearance(named: .darkAqua)
         p.sharingType = appState.stealthOnScreenShare ? .none : .readOnly
         p.backgroundColor = .clear
         p.isOpaque = false
@@ -438,6 +662,7 @@ private struct VoiceReactiveOrbView: View {
     let phase: JarvisPhase
     let isRecording: Bool
     let isActive: Bool
+    var isError: Bool = false
     @ObservedObject private var voiceMeter = VoiceMeterState.shared
 
     @State private var orbitAngle: Double = 0
@@ -448,6 +673,13 @@ private struct VoiceReactiveOrbView: View {
     private var audioLevel: CGFloat { isListening ? CGFloat(voiceMeter.level) : 0 }
 
     private var orbColors: (outer: Color, core: Color, rim: Color) {
+        if isError {
+            return (
+                Color(red: 1.0, green: 0.52, blue: 0.40),
+                Color(red: 0.90, green: 0.30, blue: 0.22),
+                Color(red: 1.0, green: 0.86, blue: 0.80)
+            )
+        }
         if isRecording {
             return (
                 Color(red: 1.0, green: 0.36, blue: 0.38),
@@ -658,12 +890,16 @@ private struct SkydiveStatusWidgetView: View {
     @State private var confirmReady: Bool = false
 
     private var isUndoChipOnly: Bool {
-        appState.canUndoLastTask
-            && appState.phase == .sleeping
-            && appState.pendingConfirmation == nil
-            && !appState.isScreenRecording
-            && (appState.screenRecordingCountdown ?? 0) == 0
-            && !guideController.isActive
+        StatusPillController.showsUndoChipOnly(
+            phase: appState.phase,
+            canUndoLastTask: appState.canUndoLastTask,
+            hasPendingConfirmation: appState.pendingConfirmation != nil,
+            isScreenRecording: appState.isScreenRecording,
+            recordingCountdown: appState.screenRecordingCountdown,
+            isGuideActive: guideController.isActive,
+            errorPillLabel: appState.errorPillLabel,
+            pausedByUserTakeover: appState.pausedByUserTakeover
+        )
     }
 
     private var statusTitle: String {
@@ -673,8 +909,48 @@ private struct SkydiveStatusWidgetView: View {
             isScreenRecording: appState.isScreenRecording,
             recordingCountdown: appState.screenRecordingCountdown,
             isGuideActive: guideController.isActive,
-            guideProgressLabel: guideController.stepProgressLabel
+            guideProgressLabel: guideController.stepProgressLabel,
+            liveStatusTarget: appState.liveStatusTarget,
+            errorLabel: appState.errorPillLabel
         )
+    }
+
+    /// The pill is showing a recent failure rather than live activity.
+    private var isErrorState: Bool {
+        appState.errorPillLabel != nil && (appState.phase == .error || appState.phase == .sleeping)
+    }
+
+    private var isOpenMicIndicatorOnly: Bool {
+        StatusPillController.showsOpenMicIndicator(
+            phase: appState.phase,
+            isSessionAwake: appState.isSessionAwake,
+            isListeningEnabled: appState.isWakeListeningEnabled,
+            isPausedForLock: appState.isListeningPausedForLock,
+            hasOtherPillContent: StatusPillController.hasBlockingPillContent(
+                phase: appState.phase,
+                hasPendingConfirmation: appState.pendingConfirmation != nil,
+                isScreenRecording: appState.isScreenRecording,
+                recordingCountdown: appState.screenRecordingCountdown,
+                canUndoLastTask: appState.canUndoLastTask,
+                errorPillLabel: appState.errorPillLabel,
+                pausedByUserTakeover: appState.pausedByUserTakeover,
+                isGuideActive: guideController.isActive
+            )
+        )
+    }
+
+    /// Hover text for the pill: what Benson heard, when that is recent, else the steering hint.
+    private var pillHoverText: String {
+        if isErrorState {
+            return appState.lastErrorSummary ?? "Something went wrong. Click for details."
+        }
+        if let heard = appState.recentHeardCommand() {
+            return "Heard: \"\(heard)\""
+        }
+        if appState.phase == .thinking || appState.phase == .acting {
+            return "Click to steer Benson. Drag to move the pill."
+        }
+        return "Drag to move the pill to the left, center or right"
     }
 
     private func isConfirmationCooldownElapsed() -> Bool {
@@ -693,12 +969,15 @@ private struct SkydiveStatusWidgetView: View {
         VStack(spacing: 3) {
             if isUndoChipOnly {
                 undoChip
+            } else if isOpenMicIndicatorOnly {
+                openMicIndicator
             } else {
                 // 1. Luminous Organic Frosted-Blue Orb with crisp voice-reactive / pointer emblem inside
                 VoiceReactiveOrbView(
                     phase: appState.phase,
                     isRecording: isRecording,
-                    isActive: visibility.isVisible && !isUndoChipOnly
+                    isActive: visibility.isVisible && !isUndoChipOnly,
+                    isError: isErrorState
                 )
 
                 // 2. Frosted dark narrating single-line pill, Guide Mode bar, or Confirm popover
@@ -767,12 +1046,44 @@ private struct SkydiveStatusWidgetView: View {
             }
             .contentShape(Rectangle())
             .onTapGesture {
-                if appState.phase == .thinking || appState.phase == .acting {
+                if isErrorState {
+                    PopoverMetricsState.shared.onRequestOpenSettingsPopover?()
+                } else if canSteer {
                     NotchCommandBarController.shared.show()
                 }
             }
-            .help(canSteer ? "Click to steer Benson" : "")
+            // Drag along the top edge to park the pill left, center or right.
+            .gesture(
+                DragGesture(minimumDistance: 6)
+                    .onChanged { _ in StatusPillController.shared.continueDrag() }
+                    .onEnded { _ in StatusPillController.shared.finishDrag(appState: appState) }
+            )
+            .help(pillHoverText)
+            .accessibilityElement(children: .combine)
+            .accessibilityLabel("Benson status: \(statusTitle)")
 
+            PauseResumeButton(appState: appState)
+
+            if isErrorState {
+                Button {
+                    appState.errorPillLabel = nil
+                    if appState.phase == .error {
+                        appState.phase = .sleeping
+                    }
+                    StatusPillController.shared.syncNow(appState: appState)
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 9, weight: .bold))
+                        .foregroundStyle(Color.white.opacity(0.86))
+                        .frame(width: 19, height: 19)
+                        .background(Color.white.opacity(0.16), in: Circle())
+                        .frame(width: 28, height: 28)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Dismiss error")
+                .help("Dismiss")
+            } else {
             Button {
                 if isRecActive && !JarvisOrchestrator.shared.hasRunningTask {
                     Task { await ScreenRecorderEngine.shared.stopRecording() }
@@ -796,17 +1107,17 @@ private struct SkydiveStatusWidgetView: View {
             .onHover { hovering in isHoveringStop = hovering }
             .accessibilityLabel(isRecActive ? "Stop screen recording" : "Stop Benson immediately")
             .help(isRecActive ? "Stop screen recording" : "Stop Benson immediately")
+            }
         }
         .padding(.leading, 11)
         .padding(.trailing, 5.5)
         .padding(.vertical, 4.5)
         .background {
-            // Real Liquid Glass on macOS 26+ (adapts to Light/Dark, Reduce Transparency,
-            // Increase Contrast, and the system glass-transparency slider); painted
+            // Real Liquid Glass on macOS 26+, pinned dark with a near-black scrim so the white
+            // label stays readable in Light Mode (see `BensonGlass.darkBackdrop`); painted
             // frosted-dark fallback on macOS 14–25. HIG "Materials"/"Adopting Liquid Glass".
             if #available(macOS 26.0, *) {
-                Color.clear
-                    .glassEffect(BensonGlass.tintedRegular, in: Capsule())
+                BensonGlass.darkBackdrop(in: Capsule())
                     .overlay {
                         if appState.steeringNotedFlash {
                             Capsule()
@@ -835,7 +1146,54 @@ private struct SkydiveStatusWidgetView: View {
             }
         }
         .shadow(color: Color.black.opacity(0.28), radius: 12, y: 4)
-        .frame(maxWidth: 240)
+        .frame(maxWidth: appState.pausedByUserTakeover ? 336 : 240)
+    }
+
+    /// Open-mic indicator: a small dimmed capsule with a draining hairline, shown while Benson
+    /// accepts follow-ups without the wake word. Clicking it ends the window.
+    private var openMicIndicator: some View {
+        let idleSeconds = max(1.0, appState.openSessionDuration)
+        let startedAt = appState.openSessionDeadline.map { $0.addingTimeInterval(-idleSeconds) }
+        return Button {
+            WakeAndSTTManager.shared.endOpenSessionNow()
+        } label: {
+            HStack(spacing: 5) {
+                Circle()
+                    .fill(Color(red: 0.36, green: 0.78, blue: 1.0).opacity(0.85))
+                    .frame(width: 6, height: 6)
+                Image(systemName: "mic.fill")
+                    .font(.system(size: 9, weight: .semibold))
+                    .foregroundStyle(Color.white.opacity(0.82))
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .background {
+                if #available(macOS 26.0, *) {
+                    BensonGlass.darkBackdrop(in: Capsule())
+                } else {
+                    Capsule()
+                        .fill(.ultraThinMaterial)
+                        .environment(\.colorScheme, .dark)
+                        .overlay(Capsule().fill(BensonGlass.darkTint.opacity(BensonGlass.legacyScrimOpacity)))
+                }
+            }
+            .overlay(alignment: .bottom) {
+                DrainingHairlineBar(
+                    startedAt: startedAt,
+                    duration: idleSeconds,
+                    isPaused: !visibility.isVisible,
+                    color: Color.white.opacity(0.6)
+                )
+            }
+            .clipShape(Capsule())
+            .opacity(0.78)
+            .frame(minWidth: 28, minHeight: 28)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help("Benson is listening for follow-ups without the wake word. Click to stop listening.")
+        .accessibilityLabel("Benson is listening for follow-ups")
+        .accessibilityHint("Stops listening until the wake phrase is said again")
     }
 
     private var guideModePill: some View {
@@ -855,9 +1213,11 @@ private struct SkydiveStatusWidgetView: View {
                     .background(Color.white, in: Capsule())
             }
             .buttonStyle(.plain)
+            .accessibilityLabel("Next guide step")
 
             Button {
-                guideController.stop(completed: false)
+                // "Done" means the user is finished: it gets the done chime, not the failure one.
+                guideController.stop(completed: false, dismissedByUser: true)
             } label: {
                 Text("Done")
                     .font(.system(size: 11.5, weight: .semibold))
@@ -867,13 +1227,13 @@ private struct SkydiveStatusWidgetView: View {
                     .background(Color.white.opacity(0.14), in: Capsule())
             }
             .buttonStyle(.plain)
+            .accessibilityLabel("End guide")
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 6)
         .background {
             if #available(macOS 26.0, *) {
-                Color.clear
-                    .glassEffect(BensonGlass.tintedRegular, in: Capsule())
+                BensonGlass.darkBackdrop(in: Capsule())
             } else {
                 ZStack {
                     DarkGlassPillBackdrop(cornerRadius: 18, isActive: visibility.isVisible)
@@ -908,8 +1268,7 @@ private struct SkydiveStatusWidgetView: View {
             .padding(.vertical, 7)
             .background {
                 if #available(macOS 26.0, *) {
-                    Color.clear
-                        .glassEffect(BensonGlass.tintedRegular, in: Capsule())
+                    BensonGlass.darkBackdrop(in: Capsule())
                 } else {
                     Capsule()
                         .fill(.ultraThinMaterial)
@@ -941,6 +1300,7 @@ private struct SkydiveStatusWidgetView: View {
             appState.setUndoHoverPaused(hovering)
         }
         .help("Rewind Benson's last reversible actions")
+        .accessibilityLabel(appState.lastTaskUndoSummary.isEmpty ? "Undo last task" : "Undo: \(appState.lastTaskUndoSummary)")
     }
 
     private func backgroundPiPCard(image: NSImage, title: String, tabID: String?) -> some View {
@@ -987,6 +1347,7 @@ private struct SkydiveStatusWidgetView: View {
         }
         .buttonStyle(.plain)
         .help("Click to focus background browser tab")
+        .accessibilityLabel("Background browser tab\(title.isEmpty ? "" : ": \(title)"). Focus it")
     }
 
     private func confirmPill(_ pending: PendingConfirmation) -> some View {
@@ -1001,27 +1362,23 @@ private struct SkydiveStatusWidgetView: View {
 
             confirmActionButtons(pending)
 
-            if appState.requireVoiceConfirmation {
-                Text("Or say \"confirm\" or \"cancel\"")
-                    .font(.system(size: 10, weight: .medium))
-                    .foregroundStyle(Color.white.opacity(0.42))
-                    .frame(maxWidth: .infinity, alignment: .trailing)
-                    .padding(.top, -5)
-            }
+            // Keyboard and voice alternatives to clicking. (Was 10 pt at 42% white, about 4:1 contrast.)
+            Text(appState.requireVoiceConfirmation
+                 ? "⌃⌥↩ confirm · ⌃⌥⎋ cancel · or say \"confirm\" or \"cancel\""
+                 : "⌃⌥↩ confirm · ⌃⌥⎋ cancel")
+                .font(.system(size: 10.5, weight: .medium))
+                .foregroundStyle(Color.white.opacity(0.68))
+                .frame(maxWidth: .infinity, alignment: .trailing)
+                .padding(.top, -5)
+                .accessibilityLabel(appState.requireVoiceConfirmation
+                    ? "Press Control Option Return to confirm, Control Option Escape to cancel, or say confirm or cancel"
+                    : "Press Control Option Return to confirm, or Control Option Escape to cancel")
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 12)
         .frame(width: 344)
         .background {
             confirmCardBackground()
-        }
-        .overlay(alignment: .bottom) {
-            DrainingHairlineBar(
-                startedAt: SafetyGate.shared.confirmationStartedAt ?? confirmArmedAt,
-                duration: SafetyGate.confirmationTimeoutSeconds,
-                isPaused: !visibility.isVisible,
-                color: Color(red: 1.0, green: 0.74, blue: 0.30).opacity(0.85)
-            )
         }
         .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
         .shadow(color: Color.black.opacity(0.44), radius: 24, y: 10)
@@ -1043,8 +1400,9 @@ private struct SkydiveStatusWidgetView: View {
     /// card lives in a non-activating panel, so a spoken announcement is the only way an
     /// assistive user learns a destructive action is awaiting them.
     private static func postVoiceOverAnnouncement(_ message: String) {
+        guard let app = NSApp else { return }
         NSAccessibility.post(
-            element: NSApp,
+            element: app,
             notification: .announcementRequested,
             userInfo: [
                 .announcement: message,
@@ -1183,8 +1541,7 @@ private struct SkydiveStatusWidgetView: View {
     @ViewBuilder
     private func confirmCardBackground() -> some View {
         if #available(macOS 26.0, *) {
-            Color.clear
-                .glassEffect(BensonGlass.tintedRegular, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+            BensonGlass.darkBackdrop(in: RoundedRectangle(cornerRadius: 20, style: .continuous))
         } else {
             ZStack {
                 DarkGlassPillBackdrop(cornerRadius: 20, isActive: visibility.isVisible)

@@ -1514,7 +1514,9 @@ public final class ScreenVisionEngine: @unchecked Sendable {
         // Fast-Path: Lazy on-demand materialization from zero-copy CVPixelBuffer ring buffer using stream-health
         // validity (instead of wall-clock TTL), dirty-rect padded ROI OCR when < 25% changed, optional in-memory
         // active-window crop (which naturally includes overlapping popovers/menus!), and a cached `(maxWidth, jpegData)` slot.
-        if retinaCropCenter == nil {
+        // The live ring buffer holds frames at most `liveRingMaxWidth` wide. A wider request (the opt-in
+        // high-resolution tier) cannot be served from it and goes to the full capture path below.
+        if retinaCropCenter == nil && maxWidth <= Self.liveRingMaxWidth {
             let snapshot: (
                 streamHealthy: Bool,
                 liveBounds: CGRect,
@@ -2992,7 +2994,42 @@ public final class ScreenVisionEngine: @unchecked Sendable {
         }
     }
 
+    /// Widest frame the live capture ring buffer produces.
+    public static let liveRingMaxWidth = 1280
+
+    private final class EncodeTimingBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var lastMs: Double?
+        func record(_ ms: Double) { lock.withLock { lastMs = ms } }
+        func consume() -> Double? { lock.withLock { let v = lastMs; lastMs = nil; return v } }
+    }
+
+    private static let encodeTiming = EncodeTimingBox()
+
+    /// Milliseconds the most recent JPEG encode took, cleared on read. Nil means no encode ran since the last
+    /// read (the frame came from a cached JPEG).
+    public static func consumeLastEncodeMs() -> Double? {
+        encodeTiming.consume()
+    }
+
+    /// Offline measurement of what one screenshot costs to prepare: downscale to `maxWidth` (nil keeps the
+    /// native size), then JPEG-encode at `quality`. Used by the screenshot bench test.
+    public static func measureEncode(
+        _ image: CGImage,
+        maxWidth: Int?,
+        quality: CGFloat
+    ) -> (width: Int, height: Int, bytes: Int, downscaleMs: Double, encodeMs: Double)? {
+        let t0 = CFAbsoluteTimeGetCurrent()
+        let scaled = maxWidth.map { downscaleImage(image, maxWidth: $0) } ?? image
+        let t1 = CFAbsoluteTimeGetCurrent()
+        guard let data = encodeJPEG(scaled, quality: quality) else { return nil }
+        let t2 = CFAbsoluteTimeGetCurrent()
+        return (scaled.width, scaled.height, data.count, (t1 - t0) * 1000.0, (t2 - t1) * 1000.0)
+    }
+
     private static func encodeJPEG(_ image: CGImage, quality: CGFloat) -> Data? {
+        let encodeStart = CFAbsoluteTimeGetCurrent()
+        defer { encodeTiming.record((CFAbsoluteTimeGetCurrent() - encodeStart) * 1000.0) }
         let data = NSMutableData()
         guard let dest = CGImageDestinationCreateWithData(data as CFMutableData, "public.jpeg" as CFString, 1, nil) else {
             return nil
@@ -3087,6 +3124,9 @@ public final class ScreenVisionEngine: @unchecked Sendable {
         let targetH: Int
         let maxPixels = 4_194_304
         if srcW * srcH <= maxPixels {
+            if let hash = computeDHashRenderingSampledRows(image) {
+                return hash
+            }
             targetW = srcW
             targetH = srcH
         } else {
@@ -3127,6 +3167,62 @@ public final class ScreenVisionEngine: @unchecked Sendable {
             ctx.interpolationQuality = (targetW == srcW && targetH == srcH) ? .none : .low
             ctx.draw(image, in: CGRect(x: 0, y: 0, width: targetW, height: targetH))
             return computeDHash(bgraBytes: UnsafePointer(base), width: targetW, height: targetH, bytesPerRow: bytesPerRow)
+        }
+    }
+
+    /// The same hash as drawing `image` 1:1 into a full-size BGRA buffer, but rendering only the 16 rows
+    /// the 9x8 kernel samples (each row drawn the same way, into a one-row context). A 1280x800 frame
+    /// needs 160 KB instead of a 4 MB buffer (16 MB at 2560x1600) and takes about 0.2 ms instead of 3.4.
+    ///
+    /// The rows go into a 32-row buffer at the positions the kernel reads when given a height of 32
+    /// (`gy * 4 + 1` and `gy * 4 + 3`), so the shared kernel runs unchanged. Nil if a context can't be made.
+    private static func computeDHashRenderingSampledRows(_ image: CGImage) -> UInt64? {
+        let width = image.width
+        let height = image.height
+        guard width >= 9, height >= 8 else { return nil }
+        let compactHeight = 32
+        let bytesPerRow = width * 4
+        var bgra = [UInt8](repeating: 0, count: bytesPerRow * compactHeight)
+        let fallbackCS = CGColorSpaceCreateDeviceRGB()
+        let preferredCS: CGColorSpace = {
+            if let cs = image.colorSpace, cs.model == .rgb { return cs }
+            return fallbackCS
+        }()
+        let bitmapInfo = CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.noneSkipFirst.rawValue
+
+        return bgra.withUnsafeMutableBufferPointer { buf -> UInt64? in
+            guard let base = buf.baseAddress else { return nil }
+            for gy in 0..<8 {
+                // Source rows exactly as the kernel picks them for the full image.
+                let y0 = ((gy * 4 + 1) * height) / (8 * 4)
+                let y1 = min(height - 1, ((gy * 4 + 3) * height) / (8 * 4))
+                for (slot, sourceRow) in [(gy * 4 + 1, y0), (gy * 4 + 3, y1)] {
+                    let rowPtr = base.advanced(by: slot * bytesPerRow)
+                    guard let ctx = CGContext(
+                        data: rowPtr,
+                        width: width,
+                        height: 1,
+                        bitsPerComponent: 8,
+                        bytesPerRow: bytesPerRow,
+                        space: preferredCS,
+                        bitmapInfo: bitmapInfo
+                    ) ?? CGContext(
+                        data: rowPtr,
+                        width: width,
+                        height: 1,
+                        bitsPerComponent: 8,
+                        bytesPerRow: bytesPerRow,
+                        space: fallbackCS,
+                        bitmapInfo: bitmapInfo
+                    ) else {
+                        return nil
+                    }
+                    ctx.interpolationQuality = .none
+                    // Shift the image so its top-down row `sourceRow` covers this context's only row.
+                    ctx.draw(image, in: CGRect(x: 0, y: -(height - 1 - sourceRow), width: width, height: height))
+                }
+            }
+            return computeDHash(bgraBytes: UnsafePointer(base), width: width, height: compactHeight, bytesPerRow: bytesPerRow)
         }
     }
 

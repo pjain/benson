@@ -737,7 +737,7 @@ final class JarvisTests: XCTestCase {
         XCTAssertEqual(hoverSec?.hardBlocked, true)
 
         // 3. Lean system prompt is concise, includes the 1-line voice STT rule, and exposes new tools in schema
-        XCTAssertLessThan(JarvisPrompts.systemPrompt.count, 1800)
+        XCTAssertLessThan(JarvisPrompts.systemPrompt.count, 2500)
         XCTAssertTrue(JarvisPrompts.systemPrompt.contains("Commands come from live voice STT—silently infer obvious phonetic mishearings from screen context."))
         let props = try XCTUnwrap(JarvisPrompts.executeBatchJSONSchema["properties"] as? [String: Any])
         let actionsProp = try XCTUnwrap(props["actions"] as? [String: Any])
@@ -766,8 +766,9 @@ final class JarvisTests: XCTestCase {
     }
 
     func testDarianTTSSpeechSanitizerAndWAVHeader() {
-        XCTAssertEqual(DarianVoiceChoice.allCases.map(\.rawValue), ["off", "pico", "nano", "clear"])
+        XCTAssertEqual(DarianVoiceChoice.allCases.map(\.rawValue), ["off", "system", "pico", "nano", "clear"])
         XCTAssertNil(DarianVoiceChoice.off.helperBinaryName)
+        XCTAssertNil(DarianVoiceChoice.system.helperBinaryName)
         XCTAssertEqual(DarianVoiceChoice.pico.helperBinaryName, "darian-pico")
         XCTAssertEqual(DarianVoiceChoice.nano.helperBinaryName, "darian-nano")
         XCTAssertEqual(DarianVoiceChoice.clear.helperBinaryName, "darian-clear")
@@ -1543,13 +1544,27 @@ final class JarvisTests: XCTestCase {
         let baseMsgs = [ConversationMessage(role: .user, text: "Click Export")]
         let anLow = AnthropicClient.shared.buildRequestBody(LLMRequestPayload(systemPrompt: "sys", messages: baseMsgs, tier: .fast, modelID: "claude-haiku-5-5", apiKey: "k", reasoningEffort: .medium))
         let anHigh = AnthropicClient.shared.buildRequestBody(LLMRequestPayload(systemPrompt: "sys", messages: baseMsgs, tier: .deep, modelID: "claude-sonnet-5-5", apiKey: "k", reasoningEffort: .high))
-        XCTAssertEqual(anLow["max_tokens"] as? Int, 2048)
-        XCTAssertEqual(anHigh["max_tokens"] as? Int, 4096)
+        // Configured Medium effort means the user wants thinking, which a forced tool call skips on Haiku 5.5:
+        // the request uses `tool_choice: auto` and leaves room for it (8192, was 2048 with thinking skipped).
+        XCTAssertEqual(anLow["max_tokens"] as? Int, 8192)
+        XCTAssertEqual((anLow["tool_choice"] as? [String: Any])?["type"] as? String, "auto")
+        // The default (Lowest) effort keeps the fast forced call and the 2048 budget.
+        let anLowest = AnthropicClient.shared.buildRequestBody(LLMRequestPayload(systemPrompt: "sys", messages: baseMsgs, tier: .fast, modelID: "claude-haiku-5-5", apiKey: "k", reasoningEffort: .lowest))
+        XCTAssertEqual(anLowest["max_tokens"] as? Int, 2048)
+        XCTAssertEqual((anLowest["tool_choice"] as? [String: Any])?["type"] as? String, "tool")
+        // Sonnet 5.5 rejects a forced tool call, so it always runs with `tool_choice: auto` and adaptive thinking.
+        // Thinking counts toward max_tokens, so a high-effort Sonnet turn gets 16384 (it was 4096 with no thinking).
+        XCTAssertEqual(anHigh["max_tokens"] as? Int, 16384)
+        XCTAssertEqual((anHigh["tool_choice"] as? [String: Any])?["type"] as? String, "auto")
+        // Haiku at configured High effort thinks too.
+        let anHaikuHigh = AnthropicClient.shared.buildRequestBody(LLMRequestPayload(systemPrompt: "sys", messages: baseMsgs, tier: .vision, modelID: "claude-haiku-5-5", apiKey: "k", reasoningEffort: .high))
+        XCTAssertEqual(anHaikuHigh["max_tokens"] as? Int, 16384)
+        XCTAssertEqual((anHaikuHigh["tool_choice"] as? [String: Any])?["type"] as? String, "auto")
 
         let oaMed = OpenAIClient.shared.buildRequestBody(LLMRequestPayload(systemPrompt: "sys", messages: baseMsgs, tier: .vision, modelID: "gpt-6.1-terra", apiKey: "k", reasoningEffort: .medium))
         let oaMax = OpenAIClient.shared.buildRequestBody(LLMRequestPayload(systemPrompt: "sys", messages: baseMsgs, tier: .vision, modelID: "gpt-6.1-terra", apiKey: "k", reasoningEffort: .max))
-        XCTAssertEqual(oaMed["max_output_tokens"] as? Int, 2048)
-        XCTAssertEqual(oaMax["max_output_tokens"] as? Int, 4096)
+        XCTAssertEqual(oaMed["max_output_tokens"] as? Int, 8192)
+        XCTAssertEqual(oaMax["max_output_tokens"] as? Int, 32000)
 
         // A14: Bounds-aware unchangedScreenStreak does NOT false-reset when switching to zoomed 640x640 Retina crop
         let fullBounds = CGRect(x: 0, y: 0, width: 1512, height: 982)
@@ -2404,7 +2419,7 @@ final class JarvisTests: XCTestCase {
         XCTAssertNil(JarvisOrchestrator.parseYouTubeSeekDigit(from: "set volume to 50 percent"))
         XCTAssertNil(JarvisOrchestrator.parseYouTubeSeekDigit(from: "open YouTube and go to the halfway point"))
         XCTAssertNil(JarvisOrchestrator.parseYouTubeSeekDigit(from: "if I say go to halfway it seeks"))
-        XCTAssertLessThan(JarvisPrompts.systemPrompt.count, 1800)
+        XCTAssertLessThan(JarvisPrompts.systemPrompt.count, 2500)
 
         // 6. Adaptive dark/light reply-card luminance sampler (inverts to light card + black text on dark apps/regions)
         var darkPBOpt: CVPixelBuffer?

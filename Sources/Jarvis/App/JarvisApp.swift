@@ -25,6 +25,7 @@ public final class JarvisAppDelegate: NSObject, NSApplicationDelegate, NSPopover
 
         setupMenuBarAndPopover()
         HUDOverlayController.shared.start(appState: state)
+        GeneratedImagePanelController.shared.start(appState: state)
         HUDOverlayController.shared.onReplyHoverChanged = { paused in
             AppState.shared.setReplyHoverPaused(paused)
         }
@@ -310,13 +311,14 @@ public final class JarvisAppDelegate: NSObject, NSApplicationDelegate, NSPopover
             .store(in: &cancellables)
 
         state.$phase
-            .removeDuplicates()
+            .combineLatest(state.$isSessionAwake, state.$isWakeListeningEnabled, state.$isListeningPausedForLock)
             .receive(on: RunLoop.main)
-            .sink { phase in
+            .sink { phase, isAwake, listeningEnabled, pausedForLock in
                 ScreenVisionEngine.shared.setActingHighFPS(phase == .acting)
-                let isListening = (phase == .listening)
-                WakeAndSTTManager.shared.setListeningMeterActive(isListening)
-                if !isListening {
+                let meterNeeded = (phase == .listening)
+                    || (isAwake && listeningEnabled && !pausedForLock && phase == .sleeping)
+                WakeAndSTTManager.shared.setListeningMeterActive(meterNeeded)
+                if !meterNeeded {
                     VoiceMeterState.shared.update(0)
                 }
             }
@@ -479,6 +481,14 @@ public final class JarvisAppDelegate: NSObject, NSApplicationDelegate, NSPopover
     }
 
     private nonisolated static func wireHardwareCallbacks() {
+        InputInjector.shared.onNotchHotkeyRegistration = { hotkey, registered in
+            DispatchQueue.main.async {
+                let state = AppState.shared
+                guard state.notchBarHotkey == hotkey else { return }
+                let failed: NotchBarHotkey? = registered ? nil : hotkey
+                if state.failedNotchBarHotkey != failed { state.failedNotchBarHotkey = failed }
+            }
+        }
         InputInjector.shared.onDoubleEscapeAbort = {
             Task { @MainActor in
                 // Esc twice in another app must do nothing while Benson is idle (no chime, no hidden undo chip).

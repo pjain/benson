@@ -4,11 +4,11 @@ import SwiftUI
 
 // MARK: - Setting
 
-/// "Always show the type bar": keeps a compact, quiet form of the Notch Command Bar at the top of
-/// the screen while Benson is idle, so typing a command never starts with finding a button.
+/// "Always show command bar": keeps Benson's compact unified input and voice bar at the top of
+/// the screen while Benson is idle, so typing or speaking never starts with hunting for a button.
 enum RestingTypeBarSettings {
     static let defaultsKey = "jarvis.alwaysShowTypeBar"
-    static let defaultValue = false
+    static let defaultValue = true
 
     static func isEnabled(in defaults: UserDefaults = .standard) -> Bool {
         defaults.object(forKey: defaultsKey) as? Bool ?? defaultValue
@@ -176,8 +176,11 @@ private final class RestingTypeBarPanel: NSPanel {
 private final class RestingTypeBarModel: ObservableObject {
     @Published var notchHeight: CGFloat = 0
     @Published var topBleed: CGFloat = 0
-    @Published var hotkeyHint: String = "⌥ Space"
-    @Published var hotkeySpokenName: String = "Option + Space"
+    @Published var hotkeyHint: String = "Click"
+    @Published var hotkeySpokenName: String?
+    var activationHint: String {
+        hotkeySpokenName.map { "Opens the command bar. Shortcut: \($0)." } ?? "Opens the command bar."
+    }
     @Published var isPresented: Bool = false
 }
 
@@ -241,7 +244,7 @@ private struct RestingTypeBarView: View {
         .buttonStyle(.plain)
         .onHover { isHovered = $0 }
         .accessibilityLabel("Type to Benson")
-        .accessibilityHint("Opens the command bar. Shortcut: \(model.hotkeySpokenName).")
+        .accessibilityHint(Text(model.activationHint))
         .opacity(model.isPresented ? 1.0 : 0.0)
         .offset(y: model.isPresented ? 0 : -6)
         .animation(
@@ -296,73 +299,19 @@ final class RestingTypeBarController {
 
     private init() {}
 
-    var isShowing: Bool { panel?.isVisible ?? false }
+    var isShowing: Bool { false }
 
     func start(appState: AppState) {
+        // Unified into StatusPillController: keep this lifecycle hook as a clean no-op so no
+        // second top-center panel ever competes with the unified morphing bar.
         self.appState = appState
-        isStarted = true
-        lastKnownEnabled = RestingTypeBarSettings.isEnabled()
-        cancellables.removeAll()
-        for entry in observers { entry.center.removeObserver(entry.token) }
-        observers.removeAll()
-
-        watch(appState.$phase.removeDuplicates())
-        watch(appState.$pendingConfirmation.map { $0 != nil }.removeDuplicates())
-        watch(appState.$canUndoLastTask.removeDuplicates())
-        watch(appState.$errorPillLabel.map { $0 != nil }.removeDuplicates())
-        watch(appState.$pausedByUserTakeover.removeDuplicates())
-        watch(appState.$isScreenRecording.removeDuplicates())
-        watch(appState.$screenRecordingCountdown.map { ($0 ?? 0) > 0 }.removeDuplicates())
-        watch(appState.$isSessionAwake.removeDuplicates())
-        watch(appState.$isWakeListeningEnabled.removeDuplicates())
-        watch(appState.$isListeningPausedForLock.removeDuplicates())
-        watch(appState.$statusPillPlacement.removeDuplicates())
-        watch(appState.$replyText.map { $0 != nil }.removeDuplicates())
-        watch(CursorOverlayState.shared.$agentCursorPoint.map { $0 != nil }.removeDuplicates())
-        watch(GuideModeController.shared.$activeSteps.map { $0.isEmpty }.removeDuplicates())
-
-        appState.$notchBarHotkey
-            .receive(on: RunLoop.main)
-            .sink { [weak self] _ in
-                self?.refreshHotkeyLabels()
-            }
-            .store(in: &cancellables)
-
-        // Follows "Stealth on Screen Share" live, like the status pill. Benson's own screenshots
-        // and recordings leave it out regardless, since they exclude every window of this process.
-        appState.$stealthOnScreenShare
-            .receive(on: RunLoop.main)
-            .sink { [weak self] stealth in
-                self?.panel?.sharingType = stealth ? .none : .readOnly
-            }
-            .store(in: &cancellables)
-
-        observe(NotificationCenter.default, UserDefaults.didChangeNotification) { controller in
-            let enabled = RestingTypeBarSettings.isEnabled()
-            guard enabled != controller.lastKnownEnabled else { return }
-            controller.lastKnownEnabled = enabled
-            controller.sync()
-        }
-        observe(NotificationCenter.default, NSApplication.didChangeScreenParametersNotification) { controller in
-            controller.relocate()
-        }
-        // Move to the display in use when the user switches apps or Spaces, as the pill picks the
-        // display under the pointer.
-        observe(NSWorkspace.shared.notificationCenter, NSWorkspace.activeSpaceDidChangeNotification) { controller in
-            controller.relocate()
-            if controller.isShowing { controller.panel?.orderFrontRegardless() }
-        }
-        observe(NSWorkspace.shared.notificationCenter, NSWorkspace.didActivateApplicationNotification) { controller in
-            controller.relocate()
-        }
-
-        refreshHotkeyLabels()
-        sync()
+        isStarted = false
+        hideNow()
     }
 
     /// Called by `NotchCommandBarController` whenever the full bar opens or closes.
     func commandBarVisibilityChanged() {
-        sync()
+        // Handled directly inside StatusPillController.
     }
 
     // MARK: Wiring
@@ -393,8 +342,8 @@ final class RestingTypeBarController {
 
     private func refreshHotkeyLabels() {
         guard let appState else { return }
-        let name = appState.notchBarHotkey.displayName
-        let hint = RestingTypeBarLayout.keycapHint(forHotkeyName: name)
+        let name = appState.commandShortcut.name
+        let hint = name.map { RestingTypeBarLayout.keycapHint(forHotkeyName: $0) } ?? "Click"
         if model.hotkeySpokenName != name { model.hotkeySpokenName = name }
         if model.hotkeyHint != hint { model.hotkeyHint = hint }
     }
@@ -691,14 +640,17 @@ final class RestingTypeBarController {
 
 /// Toggle for "Always show the type bar", placed next to the command bar hotkey in Settings.
 struct AlwaysShowTypeBarToggleRow: View {
-    let hotkeyName: String
+    let hotkeyName: String?
+    private var activationHint: String {
+        hotkeyName.map { "Click it or press \($0) to type." } ?? "Click it to type."
+    }
     @AppStorage(RestingTypeBarSettings.defaultsKey) private var isOn: Bool = RestingTypeBarSettings.defaultValue
 
     var body: some View {
         Toggle(isOn: $isOn) {
             VStack(alignment: .leading, spacing: 1) {
-                Text("Always show the type bar")
-                Text("Keeps a small \"Type to Benson\" bar at the top of the screen while Benson is idle. Click it or press \(hotkeyName) to type.")
+                Text("Always show command bar")
+                Text("Keeps Benson's compact input and voice bar at the top of the screen while idle. \(activationHint)")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)

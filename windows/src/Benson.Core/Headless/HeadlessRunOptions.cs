@@ -159,6 +159,14 @@ public static class HeadlessEnvironment
     public const string ModelVar = "BENSON_MODEL";
     public const string BaseUrlVar = "BENSON_BASE_URL";
 
+    /// Consume the one-shot key before starting any apps or helpers that inherit our environment.
+    public static bool TryReadAndClearProcessKey(out HeadlessProviderConfig? config, out string? error)
+    {
+        if (!TryRead(Environment.GetEnvironmentVariable, out config, out error)) return false;
+        Environment.SetEnvironmentVariable(ApiKeyVar, null);
+        return true;
+    }
+
     public static bool TryRead(Func<string, string?> getEnv, out HeadlessProviderConfig? config, out string? error)
     {
         config = null;

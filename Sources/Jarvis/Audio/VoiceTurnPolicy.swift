@@ -181,6 +181,9 @@ public enum VoiceEndpointPolicy {
             low = String(low.dropLast(" please".count)).trimmingCharacters(in: edgeTrim)
         }
         if lexicon.instantCommands.contains(low) { return true }
+        // "Scroll down", "scroll up a bit", "scroll down, scroll down"; after "scroll down and" more is coming.
+        if !WakeAndSTTManager.hasTrailingContinuationWord(low),
+           WakeAndSTTManager.parseLiveScroll(from: low, lastDirection: nil, inScrollFlow: false)?.isPureScroll == true { return true }
 
         for prefix in lexicon.lexicon.endpoint.instantNavigationPrefixes where low.hasPrefix(prefix) {
             var target = String(low.dropFirst(prefix.count)).trimmingCharacters(in: edgeTrim)
@@ -199,6 +202,30 @@ public enum VoiceEndpointPolicy {
         return false
     }
 
+    /// The shortest wait after speech that stops on a comma or a correction opener.
+    public static let midThoughtPauseMs = 700
+
+    /// Words that open a correction or an aside rather than end a command.
+    static let correctionOpeners: Set<String> = ["actually", "cancel", "sorry", "wait", "meant"]
+
+    /// True when the speech so far stops where people pause and go on: on a comma, a dash or an ellipsis
+    /// ("Reply to Mohammed and say thanks,"), on a correction opener ("Benson, cancel", "actually", "I mean"), or
+    /// on a bare "no" ("No, the third one"). Then a short pause never ends the command (the speech tests).
+    public static func endsOnMidThoughtPause(_ partial: String) -> Bool {
+        let trimmed = partial.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        if let last = trimmed.last, [",", "—", "–", "-", "…", ";", ":"].contains(String(last)) { return true }
+        if trimmed.hasSuffix("...") { return true }
+        let words = trimmed.lowercased()
+            .split(whereSeparator: { !($0.isLetter || $0 == "'") })
+            .map(String.init)
+        guard let last = words.last else { return false }
+        if correctionOpeners.contains(last) { return true }
+        if words.count == 1, ["no", "nope", "nah"].contains(last) { return true }
+        if words.count >= 2, ["i mean", "no wait", "or rather"].contains(words.suffix(2).joined(separator: " ")) { return true }
+        return false
+    }
+
     /// Silence (after the last word) that ends the utterance.
     public static func targetSilenceMs(
         for partial: String,
@@ -213,23 +240,30 @@ public enum VoiceEndpointPolicy {
         if context.isPureLiveScroll { return endpoint.pureScrollMs }
         if context.isSteering {
             if isTrailing { return endpoint.steeringTrailingMs }
-            return wordCount <= 2 ? endpoint.steeringShortMs : endpoint.steeringMs
+            let base = wordCount <= 2 ? endpoint.steeringShortMs : endpoint.steeringMs
+            return endsOnMidThoughtPause(partial) ? max(base, midThoughtPauseMs) : base
         }
         if context.isLiveDictating { return engine.liveDictationMs }
         if isTrailing { return endpoint.trailingContinuationMs }
+        if endsOnMidThoughtPause(partial) {
+            return max(midThoughtPauseMs, wordCount <= 2 ? engine.shortMs : engine.fourPlusWordsMs)
+        }
         if isCompleteInstantCommand(partial, lexicon: lexicon) { return engine.instantCommandMs }
         if wordCount <= 2 { return engine.shortMs }
         if wordCount == 3 { return engine.threeWordsMs }
         return engine.fourPlusWordsMs
     }
 
-    /// Fallback commit timer for when room noise keeps the VAD open and no silence is reported.
+    /// Fallback commit timer for when room noise keeps the VAD open and no silence is reported. Speech that
+    /// stopped mid-thought gets the long one: the live transcript can lag a second behind a speaker who goes on.
     public static func fallbackSilenceMs(
         for partial: String,
         lexicon: VoiceLexicon.Resolved = VoiceLexicon.active
     ) -> Int {
         let endpoint = lexicon.endpoint
-        if WakeAndSTTManager.hasTrailingContinuationWord(partial) { return endpoint.fallbackTrailingMs }
+        if WakeAndSTTManager.hasTrailingContinuationWord(partial) || endsOnMidThoughtPause(partial) {
+            return endpoint.fallbackTrailingMs
+        }
         let wordCount = partial.split(separator: " ").count
         return wordCount <= 3 ? endpoint.fallbackShortMs : endpoint.fallbackCompleteMs
     }
@@ -388,6 +422,35 @@ public enum OpenMicAddressee {
         "good morning", "good night", "goodbye", "bye", "hello", "hi "
     ]
 
+    /// Talk about Benson in the third person, as when telling someone else how a command went.
+    private static let narrationCues: [String] = [
+        "it said", "it says", "it did", "it didn't", "it didnt", "it doesn't", "it doesnt", "it knew", "it thought",
+        "it asked", "it tried", "it kept", "it told me", "it gave me", "it showed", "it opened", "it clicked",
+        "it typed", "it started", "it just", "it was like", "it got", "it seemed", "it seems", "it understood",
+        "it misunderstood", "it heard", "it went", "don't think it", "dont think it", "benson said", "benson did",
+        "benson didn't", "jarvis said", "jarvis did"
+    ]
+
+    /// True for an account of what Benson did, told to someone else ("it did, but at first it said ... I don't
+    /// think it knew"): two or more such cues, or one in a long sentence. Not when it starts by naming Benson,
+    /// and not when a later clause asks for something ("it did that again, so open the second one").
+    static func narratesAssistant(_ raw: String, tokens: [String]) -> Bool {
+        guard let first = tokens.first, first != "benson", first != "jarvis" else { return false }
+        let padded = " " + tokens.joined(separator: " ") + " "
+        let hits = narrationCues.filter { padded.contains(" \($0) ") }.count
+        guard hits >= 2 || (hits >= 1 && tokens.count >= 12) else { return false }
+        let clauses = raw.lowercased().split { ",.;!?".contains($0) }.dropFirst()
+        let clauseLeadIns: Set<String> = ["so", "and", "then", "now", "please", "just", "okay", "ok", "but"]
+        for clause in clauses {
+            let ws = Array(words(String(clause)).drop { clauseLeadIns.contains($0) })
+            guard let lead = ws.first else { continue }
+            if commandVerbs.contains(lead) { return false }
+            let joined = ws.joined(separator: " ") + " "
+            if requestLeads.contains(where: { joined.hasPrefix($0 + " ") }) { return false }
+        }
+        return true
+    }
+
     /// Words that mark a mid-task correction ("no, the other one", "wait", "actually use Safari").
     private static let correctionCues: Set<String> = [
         "no", "not", "wait", "actually", "instead", "wrong", "other", "don't", "dont", "cancel",
@@ -403,6 +466,77 @@ public enum OpenMicAddressee {
             .map(String.init)
     }
 
+    private static let correctionLeadIns: Set<String> = ["actually", "no", "nope", "nah", "wait", "sorry", "instead"]
+    /// Commands only after a correction or an adverb ("no, use Safari").
+    private static let choiceVerbs: Set<String> = ["use", "try", "pick", "choose"]
+    /// Adverbs that people put before an instruction ("also open ...", "just click ...").
+    private static let instructionAdverbs: Set<String> = ["also", "just", "maybe", "first"]
+
+    /// How many words from `start` on only lead into the sentence. The last word is always left to be judged.
+    private static func leadInCount(
+        _ tokens: [String], from start: Int = 0, also more: Set<String> = [], lexicon: VoiceLexicon.Resolved
+    ) -> Int {
+        var idx = start
+        while idx < tokens.count - 1, lexicon.leadInWords.contains(tokens[idx]) || more.contains(tokens[idx]) { idx += 1 }
+        return idx
+    }
+
+    /// Whether the sentence opens with a request or a command verb.
+    private static func asksForSomething(_ tokens: ArraySlice<String>, also verbs: Set<String> = []) -> Bool {
+        guard let first = tokens.first else { return false }
+        if commandVerbs.contains(first) || verbs.contains(first) { return true }
+        let joined = tokens.joined(separator: " ") + " "
+        return requestLeads.contains { joined.hasPrefix($0 + " ") }
+    }
+
+    /// Whether the first word, though it can be a command, opens a conversation here: "right, so today..." and not
+    /// "right click that", "look, I told him" and not "look up the address".
+    private static func opensConversation(_ tokens: ArraySlice<String>) -> Bool {
+        guard let first = tokens.first else { return false }
+        let next = tokens.dropFirst().first
+        if (first == "right" || first == "double") && next != "click" { return true }
+        if first == "full" && next != "screen" { return true }
+        if (first == "dark" || first == "light") && next != "mode" { return true }
+        if first == "page" && next != "up" && next != "down" { return true }
+        if first == "new" || first == "next" || first == "previous" {
+            let uiTargets: Set<String> = ["tab", "window", "track", "page", "chat", "note", "email", "message", "song", "video"]
+            return next.map { !uiTargets.contains($0) } ?? true
+        }
+        if first == "look" {
+            let rest = tokens.dropFirst().joined(separator: " ") + " "
+            return chatterOpeners.contains { rest.hasPrefix($0) }
+        }
+        return false
+    }
+
+    /// What speech that is still being heard reads as so far.
+    public enum Opening: Equatable, Sendable {
+        /// An instruction to a computer.
+        case instruction
+        /// Only words that can still lead into one ("okay so", "I want you").
+        case undecided
+        case other
+    }
+
+    /// Reads the opening of a sentence that may not have ended: the instructions `assess` knows, without its
+    /// questions and its looser cues, which speech to someone else has as well.
+    public static func opening(_ partial: String, lexicon: VoiceLexicon.Resolved = VoiceLexicon.active) -> Opening {
+        let tokens = words(partial)
+        guard !tokens.isEmpty else { return .undecided }
+        if VoiceEndpointPolicy.isCompleteInstantCommand(partial, lexicon: lexicon) { return .instruction }
+        let leads = leadInCount(tokens, also: correctionLeadIns.union(instructionAdverbs), lexicon: lexicon)
+        let rest = tokens[leads...]
+        guard let first = rest.first else { return .undecided }
+        if rest.count == 1, lexicon.leadInWords.contains(first) || correctionLeadIns.contains(first) || instructionAdverbs.contains(first)
+            || (opensConversation(rest) && commandVerbs.contains(first)) {
+            return .undecided
+        }
+        if opensConversation(rest) { return .other }
+        if asksForSomething(rest, also: leads > 0 ? choiceVerbs : []) { return .instruction }
+        let soFar = rest.joined(separator: " ") + " "
+        return requestLeads.contains { $0.hasPrefix(soFar) } ? .undecided : .other
+    }
+
     public static func assess(
         _ raw: String,
         lexicon: VoiceLexicon.Resolved = VoiceLexicon.active
@@ -416,26 +550,16 @@ public enum OpenMicAddressee {
         if WakeAndSTTManager.shouldSkipCloudRefine(for: raw) { return .addressed }
 
         // Skip conversational lead-ins before judging the first real word ("okay so open mail").
-        var idx = 0
-        while idx < tokens.count - 1, lexicon.leadInWords.contains(tokens[idx]) {
-            idx += 1
-        }
+        let idx = leadInCount(tokens, lexicon: lexicon)
         let rest = tokens[idx...].joined(separator: " ") + " "
         let first = tokens[idx]
 
-        if requestLeads.contains(where: { rest.hasPrefix($0 + " ") }) { return .addressed }
-        if commandVerbs.contains(first) { return .addressed }
+        if asksForSomething(tokens[idx...]) { return .addressed }
         // Correction lead-ins right before a command ("actually no, click on that video", "wait open that").
-        let correctionLeadIns: Set<String> = ["actually", "no", "nope", "nah", "wait", "sorry", "instead"]
-        var corrIdx = idx
-        while corrIdx < tokens.count - 1, correctionLeadIns.contains(tokens[corrIdx]) || lexicon.leadInWords.contains(tokens[corrIdx]) {
-            corrIdx += 1
-        }
+        let corrIdx = leadInCount(tokens, from: idx, also: correctionLeadIns, lexicon: lexicon)
         if corrIdx > idx {
             let afterCorr = tokens[corrIdx...].joined(separator: " ") + " "
-            if commandVerbs.contains(tokens[corrIdx])
-                || ["use", "try", "pick", "choose"].contains(tokens[corrIdx])
-                || requestLeads.contains(where: { afterCorr.hasPrefix($0 + " ") })
+            if asksForSomething(tokens[corrIdx...], also: choiceVerbs)
                 || afterCorr.hasPrefix("i meant ")
                 || afterCorr.hasPrefix("i mean ") {
                 return .addressed
@@ -487,6 +611,7 @@ public enum OpenMicAddressee {
             }
             return .sideChatter
         }
+        if narratesAssistant(raw, tokens: tokens) { return .sideChatter }
         return .unclear
     }
 
@@ -504,22 +629,9 @@ public enum OpenMicAddressee {
         let tokens = words(raw)
         guard tokens.count >= 2 else { return false }
 
-        var idx = 0
-        while idx < tokens.count - 1, lexicon.leadInWords.contains(tokens[idx]) {
-            idx += 1
-        }
-        let first = tokens[idx]
-        let next = idx + 1 < tokens.count ? tokens[idx + 1] : nil
-        // Guard single-word conversational openers that share a token with compound UI commands
-        // ("right, so today..." vs "right click that") so video/chat speech never flashes the orb.
-        if (first == "right" || first == "double") && next != "click" { return false }
-        if first == "full" && next != "screen" { return false }
-        if (first == "dark" || first == "light") && next != "mode" { return false }
-        if first == "page" && next != "up" && next != "down" { return false }
-        if first == "new" || first == "next" || first == "previous" {
-            let uiTargets: Set<String> = ["tab", "window", "track", "page", "chat", "note", "email", "message", "song", "video"]
-            guard let next, uiTargets.contains(next) else { return false }
-        }
+        // Single-word conversational openers that share a token with a UI command ("right, so today..." vs
+        // "right click that"), so video/chat speech never flashes the orb.
+        if opensConversation(tokens[leadInCount(tokens, lexicon: lexicon)...]) { return false }
         return assess(raw, lexicon: lexicon) == .addressed
     }
 
@@ -540,8 +652,7 @@ public enum OpenMicAddressee {
                 return true
             }
             // Longer steering corrections that include a title/target ("about actually click on that ... video").
-            let correctionLeadIns: Set<String> = ["actually", "no", "nope", "nah", "wait", "sorry", "instead"]
-            let actionStarters: Set<String> = commandVerbs.union(["use", "try", "pick", "choose"])
+            let actionStarters = commandVerbs.union(choiceVerbs)
             let scanLimit = min(4, tokens.count)
             for i in 0..<scanLimit where correctionLeadIns.contains(tokens[i]) {
                 let lookEnd = min(tokens.count, i + 4)
@@ -642,9 +753,11 @@ public enum VoiceIntentClassifier {
 
         switch context {
         case .confirming:
-            if WakeAndSTTManager.matchesAnyPhrase(in: low, phrases: lexicon.denyWords) { return Result(intent: .deny) }
-            if WakeAndSTTManager.matchesAnyPhrase(in: low, phrases: lexicon.confirmWords) { return Result(intent: .confirm) }
-            return Result(intent: .none)
+            switch WakeAndSTTManager.confirmationAnswer(in: low, lexicon: lexicon) {
+            case true?: return Result(intent: .confirm)
+            case false?: return Result(intent: .deny)
+            case nil: return Result(intent: .none)
+            }
 
         case .dormant:
             guard !hypothetical else { return Result(intent: .none) }

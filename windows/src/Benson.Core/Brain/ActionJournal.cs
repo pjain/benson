@@ -134,7 +134,7 @@ public sealed class ActionJournal
     /// <summary>
     /// Builds the pinned <c>USER GOAL:</c> line injected on turns &gt;= 2 so long tasks never lose their goal.
     /// </summary>
-    public static string? PinnedGoalLine(string? goal, int maxLength = 480)
+    public static string? PinnedGoalLine(string? goal, int maxLength = TaskGoal.MaxLength)
     {
         if (string.IsNullOrWhiteSpace(goal))
             return null;

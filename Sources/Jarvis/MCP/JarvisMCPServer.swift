@@ -381,6 +381,7 @@ public enum JarvisMCPServer {
                     dx: nil, dy: nil, text: nil, key: nil, keys: nil, target: nil,
                     url: nil, query: nil, script: nil, command: nil, ms: nil, label: nodeTitle
                 )
+                let outbound = dialogContext(at: cachedNode.center, titles: [nodeTitle, hit?.title], prefs: prefs)
                 if let risk = SafetyGate.evaluateRisk(
                     for: step,
                     frontmostApp: frontName,
@@ -390,7 +391,8 @@ public enum JarvisMCPServer {
                     targetBundleID: hit?.bundleID ?? "",
                     excludedAppNames: prefs.excludedApps,
                     webTainted: true,
-                    privacyShieldEnabled: prefs.enabled
+                    privacyShieldEnabled: prefs.enabled,
+                    outbound: outbound
                 ) {
                     return textContent("Blocked by Benson SafetyGate: \(risk.reason)", isError: true)
                 }
@@ -404,7 +406,8 @@ public enum JarvisMCPServer {
                         targetBundleID: hit.bundleID,
                         excludedAppNames: prefs.excludedApps,
                         webTainted: true,
-                        privacyShieldEnabled: prefs.enabled
+                        privacyShieldEnabled: prefs.enabled,
+                        outbound: outbound
                     ) {
                         return textContent("Blocked by Benson SafetyGate: \(hitRisk.reason)", isError: true)
                     }
@@ -442,7 +445,8 @@ public enum JarvisMCPServer {
                     target,
                     nearPoint: cursor,
                     privacyShieldEnabled: prefs.enabled,
-                    excludedAppNames: prefs.excludedApps
+                    excludedAppNames: prefs.excludedApps,
+                    asLabel: true
                 ) {
                     ocrHit = hit
                     hitPoint = hit.center
@@ -485,17 +489,18 @@ public enum JarvisMCPServer {
                 if let ocrHit, !ocrHit.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     let ocrStep = ActionStep(
                         op: "ocr_click", id: nil, x: nil, y: nil, end_x: nil, end_y: nil,
-                        dx: nil, dy: nil, text: nil, key: nil, keys: nil, target: ocrHit.text,
+                        dx: nil, dy: nil, text: nil, key: nil, keys: nil, target: ocrHit.label,
                         url: nil, query: nil, script: nil, command: nil, ms: nil, label: target
                     )
                     if let ocrRisk = SafetyGate.evaluateRisk(
                         for: ocrStep,
                         frontmostApp: frontName,
                         frontmostBundleID: frontBundle,
-                        targetElementTitle: ocrHit.text,
+                        targetElementTitle: ocrHit.label,
                         excludedAppNames: prefs.excludedApps,
                         webTainted: true,
-                        privacyShieldEnabled: prefs.enabled
+                        privacyShieldEnabled: prefs.enabled,
+                        outbound: dialogContext(at: pt, titles: [ocrHit.label], prefs: prefs)
                     ) {
                         return textContent("Blocked by Benson SafetyGate: \(ocrRisk.reason)", isError: true)
                     }
@@ -537,7 +542,8 @@ public enum JarvisMCPServer {
                 frontmostBundleID: front?.bundleIdentifier ?? "",
                 excludedAppNames: prefs.excludedApps,
                 webTainted: true,
-                privacyShieldEnabled: prefs.enabled
+                privacyShieldEnabled: prefs.enabled,
+                outbound: dialogContext(forKeys: step, prefs: prefs)
             ) {
                 return textContent("Blocked by Benson SafetyGate: \(risk.reason)", isError: true)
             }
@@ -559,7 +565,8 @@ public enum JarvisMCPServer {
                 frontmostBundleID: front?.bundleIdentifier ?? "",
                 excludedAppNames: prefs.excludedApps,
                 webTainted: true,
-                privacyShieldEnabled: prefs.enabled
+                privacyShieldEnabled: prefs.enabled,
+                outbound: dialogContext(forKeys: step, prefs: prefs)
             ) {
                 return textContent("Blocked by Benson SafetyGate: \(risk.reason)", isError: true)
             }
@@ -699,6 +706,22 @@ public enum JarvisMCPServer {
         )
     }
 
+    /// What a plain "OK" would agree to. There is no card here and nobody to ask, so the gate turns it down.
+    private static func dialogContext(at point: CGPoint, titles: [String?], prefs: MCPPreferences) -> SafetyOutboundContext {
+        guard titles.contains(where: { DialogConsequencePolicy.isBareAssent($0 ?? "") }) else { return SafetyOutboundContext() }
+        return SafetyOutboundContext(dialog: AccessibilityEngine.shared.dialog(
+            at: point, privacyShieldEnabled: prefs.enabled, excludedAppNames: prefs.excludedApps
+        ) ?? BrowserPageAgent.shared.dialog(at: point))
+    }
+
+    private static func dialogContext(forKeys step: ActionStep, prefs: MCPPreferences) -> SafetyOutboundContext {
+        guard SafetyGate.answersDialog(step) else { return SafetyOutboundContext() }
+        return SafetyOutboundContext(dialog: AccessibilityEngine.shared.dialogWithKeyboard(
+            bySpace: step.op != "type_text" && !SafetyGate.isSendKeyAction(step),
+            privacyShieldEnabled: prefs.enabled, excludedAppNames: prefs.excludedApps
+        ))
+    }
+
     private static func performSafeClick(
         at pt: CGPoint,
         background: Bool,
@@ -723,7 +746,8 @@ public enum JarvisMCPServer {
             targetBundleID: hit?.bundleID ?? "",
             excludedAppNames: prefs.excludedApps,
             webTainted: true,
-            privacyShieldEnabled: prefs.enabled
+            privacyShieldEnabled: prefs.enabled,
+            outbound: dialogContext(at: pt, titles: [hit?.title], prefs: prefs)
         ) {
             return textContent("Blocked by Benson SafetyGate: \(risk.reason)", isError: true)
         }
@@ -734,8 +758,9 @@ public enum JarvisMCPServer {
                 privacyShieldEnabled: prefs.enabled,
                 excludedAppNames: prefs.excludedApps
             )
-            if axRes.ok {
-                return textContent(axRes.detail)
+            // Not confirmed is not "not pressed": a click now could press it a second time.
+            if axRes.outcome != .notPressed {
+                return textContent(axRes.detail, isError: !axRes.ok)
             }
             InputInjector.shared.clickPreservingCursor(at: pt, clickCount: 1, rightButton: false)
             return textContent("Background clicked (\(Int(pt.x)),\(Int(pt.y))) and restored cursor")

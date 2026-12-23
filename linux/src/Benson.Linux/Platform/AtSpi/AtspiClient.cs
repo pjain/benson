@@ -1,3 +1,4 @@
+using Benson.Core.Abstractions;
 using Benson.Core.Models;
 using Benson.Linux.Platform.DBus;
 using Tmds.DBus.Protocol;
@@ -36,6 +37,7 @@ internal static class AtspiState
     public const int SingleLine = 26;
     public const int Visible = 30;
     public const int ManagesDescendants = 31;
+    public const int IsDefault = 39;
     public const int Checkable = 41;
     public const int ReadOnly = 43;
 
@@ -62,6 +64,7 @@ internal sealed class AtspiClient : IDisposable
     private const string TextIface = "org.a11y.atspi.Text";
     private const string EditableTextIface = "org.a11y.atspi.EditableText";
     private const string ValueIface = "org.a11y.atspi.Value";
+    private const string DocumentIface = "org.a11y.atspi.Document";
 
     public static readonly TimeSpan CallTimeout = TimeSpan.FromMilliseconds(900);
 
@@ -192,6 +195,32 @@ internal sealed class AtspiClient : IDisposable
 
     public async Task<string> GetDescriptionAsync(AtspiRef obj) => await GetStringPropertyAsync(obj, AccessibleIface, "Description").ConfigureAwait(false);
 
+    /// <summary>What the toolkit adds about an element, such as <c>placeholder-text</c> or <c>xml-roles</c>.</summary>
+    public async Task<IReadOnlyDictionary<string, string>> GetAttributesAsync(AtspiRef obj)
+    {
+        try
+        {
+            return await _bus.CallAsync(obj.Bus, obj.Path, AccessibleIface, "GetAttributes", null, null,
+                static (Message m, object? _) =>
+                {
+                    var attributes = new Dictionary<string, string>(StringComparer.Ordinal);
+                    var r = m.GetBodyReader();
+                    var end = r.ReadDictionaryStart();
+                    while (r.HasNext(end))
+                    {
+                        r.AlignStruct();
+                        string name = r.ReadString();
+                        attributes[name] = r.ReadString();
+                    }
+                    return attributes;
+                }, CallTimeout).ConfigureAwait(false);
+        }
+        catch
+        {
+            return new Dictionary<string, string>();
+        }
+    }
+
     public async Task<int> GetChildCountAsync(AtspiRef obj)
     {
         try
@@ -304,18 +333,54 @@ internal sealed class AtspiClient : IDisposable
         }
     }
 
-    public async Task<bool> DoActionAsync(AtspiRef obj, int index)
+    /// <summary>
+    /// Performs an action once. An app that opens a dialog may not answer until the dialog is closed, so no answer
+    /// does not mean that nothing happened.
+    /// </summary>
+    public async Task<PressOutcome> DoActionAsync(AtspiRef obj, int index)
     {
         try
         {
             return await _bus.CallAsync(obj.Bus, obj.Path, ActionIface, "DoAction", "i",
                 (ref MessageWriter w) => w.WriteInt32(index),
-                static (Message m, object? _) => m.GetBodyReader().ReadBool(), TimeSpan.FromSeconds(2)).ConfigureAwait(false);
+                static (Message m, object? _) => m.GetBodyReader().ReadBool(), TimeSpan.FromSeconds(2)).ConfigureAwait(false)
+                ? PressOutcome.Pressed
+                : PressOutcome.NotPressed;
+        }
+        catch (DBusException ex)
+        {
+            return ProvesNothingHappened(ex.ErrorName) ? PressOutcome.NotPressed : PressOutcome.Uncertain;
         }
         catch
         {
-            return false;
+            return PressOutcome.Uncertain;
         }
+    }
+
+    /// <summary>D-Bus errors that say the call never reached a control that takes it.</summary>
+    internal static bool ProvesNothingHappened(string? errorName)
+    {
+        const string prefix = "org.freedesktop.DBus.Error.";
+        return errorName?.StartsWith(prefix, StringComparison.Ordinal) == true
+            && errorName[prefix.Length..] is "UnknownMethod" or "UnknownObject" or "UnknownInterface" or "ServiceUnknown"
+                or "NameHasNoOwner" or "InvalidArgs" or "AccessDenied" or "NotSupported";
+    }
+
+    /// <summary>What shows that an action did something: the control's name and state, and its app's windows.</summary>
+    public async Task<Dictionary<string, string>> PressFactsAsync(AtspiRef obj, AtspiRef? app)
+    {
+        // A read that failed comes back empty and is left out: an app too busy to answer has not changed.
+        var facts = new Dictionary<string, string>(StringComparer.Ordinal);
+        var name = await GetNameAsync(obj).ConfigureAwait(false);
+        if (name.Length > 0) facts["name"] = name;
+        var states = await GetStatesAsync(obj).ConfigureAwait(false);
+        if (states != 0) facts["state"] = states.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        if (app is { } root)
+        {
+            int windows = await GetChildCountAsync(root).ConfigureAwait(false);
+            if (windows > 0) facts["windows"] = windows.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        }
+        return facts;
     }
 
     public async Task<bool> SetTextContentsAsync(AtspiRef obj, string text)
@@ -329,6 +394,24 @@ internal sealed class AtspiClient : IDisposable
         catch
         {
             return false;
+        }
+    }
+
+    /// <summary>
+    /// A document attribute (Document.GetAttributeValue), such as "DocURL" (Firefox) or "URI" (Chromium); empty
+    /// when the object is not a document or does not say.
+    /// </summary>
+    public async Task<string> GetDocumentAttributeAsync(AtspiRef obj, string name)
+    {
+        try
+        {
+            return await _bus.CallAsync(obj.Bus, obj.Path, DocumentIface, "GetAttributeValue", "s",
+                (ref MessageWriter w) => w.WriteString(name),
+                static (Message m, object? _) => m.GetBodyReader().ReadString(), CallTimeout).ConfigureAwait(false);
+        }
+        catch
+        {
+            return string.Empty;
         }
     }
 
@@ -429,6 +512,21 @@ internal sealed class AtspiClient : IDisposable
                     rd.AlignStruct();
                     return new AtspiRef(rd.ReadString(), rd.ReadObjectPathAsString());
                 }, CallTimeout).ConfigureAwait(false);
+            return r.IsNull ? null : r;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    public async Task<AtspiRef?> GetParentAsync(AtspiRef obj)
+    {
+        try
+        {
+            var v = await _bus.GetPropertyAsync(obj.Bus, obj.Path, AccessibleIface, "Parent", CallTimeout).ConfigureAwait(false);
+            if (v.Type != VariantValueType.Struct || v.Count < 2) return null;
+            var r = new AtspiRef(v.GetItem(0).GetString(), v.GetItem(1).GetObjectPathAsString());
             return r.IsNull ? null : r;
         }
         catch

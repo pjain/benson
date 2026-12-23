@@ -222,6 +222,10 @@ public sealed record VoiceLexicon
         [JsonPropertyName("deny")]
         public required string[] Deny { get; init; }
 
+        /// <summary>A plain yes. It approves only when it is the whole answer.</summary>
+        [JsonPropertyName("yes")]
+        public required string[] Yes { get; init; }
+
         [JsonPropertyName("sleepPhrases")]
         public required string[] SleepPhrases { get; init; }
 
@@ -244,6 +248,7 @@ public sealed record VoiceLexicon
             return SequenceEquals(Stop, other.Stop)
                 && SequenceEquals(Confirm, other.Confirm)
                 && SequenceEquals(Deny, other.Deny)
+                && SequenceEquals(Yes, other.Yes)
                 && SequenceEquals(SleepPhrases, other.SleepPhrases)
                 && SequenceEquals(SleepExact, other.SleepExact)
                 && SequenceEquals(Filler, other.Filler)
@@ -272,13 +277,17 @@ public sealed record VoiceLexicon
         [JsonPropertyName("deny")]
         public required string[] Deny { get; init; }
 
+        [JsonPropertyName("yes")]
+        public required string[] Yes { get; init; }
+
         public bool Equals(LocalePack? other)
         {
             if (ReferenceEquals(this, other)) return true;
             if (other is null) return false;
             return SequenceEquals(Stop, other.Stop)
                 && SequenceEquals(Confirm, other.Confirm)
-                && SequenceEquals(Deny, other.Deny);
+                && SequenceEquals(Deny, other.Deny)
+                && SequenceEquals(Yes, other.Yes);
         }
 
         public override int GetHashCode()
@@ -331,6 +340,7 @@ public sealed record VoiceLexicon
         public IReadOnlySet<string> StopWords { get; }
         public IReadOnlySet<string> ConfirmWords { get; }
         public IReadOnlySet<string> DenyWords { get; }
+        public IReadOnlySet<string> YesWords { get; }
         public IReadOnlySet<string> FillerWords { get; }
         public IReadOnlySet<string> ContinuationWords { get; }
         public IReadOnlySet<string> ShortAnswerWords { get; }
@@ -371,6 +381,7 @@ public sealed record VoiceLexicon
             var stop = new HashSet<string>(lexicon.English.Stop, StringComparer.Ordinal);
             var confirm = new HashSet<string>(lexicon.English.Confirm, StringComparer.Ordinal);
             var deny = new HashSet<string>(lexicon.English.Deny, StringComparer.Ordinal);
+            var yes = new HashSet<string>(lexicon.English.Yes, StringComparer.Ordinal);
             foreach (var code in langs)
             {
                 if (lexicon.Locales.TryGetValue(code, out var pack))
@@ -378,12 +389,14 @@ public sealed record VoiceLexicon
                     stop.UnionWith(pack.Stop);
                     confirm.UnionWith(pack.Confirm);
                     deny.UnionWith(pack.Deny);
+                    yes.UnionWith(pack.Yes);
                 }
             }
 
             StopWords = stop;
             ConfirmWords = confirm;
             DenyWords = deny;
+            YesWords = yes;
             FillerWords = new HashSet<string>(lexicon.English.Filler, StringComparer.Ordinal);
             ContinuationWords = new HashSet<string>(lexicon.English.Continuation, StringComparer.Ordinal);
             ShortAnswerWords = new HashSet<string>(lexicon.English.ShortAnswers, StringComparer.Ordinal);
@@ -416,6 +429,7 @@ public sealed record VoiceLexicon
         && English.Stop is { Length: > 0 }
         && English.Confirm is { Length: > 0 }
         && English.Deny is { Length: > 0 }
+        && English.Yes is not null
         && English.SleepExact is { Length: > 0 }
         && English.SleepPhrases is not null
         && English.Filler is not null
@@ -437,7 +451,7 @@ public sealed record VoiceLexicon
         && Endpoint.Earlybird.FourPlusWordsMs > 0
         && Endpoint.Apple.FourPlusWordsMs > 0
         && Endpoint.OpenSessionIdleSeconds > 0
-        && Locales.Values.All(p => p is not null && p.Stop is not null && p.Confirm is not null && p.Deny is not null);
+        && Locales.Values.All(p => p is not null && p.Stop is not null && p.Confirm is not null && p.Deny is not null && p.Yes is not null);
 
     public static VoiceLexicon? Decode(ReadOnlySpan<byte> utf8Json)
     {
@@ -687,7 +701,8 @@ public sealed record VoiceLexicon
                 ["benson"] =
                 [
                     "penson", "vincent", "bensen", "bensin", "bentsen", "bentson", "bensons", "jensen", "hanson",
-                    "incent", "enson", "ensen", "inson", "venson", "vinson", "menson", "fenson"
+                    "incent", "enson", "ensen", "inson", "venson", "vinson", "menson", "fenson",
+                    "benes", "baynes", "bainson", "bains"
                 ]
             },
             FuzzyBlockedWords =
@@ -745,7 +760,7 @@ public sealed record VoiceLexicon
                 InstantCommandMs = 300,
                 LiveDictationMs = 600,
                 MinSinceTextMs = 120,
-                SpeculativeDraftMs = 240
+                SpeculativeDraftMs = 150
             },
             Apple = new EngineEndpointConfig
             {
@@ -755,14 +770,14 @@ public sealed record VoiceLexicon
                 InstantCommandMs = 340,
                 LiveDictationMs = 720,
                 MinSinceTextMs = 160,
-                SpeculativeDraftMs = 260
+                SpeculativeDraftMs = 180
             },
             TrailingContinuationMs = 2200,
             PureScrollMs = 240,
             SteeringTrailingMs = 1800,
             SteeringShortMs = 620,
             SteeringMs = 440,
-            PerceptionWarmupMs = 220,
+            PerceptionWarmupMs = 130,
             FallbackCompleteMs = 850,
             FallbackShortMs = 1100,
             FallbackTrailingMs = 2500,
@@ -792,8 +807,9 @@ public sealed record VoiceLexicon
         English = new EnglishPack
         {
             Stop = ["stop", "abort", "halt", "freeze"],
-            Confirm = ["confirm", "confirm action", "approve", "approved", "go ahead"],
+            Confirm = ["allow", "confirm", "confirm action", "approve", "approved", "go ahead"],
             Deny = ["cancel", "no", "stop", "abort", "never mind", "deny"],
+            Yes = ["yes", "yeah", "yep", "yup"],
             SleepPhrases =
             [
                 "stop listening", "pause listening", "quit listening", "turn off listening",
@@ -835,38 +851,44 @@ public sealed record VoiceLexicon
             ["es"] = new LocalePack
             {
                 Stop = ["alto", "detente", "para", "basta"],
-                Confirm = ["confirmar", "confirmo", "confirma", "adelante", "aprobar"],
-                Deny = ["cancelar", "cancela", "no", "alto", "olv\u00eddalo"]
+                Confirm = ["confirmar", "confirmo", "confirma", "adelante", "aprobar", "permitir", "permite"],
+                Deny = ["cancelar", "cancela", "no", "alto", "olv\u00eddalo", "denegar"],
+                Yes = ["s\u00ed", "si"]
             },
             ["fr"] = new LocalePack
             {
                 Stop = ["arr\u00eate", "arr\u00eater", "stoppe", "stop"],
-                Confirm = ["confirmer", "confirme", "valider", "vas-y", "approuver"],
-                Deny = ["annuler", "annule", "non", "arr\u00eate", "laisse tomber"]
+                Confirm = ["confirmer", "confirme", "valider", "vas-y", "approuver", "autoriser", "autorise"],
+                Deny = ["annuler", "annule", "non", "arr\u00eate", "laisse tomber", "refuser", "pas"],
+                Yes = ["oui", "ouais"]
             },
             ["de"] = new LocalePack
             {
                 Stop = ["stopp", "halt", "anhalten", "abbrechen"],
-                Confirm = ["best\u00e4tigen", "best\u00e4tige", "best\u00e4tigt", "mach weiter", "genehmigen"],
-                Deny = ["abbrechen", "nein", "stopp", "vergiss es"]
+                Confirm = ["best\u00e4tigen", "best\u00e4tige", "best\u00e4tigt", "mach weiter", "genehmigen", "erlauben", "erlaube"],
+                Deny = ["abbrechen", "nein", "stopp", "vergiss es", "ablehnen", "nicht"],
+                Yes = ["ja"]
             },
             ["it"] = new LocalePack
             {
                 Stop = ["ferma", "fermati", "basta", "stop"],
-                Confirm = ["conferma", "confermo", "confermare", "procedi", "approva"],
-                Deny = ["annulla", "annullare", "no", "ferma", "lascia stare"]
+                Confirm = ["conferma", "confermo", "confermare", "procedi", "approva", "consenti", "permetti"],
+                Deny = ["annulla", "annullare", "no", "ferma", "lascia stare", "nega", "non"],
+                Yes = ["s\u00ec", "si"]
             },
             ["pt"] = new LocalePack
             {
                 Stop = ["pare", "para", "parar", "chega"],
-                Confirm = ["confirmar", "confirmo", "confirma", "pode ir", "aprovar"],
-                Deny = ["cancelar", "cancela", "n\u00e3o", "pare", "esquece"]
+                Confirm = ["confirmar", "confirmo", "confirma", "pode ir", "aprovar", "permitir", "permite"],
+                Deny = ["cancelar", "cancela", "n\u00e3o", "pare", "esquece", "negar"],
+                Yes = ["sim"]
             },
             ["nl"] = new LocalePack
             {
                 Stop = ["stop", "halt", "ophouden"],
-                Confirm = ["bevestig", "bevestigen", "ga door", "goedkeuren"],
-                Deny = ["annuleer", "annuleren", "nee", "stop", "laat maar"]
+                Confirm = ["bevestig", "bevestigen", "ga door", "goedkeuren", "toestaan"],
+                Deny = ["annuleer", "annuleren", "nee", "stop", "laat maar", "weigeren", "niet"],
+                Yes = ["ja"]
             }
         }
     };

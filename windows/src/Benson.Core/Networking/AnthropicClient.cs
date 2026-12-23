@@ -3,6 +3,7 @@ using System.Net;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using Benson.Core.Brain;
 using Benson.Core.Models;
 using Benson.Core.Security;
 
@@ -42,23 +43,6 @@ public sealed class AnthropicClient : IJarvisLLMClient
     public const double ServerWebSearchUsdPerSearch = 0.01;
 
     private static readonly Uri DefaultEndpointUri = new("https://api.anthropic.com/v1/messages");
-
-    private static readonly string[] ForcedToolChoiceRejectedFamilies =
-    [
-        "sonnet-5-5", "sonnet-5.5",
-        "opus-5-5", "opus-5.5",
-        "fable-5-1", "fable-5.1", "fable-5-2", "fable-5.2",
-        "mythos-5-1", "mythos-5.1", "mythos-5-2", "mythos-5.2"
-    ];
-
-    private static readonly string[] PerMessageEffortFamilies =
-    [
-        "haiku-5-5", "haiku-5.5",
-        "sonnet-5-5", "sonnet-5.5",
-        "opus-5-5", "opus-5.5",
-        "fable-5-1", "fable-5.1", "fable-5-2", "fable-5.2",
-        "mythos-5-1", "mythos-5.1", "mythos-5-2", "mythos-5.2"
-    ];
 
     private static readonly string[] EffortOrder = ["low", "medium", "high", "xhigh", "max"];
 
@@ -173,29 +157,16 @@ public sealed class AnthropicClient : IJarvisLLMClient
             LlmNetworking.Prewarm(uri, _streamClient);
     }
 
-    public static bool SupportsPerMessageEffort(string? modelId)
-    {
-        string m = (modelId ?? string.Empty).Trim().ToLowerInvariant();
-        if (m.Length == 0)
-            return false;
-        foreach (string family in PerMessageEffortFamilies)
-        {
-            if (m.Contains(family, StringComparison.Ordinal))
-                return true;
-        }
-        return m.EndsWith("opus-5", StringComparison.Ordinal);
-    }
+    public static bool SupportsPerMessageEffort(string? modelId) =>
+        TurnReasoningPolicy.SupportsPerMessageEffort(modelId);
 
     public static bool ModelRejectsForcedToolChoice(string? modelId)
     {
         string m = (modelId ?? string.Empty).Trim().ToLowerInvariant();
         if (m.Length == 0)
             return false;
-        foreach (string family in ForcedToolChoiceRejectedFamilies)
-        {
-            if (m.Contains(family, StringComparison.Ordinal))
-                return true;
-        }
+        if (TurnReasoningPolicy.RejectsForcedToolChoice(m))
+            return true;
         lock (RuntimeFlagsLock)
             return ForcedToolChoiceRejectedModels.Contains(m);
     }

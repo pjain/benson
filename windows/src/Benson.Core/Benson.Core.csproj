@@ -7,7 +7,7 @@
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <RootNamespace>Benson.Core</RootNamespace>
     <AssemblyName>Benson.Core</AssemblyName>
-    <Version>0.5.14</Version>
+    <Version>0.8.1</Version>
     <TreatWarningsAsErrors>false</TreatWarningsAsErrors>
     <Deterministic>true</Deterministic>
   </PropertyGroup>
@@ -24,5 +24,9 @@
     <AssemblyMetadata Include="BensonUpdateManifestUrl" Value="$(BensonUpdateManifestUrl)" />
     <!-- Ed25519 signatures; .NET has none of its own. -->
     <PackageReference Include="BouncyCastle.Cryptography" Version="2.7.0" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="Benson.Tests" />
   </ItemGroup>
 </Project>

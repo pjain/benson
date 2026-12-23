@@ -2,6 +2,7 @@ using System.Globalization;
 using System.Text;
 using System.Text.RegularExpressions;
 using Benson.Core.Models;
+using Benson.Core.Vision;
 
 namespace Benson.Core.Security;
 
@@ -268,7 +269,8 @@ public static class PrivacyRedactor
     }
 
     /// <summary>
-    /// Search OCR lines (normalized top-left [0,1] coordinates) skipping secret-bearing lines.
+    /// Search OCR lines (normalized top-left [0,1] coordinates) skipping secret-bearing lines. Text that stands
+    /// alone like a control's label wins over the same word inside a sentence, then the nearest wins.
     /// </summary>
     public static OcrHit? SearchLines(
         IReadOnlyList<OcrLine> lines,
@@ -279,30 +281,41 @@ public static class PrivacyRedactor
     {
         var q = (query ?? string.Empty).Trim();
         if (q.Length == 0 || lines.Count == 0) return null;
-        var qLow = q.ToLowerInvariant();
-        var candidates = new List<(OcrHit Hit, bool IsExact)>();
+        var hits = new List<OcrHit>();
+        List<OcrLine>? onScreen = null;
 
-        foreach (var line in lines)
+        for (int i = 0; i < lines.Count; i++)
         {
+            var line = lines[i];
             var str = line.Text ?? string.Empty;
             if (str.Length == 0) continue;
-            if (privacyShieldEnabled && ContainsSecret(str)) continue;
-            bool isExact = str.Trim().Equals(qLow, StringComparison.OrdinalIgnoreCase);
-            int idx = 0;
-            while ((idx = str.IndexOf(q, idx, StringComparison.OrdinalIgnoreCase)) >= 0)
+            int idx = str.IndexOf(q, StringComparison.OrdinalIgnoreCase);
+            if (idx < 0 || (privacyShieldEnabled && ContainsSecret(str))) continue;
+            onScreen ??= lines.Select(l => OnScreen(l, logicalBounds)).ToList();
+            for (; idx >= 0; idx = str.IndexOf(q, idx + q.Length, StringComparison.OrdinalIgnoreCase))
             {
-                var normRect = EstimateSubstringBounds(line, idx, q.Length);
-                var rect = new RectD(
-                    logicalBounds.X + normRect.X * logicalBounds.Width,
-                    logicalBounds.Y + normRect.Y * logicalBounds.Height,
-                    normRect.Width * logicalBounds.Width,
-                    normRect.Height * logicalBounds.Height);
-                candidates.Add((new OcrHit(str.Substring(idx, q.Length), rect.Center, rect, line.Confidence), isExact));
-                idx += q.Length;
+                var rect = OnScreen(EstimateSubstringBounds(line, idx, q.Length), logicalBounds);
+                var (standing, label) = OnScreenLabelSearch.Describe(onScreen, i, idx, q.Length);
+                hits.Add(new OcrHit(str.Substring(idx, q.Length), rect.Center, rect, line.Confidence, standing, label));
             }
         }
-        return SelectBestOcrHit(candidates, nearPoint);
+        if (hits.Count == 0) return null;
+        var top = hits.Max(h => h.Standing);
+        return SelectBestOcrHit(hits.Select(h => (h, h.Standing == top)).ToList(), nearPoint);
     }
+
+    private static RectD OnScreen(RectD normalized, RectD bounds) => new(
+        bounds.X + normalized.X * bounds.Width,
+        bounds.Y + normalized.Y * bounds.Height,
+        normalized.Width * bounds.Width,
+        normalized.Height * bounds.Height);
+
+    private static OcrLine OnScreen(OcrLine line, RectD bounds) => line with
+    {
+        Text = line.Text ?? string.Empty,
+        NormalizedBounds = OnScreen(line.NormalizedBounds, bounds),
+        Words = line.Words?.Select(w => w with { NormalizedBounds = OnScreen(w.NormalizedBounds, bounds) }).ToList()
+    };
 
     private static RectD EstimateSubstringBounds(OcrLine line, int startIdx, int length)
     {

@@ -10,15 +10,39 @@ namespace Benson.Core.Security;
 /// <summary>
 /// Additional context the security gate needs when evaluating outbound sends and links.
 /// </summary>
+/// <param name="Dialog">The dialog the step would answer: the one around the control it presses, or the one that takes the keys.</param>
+/// <param name="UserCommand">The user's current command, in their own words. Empty when the step does not come straight from them.</param>
+/// <param name="RecentTypedText">What was typed and has not been sent yet.</param>
+/// <param name="Message">The whole message as it stands in its field, for the question. Empty: <paramref name="RecentTypedText"/> is all of it.</param>
+/// <param name="Field">What the field with the keyboard is for.</param>
+/// <param name="UserWords">What the user said in this command and the recent ones, never what a page says.</param>
 public sealed record SafetyOutboundContext(
     string RecentTypedText = "",
     string WindowTitle = "",
     bool ConfirmSends = true,
     bool GuardUnrequestedLinks = true,
     IReadOnlySet<string>? SearchResultUrls = null,
-    string BrowserUrl = "")
+    string BrowserUrl = "",
+    bool UserAskedToSubmit = false,
+    DialogFacts? Dialog = null,
+    string UserCommand = "",
+    string Message = "",
+    MessageField Field = MessageField.Message,
+    string UserWords = "")
 {
     public static readonly SafetyOutboundContext Default = new();
+
+    /// <summary>
+    /// True when Enter alone picks the person or moves on to the next field, so nothing is sent. After web content that
+    /// needs the user's own words in the field, as a page can call its field anything.
+    /// </summary>
+    internal bool EnterOnlyPicks(IReadOnlyList<string> keys, bool webTainted) =>
+        Field != MessageField.Message && keys.Count == 1 &&
+        (!webTainted || OutboundSendPolicy.TextIsUserDictation(RecentTypedText, UserWords));
+
+    /// <summary>What was in the field before goes out too, so that must be the user's own words as well.</summary>
+    internal bool IsOwnPromptToAssistant(string app) =>
+        OutboundSendPolicy.IsOwnPromptToAssistant($"{RecentTypedText}\n{Message}", UserWords, app, WindowTitle, BrowserUrl);
 }
 
 /// <summary>
@@ -38,9 +62,15 @@ public sealed class SafetyGate
     private readonly object _lock = new();
     private TaskCompletionSource<bool>? _confirmationTcs;
     private CancellationTokenSource? _timeoutCts;
-    private SafetyRisk? _pendingRisk;
     private Action<PendingConfirmation?>? _activeSetPending;
-    private readonly HashSet<string> _sessionAllowedKeys = new(StringComparer.Ordinal);
+    /// <summary>What the question on screen is about.</summary>
+    private SafetyRisk? _pendingRisk;
+    /// <summary>The message the user's last answer was about, when that answer may have been a yes in other words.</summary>
+    private (string Text, string Place, long At)? _agreedMessage;
+    private static readonly TimeSpan AgreementLifetime = TimeSpan.FromSeconds(60);
+
+    /// <summary>Tests put their own clock here.</summary>
+    internal TimeProvider Clock { get; init; } = TimeProvider.System;
 
     public static readonly string[] HardBlockedCredentialPatterns =
     [
@@ -352,40 +382,15 @@ public sealed class SafetyGate
         "instagram.com/direct"
     ];
 
-    public static string SessionAllowKey(SafetyRisk risk)
+    /// <summary>
+    /// Tells one exact risk from another, so a step the user just allowed is not asked about again when the
+    /// same check runs right before the click, and any other finding is.
+    /// </summary>
+    public static string RiskKey(SafetyRisk risk)
     {
         var payload = risk.FullPayload ?? risk.Preview ?? string.Empty;
         var canonical = $"{(risk.Reason ?? string.Empty).ToLowerInvariant()}|{(risk.Summary ?? string.Empty).ToLowerInvariant()}|{payload}";
         return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(canonical))).ToLowerInvariant();
-    }
-
-    public static bool IsSessionAllowable(SafetyRisk risk)
-    {
-        if (risk.HardBlocked || !risk.AllowSessionRemember) return false;
-        var reasonLow = (risk.Reason ?? string.Empty).ToLowerInvariant();
-        return !reasonLow.Contains("shell", StringComparison.Ordinal) &&
-               !reasonLow.Contains("script", StringComparison.Ordinal) &&
-               !reasonLow.Contains("browser script", StringComparison.Ordinal) &&
-               !reasonLow.Contains("web-tainted", StringComparison.Ordinal) &&
-               !reasonLow.Contains("after web content", StringComparison.Ordinal) &&
-               !reasonLow.Contains("after viewing web content", StringComparison.Ordinal);
-    }
-
-    public void ClearSessionAllowlist()
-    {
-        lock (_lock) _sessionAllowedKeys.Clear();
-    }
-
-    public void AllowForSession(SafetyRisk risk)
-    {
-        if (!IsSessionAllowable(risk)) return;
-        lock (_lock) _sessionAllowedKeys.Add(SessionAllowKey(risk));
-    }
-
-    public bool IsAllowedForSession(SafetyRisk risk)
-    {
-        if (!IsSessionAllowable(risk)) return false;
-        lock (_lock) return _sessionAllowedKeys.Contains(SessionAllowKey(risk));
     }
 
     public static SafetyRisk? EvaluateRisk(
@@ -415,6 +420,27 @@ public sealed class SafetyGate
         var effectiveDisplayApp = string.IsNullOrEmpty(effectiveApp) ? effectiveProc : effectiveApp;
         bool isTerminal = TerminalAndScriptingApps.Contains(effectiveAppNorm) || TerminalAndScriptingApps.Contains(effectiveProcNorm);
         bool isBrowser = IsBrowserApp(effectiveApp) || IsBrowserApp(effectiveProc);
+
+        // Enter in a dialog presses its default button, so it is judged like a click on that button.
+        SafetyRisk? DialogAnswerRisk()
+        {
+            if (effectiveOutbound.Dialog is not { } dialog || !AnswersDialog(action)) return null;
+            if (dialog.DefaultButton.Length == 0) return DialogRisk(effectiveOutbound, string.Empty, "Press Enter", webTainted);
+            return EvaluateRisk(
+                new ActionStep { Op = "press", Label = dialog.DefaultButton },
+                frontmostApp,
+                frontmostProcessOrBundle,
+                dialog.DefaultButton,
+                targetAppName,
+                targetProcessOrBundle,
+                excludedAppNames,
+                webTainted,
+                allowedWebHosts,
+                frontmostPid,
+                targetPid,
+                privacyShieldEnabled,
+                outbound);
+        }
 
         if (UiOps.Contains(action.Op))
         {
@@ -463,7 +489,6 @@ public sealed class SafetyGate
                         "Potentially privileged, shell-bridging, or outbound script",
                         "Run automation script",
                         Truncate(raw, 120),
-                        AllowSessionRemember: false,
                         FullPayload: raw,
                         IgnoresGlobalToggle: webTainted);
                 }
@@ -505,7 +530,6 @@ public sealed class SafetyGate
                         reason,
                         "Watch screen",
                         Truncate(preview, 120),
-                        AllowSessionRemember: !webTainted && string.IsNullOrEmpty(thenCmd) && !riskyCondition,
                         FullPayload: preview,
                         IgnoresGlobalToggle: webTainted);
                 }
@@ -546,7 +570,6 @@ public sealed class SafetyGate
                             : "This command will run later by itself",
                         string.IsNullOrEmpty(later) ? "Schedule a reminder" : $"Schedule: {Truncate(later, 48)}",
                         Truncate(payload, 160),
-                        AllowSessionRemember: false,
                         FullPayload: payload,
                         AutoProceedSeconds: null,
                         IgnoresGlobalToggle: webTainted);
@@ -638,7 +661,7 @@ public sealed class SafetyGate
                 if ((TerminalAndScriptingApps.Contains(normName) || TerminalAndScriptingApps.Contains(appKey) ||
                      TerminalAndScriptingApps.Contains(fileBase)) && webTainted)
                 {
-                    return new SafetyRisk("Opening terminal/scripting app after web content", $"Open {target}", target, AllowSessionRemember: false, IgnoresGlobalToggle: true);
+                    return new SafetyRisk("Opening terminal/scripting app after web content", $"Open {target}", target, IgnoresGlobalToggle: true);
                 }
                 break;
             }
@@ -656,7 +679,7 @@ public sealed class SafetyGate
                 }
                 if (webTainted && (hasEnc || MatchesDangerousShellPattern(norm, pathSepNorm, rawLow) || HasUncOrDoubleSlash(txt) || PrivacyRedactor.ContainsSecret(txt)))
                 {
-                    return new SafetyRisk("Staging shell/sensitive payload to clipboard after web content", "Copy text to clipboard", Truncate(txt, 80), AllowSessionRemember: false, FullPayload: txt, IgnoresGlobalToggle: true);
+                    return new SafetyRisk("Staging shell/sensitive payload to clipboard after web content", "Copy text to clipboard", Truncate(txt, 80), FullPayload: txt, IgnoresGlobalToggle: true);
                 }
                 break;
             }
@@ -665,6 +688,7 @@ public sealed class SafetyGate
             case "ax_set_value":
             case "replace_selection":
             {
+                if (DialogAnswerRisk() is { } typedAnswer) return typedAnswer;
                 var txt = action.Text ?? string.Empty;
                 if (isBrowser)
                 {
@@ -681,7 +705,7 @@ public sealed class SafetyGate
                 }
                 if (action.Op == "replace_selection" && webTainted)
                 {
-                    return new SafetyRisk("Replacing selected text after viewing web content requires confirmation", "Replace selected text", Truncate(txt, 80), AllowSessionRemember: false, FullPayload: txt, IgnoresGlobalToggle: true);
+                    return new SafetyRisk("Replacing selected text after viewing web content requires confirmation", "Replace selected text", Truncate(txt, 80), FullPayload: txt, IgnoresGlobalToggle: true);
                 }
                 break;
             }
@@ -694,7 +718,6 @@ public sealed class SafetyGate
                         $"Right-clicking inside {effectiveDisplayApp} in web-tainted session may paste clipboard (QuickEdit)",
                         $"Right-click in {effectiveDisplayApp}",
                         Truncate(action.Label ?? action.Target ?? effectiveDisplayApp, 80),
-                        AllowSessionRemember: false,
                         IgnoresGlobalToggle: true);
                 }
                 break;
@@ -703,25 +726,8 @@ public sealed class SafetyGate
             case "hotkey":
             case "key":
             {
-                var rawTokens = action.Keys ?? (action.Key is not null ? new List<string> { action.Key } : []);
-                var keyList = new List<string>();
-                foreach (var token in rawTokens)
-                {
-                    var t = (token ?? string.Empty).Trim();
-                    if (t.Contains('+') && t.Length > 1)
-                    {
-                        foreach (var part in t.Split('+', StringSplitOptions.RemoveEmptyEntries))
-                        {
-                            var normalizedPart = NormalizeKeyToken(part);
-                            if (normalizedPart.Length > 0) keyList.Add(normalizedPart);
-                        }
-                    }
-                    else if (t.Length > 0)
-                    {
-                        var normalizedTok = NormalizeKeyToken(t);
-                        if (normalizedTok.Length > 0) keyList.Add(normalizedTok);
-                    }
-                }
+                var keyList = KeyTokens(action);
+
                 bool hasCmd = keyList.Any(IsWinModifier);
                 bool hasCtrl = keyList.Any(IsCtrlModifier);
                 bool hasAlt = keyList.Any(IsAltModifier);
@@ -735,20 +741,20 @@ public sealed class SafetyGate
 
                 if (hasShift && hasDelete && (hasCmd || (!hasCtrl && !hasAlt) || isExplorer || isFinder))
                 {
-                    return new SafetyRisk("Irreversible delete / Empty Trash shortcut requires confirmation", $"Press {preview}", preview, AllowSessionRemember: !webTainted);
+                    return new SafetyRisk("Irreversible delete / Empty Trash shortcut requires confirmation", $"Press {preview}", preview);
                 }
                 if ((isFinder && hasCmd && hasDelete) ||
                     (isExplorer && ((hasForwardDelete && !hasCtrl && !hasAlt) || (hasCtrl && keyList.Contains("d")))))
                 {
-                    return new SafetyRisk("Deleting file in Explorer requires confirmation", $"Press {preview} in {effectiveDisplayApp}", preview, AllowSessionRemember: !webTainted);
+                    return new SafetyRisk("Deleting file in Explorer requires confirmation", $"Press {preview} in {effectiveDisplayApp}", preview);
                 }
                 if (webTainted && ((hasAlt && keyList.Contains("f4")) || ((hasCmd || hasCtrl) && keyList.Contains("q"))))
                 {
-                    return new SafetyRisk("Closing application after web content requires confirmation", $"Press {preview}", preview, AllowSessionRemember: false, IgnoresGlobalToggle: true);
+                    return new SafetyRisk("Closing application after web content requires confirmation", $"Press {preview}", preview, IgnoresGlobalToggle: true);
                 }
                 if (webTainted && hasCtrl && hasShift && hasDelete)
                 {
-                    return new SafetyRisk("Clear data / delete shortcut after web content requires confirmation", $"Press {preview}", preview, AllowSessionRemember: false, IgnoresGlobalToggle: true);
+                    return new SafetyRisk("Clear data / delete shortcut after web content requires confirmation", $"Press {preview}", preview, IgnoresGlobalToggle: true);
                 }
                 if (webTainted && (
                         (hasCmd && !hasCtrl && !hasAlt && !hasShift && !hasNonModifier) ||
@@ -756,7 +762,7 @@ public sealed class SafetyGate
                         (hasCtrl && keyList.Any(k => k is "esc" or "escape")) ||
                         (hasAlt && keyList.Contains("space"))))
                 {
-                    return new SafetyRisk("Launching system Run/Search shortcut after web content", $"Press {preview}", preview, AllowSessionRemember: false, IgnoresGlobalToggle: true);
+                    return new SafetyRisk("Launching system Run/Search shortcut after web content", $"Press {preview}", preview, IgnoresGlobalToggle: true);
                 }
                 if (isTerminal && webTainted)
                 {
@@ -765,17 +771,19 @@ public sealed class SafetyGate
                         (hasCtrl && keyList.Any(k => k is "m" or "j")) ||
                         keyList.Any(k => k is "return" or "enter"))
                     {
-                        return new SafetyRisk($"Pasting or executing inside {effectiveDisplayApp} after web content", $"Press {preview} in {effectiveDisplayApp}", preview, AllowSessionRemember: false, IgnoresGlobalToggle: true);
+                        return new SafetyRisk($"Pasting or executing inside {effectiveDisplayApp} after web content", $"Press {preview} in {effectiveDisplayApp}", preview, IgnoresGlobalToggle: true);
                     }
                 }
-                // Return, Enter, Ctrl+Enter, or Cmd+Return after typing in a chat or mail app sends the message:
-                // explicit confirmation with no auto-proceed when web-tainted, or 3s countdown when untainted.
+                // Return, Enter, Ctrl+Enter, or Cmd+Return after typing in a chat or mail app sends the message: show it,
+                // and ask whether to send it.
                 if ((effectiveOutbound.ConfirmSends || webTainted) &&
                     IsSendKeyCombo(keyList) &&
-                    SendRiskIfMessaging(effectiveDisplayApp, effectiveOutbound, preview, webTainted) is { } sendKeyRisk)
+                    !effectiveOutbound.EnterOnlyPicks(keyList, webTainted) &&
+                    SendRiskIfMessaging(effectiveDisplayApp, effectiveOutbound, webTainted) is { } sendKeyRisk)
                 {
                     return sendKeyRisk;
                 }
+                if (DialogAnswerRisk() is { } keyAnswer) return keyAnswer;
                 break;
             }
 
@@ -802,7 +810,6 @@ public sealed class SafetyGate
                             "Opening a local, private-network, or non-standard-port URL after web content requires explicit confirmation.",
                             $"Open local URL {uri.Host}",
                             Truncate(uri.AbsoluteUri, 100),
-                            AllowSessionRemember: false,
                             FullPayload: uri.AbsoluteUri,
                             AutoProceedSeconds: null,
                             IgnoresGlobalToggle: true);
@@ -817,7 +824,6 @@ public sealed class SafetyGate
                             "Possible URL data exfiltration after web content",
                             $"Open URL on {uri.Host}",
                             Truncate(uri.AbsoluteUri, 100),
-                            AllowSessionRemember: false,
                             FullPayload: uri.AbsoluteUri,
                             AutoProceedSeconds: null,
                             IgnoresGlobalToggle: true);
@@ -836,7 +842,6 @@ public sealed class SafetyGate
                                     : "Link to an unrequested subdomain after web content requires explicit confirmation",
                                 $"Open URL on {uri.Host}",
                                 Truncate(uri.AbsoluteUri, 100),
-                                AllowSessionRemember: false,
                                 FullPayload: uri.AbsoluteUri,
                                 AutoProceedSeconds: null,
                                 IgnoresGlobalToggle: true);
@@ -845,7 +850,6 @@ public sealed class SafetyGate
                             "Link to a site you did not ask for, opened after reading web content.",
                             $"Open {uri.Host}",
                             Truncate(uri.AbsoluteUri, 100),
-                            AllowSessionRemember: false,
                             FullPayload: uri.AbsoluteUri,
                             AutoProceedSeconds: null,
                             IgnoresGlobalToggle: true);
@@ -874,7 +878,6 @@ public sealed class SafetyGate
                             $"Background fetch to unrequested domain ({hostLow}) after web content",
                             $"Fetch {hostLow}",
                             Truncate(uri.AbsoluteUri, 100),
-                            AllowSessionRemember: false,
                             FullPayload: uri.AbsoluteUri,
                             IgnoresGlobalToggle: true);
                     }
@@ -916,7 +919,6 @@ public sealed class SafetyGate
                         "Reading a local file was requested after web or message content",
                         $"Read {Truncate(fileName, 48)}",
                         Truncate(resolved, 160),
-                        AllowSessionRemember: true,
                         FullPayload: resolved,
                         AutoProceedSeconds: null,
                         IgnoresGlobalToggle: true);
@@ -956,8 +958,19 @@ public sealed class SafetyGate
                     var trimmed = (c ?? string.Empty).Trim();
                     if (trimmed.Length == 0) continue;
                     var low = StripFormatChars(trimmed).ToLowerInvariant();
+                    if ((effectiveOutbound.ConfirmSends || webTainted) && IsPostButton(low) &&
+                        SendRiskIfMessaging(effectiveDisplayApp, effectiveOutbound, webTainted, isPost: true) is { } postRisk)
+                    {
+                        return postRisk;
+                    }
                     bool matchedUnambiguous = UnambiguousDangerousUIPhrases.Any(p => ContainsWholePhrase(p, low));
                     bool matchedShort = trimmed.Length <= 36 && ShortButtonDangerousWords.Any(w => ContainsWholePhrase(w, low));
+                    // The user's own words to an AI assistant they named: no question. Only a plain Send button.
+                    if (matchedShort && !matchedUnambiguous && IsPlainSendButton(low) &&
+                        effectiveOutbound.IsOwnPromptToAssistant(effectiveDisplayApp))
+                    {
+                        continue;
+                    }
                     if (matchedUnambiguous || matchedShort)
                     {
                         // A Send button after typing in a chat or mail app gets the same protection as Return/Ctrl+Enter
@@ -966,7 +979,7 @@ public sealed class SafetyGate
                             (effectiveOutbound.ConfirmSends || webTainted) &&
                             trimmed.Length <= 36 &&
                             ContainsWholePhrase("send", low) &&
-                            SendRiskIfMessaging(effectiveDisplayApp, effectiveOutbound, $"\"{Truncate(trimmed, 24)}\"", webTainted) is { } sendClickRisk)
+                            SendRiskIfMessaging(effectiveDisplayApp, effectiveOutbound, webTainted) is { } sendClickRisk)
                         {
                             return sendClickRisk;
                         }
@@ -979,10 +992,32 @@ public sealed class SafetyGate
                                 : "Irreversible, privileged, or outbound UI action",
                             $"Click \"{Truncate(trimmed, 40)}\"",
                             trimmed,
-                            AllowSessionRemember: !webTainted,
                             AutoProceedSeconds: null,
                             IgnoresGlobalToggle: webTainted || isGuardedSend);
                     }
+                    // The button that sends a form on a website: see SubmitPolicy.
+                    if (IsBrowserApp(effectiveDisplayApp) && !effectiveOutbound.UserAskedToSubmit &&
+                        SubmitPolicy.IsFormSubmitButton(low, effectiveOutbound.WindowTitle) &&
+                        !effectiveOutbound.IsOwnPromptToAssistant(effectiveDisplayApp))
+                    {
+                        string site = TryNormalizeHttpUrl(effectiveOutbound.BrowserUrl.Trim(), out var page) && page is not null
+                            ? $" on {CanonicalHost(page.Host)}"
+                            : string.Empty;
+                        return new SafetyRisk(
+                            "Submits a form on a website",
+                            $"Click \"{Truncate(trimmed, 40)}\"{site}",
+                            trimmed,
+                            AutoProceedSeconds: null,
+                            IgnoresGlobalToggle: webTainted);
+                    }
+                }
+                // "OK" says nothing about what it does; the dialog around it does. The name the app gives the button
+                // comes first: a step labelled "OK" that lands on "Cancel" agrees to nothing.
+                if (rawCandidates.FirstOrDefault(DialogConsequencePolicy.IsBareAssent)?.Trim() is { } agrees &&
+                    (DialogConsequencePolicy.IsBareAssent(targetElementTitle) || !DialogConsequencePolicy.LeadsOut(targetElementTitle)) &&
+                    DialogRisk(effectiveOutbound, agrees, $"Click \"{Truncate(agrees, 40)}\"", webTainted) is { } dialogRisk)
+                {
+                    return dialogRisk;
                 }
                 break;
             }
@@ -997,13 +1032,20 @@ public sealed class SafetyGate
                     var low = StripFormatChars(trimmed).ToLowerInvariant();
                     bool matchedUnambiguous = UnambiguousDangerousUIPhrases.Any(p => ContainsWholePhrase(p, low));
                     bool matchedShort = trimmed.Length <= 48 && ShortButtonDangerousWords.Any(w => ContainsWholePhrase(w, low));
+                    if (!matchedUnambiguous &&
+                        (effectiveOutbound.ConfirmSends || webTainted) &&
+                        ContainsWholePhrase("send", low) &&
+                        SendRiskIfMessaging(effectiveDisplayApp, effectiveOutbound, webTainted) is { } sendMenuRisk)
+                    {
+                        return sendMenuRisk;
+                    }
                     if (matchedUnambiguous || matchedShort)
                     {
-                        return new SafetyRisk("Potentially destructive or outbound menu item", $"Menu \"{Truncate(trimmed, 40)}\"", trimmed, AllowSessionRemember: !webTainted, IgnoresGlobalToggle: webTainted);
+                        return new SafetyRisk("Potentially destructive or outbound menu item", $"Menu \"{Truncate(trimmed, 40)}\"", trimmed, IgnoresGlobalToggle: webTainted);
                     }
                     if (webTainted && WebTaintDestructiveMenuWords.Any(w => ContainsWholePhrase(w, low)))
                     {
-                        return new SafetyRisk("Destructive or outbound menu command requested in web-tainted session", $"Menu \"{Truncate(trimmed, 40)}\"", trimmed, AllowSessionRemember: false, IgnoresGlobalToggle: true);
+                        return new SafetyRisk("Destructive or outbound menu command requested in web-tainted session", $"Menu \"{Truncate(trimmed, 40)}\"", trimmed, IgnoresGlobalToggle: true);
                     }
                 }
                 break;
@@ -1028,7 +1070,6 @@ public sealed class SafetyGate
                             : "Browser script requested in web-tainted session",
                         "Run browser script",
                         Truncate(raw, 100),
-                        AllowSessionRemember: false,
                         FullPayload: raw,
                         IgnoresGlobalToggle: webTainted);
                 }
@@ -1191,29 +1232,65 @@ public sealed class SafetyGate
         return hasEnter;
     }
 
-    public static bool IsSendKeyAction(ActionStep action)
+    /// <summary>
+    /// True when <paramref name="action"/> presses the button that a dialog in front would take as its answer: Enter
+    /// (also inside typed text), or Space on the focused button.
+    /// </summary>
+    public static bool AnswersDialog(ActionStep action)
     {
-        if (action is null || action.Op is not ("key" or "hotkey")) return false;
-        var rawTokens = action.Keys ?? (action.Key is not null ? new List<string> { action.Key } : []);
+        if (IsSendKeyAction(action)) return true;
+        if (action.Op == "type_text") return action.Text?.AsSpan().ContainsAny('\n', '\r') == true;
+        return IsSpaceAction(action);
+    }
+
+    public static bool IsSpaceAction(ActionStep action) =>
+        action.Op is "key" or "hotkey" &&
+        KeysPressed(action) is [var only] &&
+        string.Equals(only?.Trim(), "space", StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// The question for a plain yes to a dialog that announces something hard to take back, unless the user just asked
+    /// for exactly that.
+    /// </summary>
+    private static SafetyRisk? DialogRisk(SafetyOutboundContext outbound, string button, string summary, bool webTainted)
+    {
+        if (outbound.Dialog is not { } dialog || DialogConsequencePolicy.AnnouncementIn(dialog.Text) is not { } announced) return null;
+        if (DialogConsequencePolicy.CommandAsksFor(announced, button, outbound.UserCommand)) return null;
+        return new SafetyRisk(
+            $"Agrees to a dialog that {announced.Consequence}",
+            summary,
+            Truncate(PrivacyRedactor.RedactText(announced.Sentence), 200),
+            AutoProceedSeconds: null,
+            IgnoresGlobalToggle: webTainted);
+    }
+
+    public static bool IsSendKeyAction(ActionStep action) =>
+        action is { Op: "key" or "hotkey" } && IsSendKeyCombo(KeyTokens(action));
+
+    /// <summary>The keys of a key step, one by one and under one name each: "Ctrl+Enter" is "ctrl" and "enter".</summary>
+    internal static List<string> KeyTokens(ActionStep action)
+    {
         var tokens = new List<string>();
-        foreach (var token in rawTokens)
+        foreach (var token in KeysPressed(action))
         {
             var t = (token ?? string.Empty).Trim();
-            if (t.Contains('+') && t.Length > 1)
-            {
-                foreach (var part in t.Split('+', StringSplitOptions.RemoveEmptyEntries))
-                {
-                    var norm = NormalizeKeyToken(part);
-                    if (norm.Length > 0) tokens.Add(norm);
-                }
-            }
-            else if (t.Length > 0)
-            {
-                var norm = NormalizeKeyToken(t);
-                if (norm.Length > 0) tokens.Add(norm);
-            }
+            string[] parts = t.Contains('+') && t.Length > 1 ? t.Split('+', StringSplitOptions.RemoveEmptyEntries) : [t];
+            tokens.AddRange(parts.Select(NormalizeKeyToken).Where(k => k.Length > 0));
         }
-        return IsSendKeyCombo(tokens);
+        return tokens;
+    }
+
+    /// <summary>What the step will really press: a "key" step only ever presses its one key, whatever else it lists.</summary>
+    private static IReadOnlyList<string> KeysPressed(ActionStep action) =>
+        action is { Op: "key", Key: { Length: > 0 } only } ? [only] : action.Keys ?? (action.Key is not null ? [action.Key] : []);
+
+    /// <summary>Ctrl+V, Cmd+V or Shift+Insert: puts the clipboard where the keyboard is.</summary>
+    internal static bool IsPasteAction(ActionStep action)
+    {
+        if (action.Op is not ("key" or "hotkey")) return false;
+        var keys = KeyTokens(action);
+        return (keys.Contains("v") && keys.Any(k => IsCtrlModifier(k) || IsWinModifier(k))) ||
+               (keys.Contains("insert") && keys.Any(IsShiftModifier));
     }
 
     public static bool IsBrowserApp(string? app)
@@ -1251,16 +1328,37 @@ public sealed class SafetyGate
         return false;
     }
 
-    private static SafetyRisk? SendRiskIfMessaging(
-        string app,
-        SafetyOutboundContext outbound,
-        string trigger,
-        bool webTainted)
+    /// <summary>
+    /// A button whose whole job is to send what was typed: "Send", "Send message", "Submit", "Reply". Anything that also
+    /// names money, deleting or accounts is not one.
+    /// </summary>
+    private static bool IsPlainSendButton(string lowLabel)
+    {
+        var words = SubmitPolicy.Words(lowLabel, keepDigits: false);
+        return words.Count is > 0 and <= 4 &&
+               words.Any(w => w is "send" or "submit" or "post" or "reply" or "ask") &&
+               words.All(w => w is "send" or "submit" or "post" or "reply" or "ask" or "message" or "prompt" or "comment" or "now" or "it" or
+                              "the" or "a" or "button" or "query");
+    }
+
+    /// <summary>"Post", "Post reply", "Tweet": publishes what was typed.</summary>
+    internal static bool IsPostButton(string lowLabel)
+    {
+        var words = SubmitPolicy.Words(lowLabel, keepDigits: false);
+        return words.Any(w => w is "post" or "tweet" or "publish") &&
+               words.All(w => w is "post" or "tweet" or "publish" or "reply" or "comment" or "all" or "now" or "button" or "it");
+    }
+
+    /// <summary>The question about a typed message. Its key is the message and the place, however the button is called.</summary>
+    private static SafetyRisk? SendRiskIfMessaging(string app, SafetyOutboundContext outbound, bool webTainted, bool isPost = false)
     {
         var typed = (outbound.RecentTypedText ?? string.Empty).Trim();
-        if (typed.Length == 0 || !IsMessagingContext(app, outbound.WindowTitle, outbound.BrowserUrl))
+        if (typed.Length == 0 || (!isPost && !IsMessagingContext(app, outbound.WindowTitle, outbound.BrowserUrl)))
             return null;
+        if (outbound.IsOwnPromptToAssistant(app)) return null;
 
+        var whole = (outbound.Message ?? string.Empty).Trim();
+        var message = whole.Length > 0 ? whole : typed;
         var title = (outbound.WindowTitle ?? string.Empty).Trim();
         var place = title.Length == 0 ? app : $"{app}: {Truncate(title, 44)}";
         string reason = webTainted
@@ -1268,12 +1366,12 @@ public sealed class SafetyGate
             : "Sends this message. Confirm before sending.";
         return new SafetyRisk(
             reason,
-            $"Send in {place}",
-            Truncate(typed, 280),
-            AllowSessionRemember: false,
-            FullPayload: $"{trigger}|{typed}",
+            $"{(isPost ? "Post" : "Send")} in {place}",
+            message,
+            FullPayload: typed,
             AutoProceedSeconds: null,
-            IgnoresGlobalToggle: outbound.ConfirmSends || webTainted);
+            IgnoresGlobalToggle: outbound.ConfirmSends || webTainted,
+            Message: message);
     }
 
     /// <summary>
@@ -1378,7 +1476,7 @@ public sealed class SafetyGate
         return false;
     }
 
-    private static string CanonicalHost(string raw)
+    internal static string CanonicalHost(string raw)
     {
         var low = (raw ?? string.Empty).Trim().ToLowerInvariant();
         return low.StartsWith("www.", StringComparison.Ordinal) ? low[4..] : low;
@@ -1624,19 +1722,19 @@ public sealed class SafetyGate
         }
         if (webTainted)
         {
-            return new SafetyRisk("Command requested in web-tainted session (prompt-injection guard)", $"Run {sourceLabel}: {Truncate(trimmed, 60)}", trimmed, AllowSessionRemember: false, IgnoresGlobalToggle: true);
+            return new SafetyRisk("Command requested in web-tainted session (prompt-injection guard)", $"Run {sourceLabel}: {Truncate(trimmed, 60)}", trimmed, IgnoresGlobalToggle: true);
         }
         if (hasEncodedCmd)
         {
-            return new SafetyRisk($"Encoded shell command in {sourceLabel} requires confirmation", $"Run {sourceLabel}: {Truncate(trimmed, 60)}", trimmed, AllowSessionRemember: false);
+            return new SafetyRisk($"Encoded shell command in {sourceLabel} requires confirmation", $"Run {sourceLabel}: {Truncate(trimmed, 60)}", trimmed);
         }
         if (MatchesDangerousShellPattern(norm, pathSepNorm, rawLow) || HasUncOrDoubleSlash(trimmed))
         {
-            return new SafetyRisk($"Potentially destructive, privileged, or data-exfiltrating {sourceLabel}", $"Run {sourceLabel}: {Truncate(trimmed, 60)}", trimmed, AllowSessionRemember: false);
+            return new SafetyRisk($"Potentially destructive, privileged, or data-exfiltrating {sourceLabel}", $"Run {sourceLabel}: {Truncate(trimmed, 60)}", trimmed);
         }
         if (trimmed.IndexOfAny(['|', ';', '&', '>', '<', '$', '`', '%', '[', ']', '\n', '\r']) >= 0)
         {
-            return new SafetyRisk($"Shell metacharacters in {sourceLabel} require confirmation", $"Run {sourceLabel}: {Truncate(trimmed, 60)}", trimmed, AllowSessionRemember: false);
+            return new SafetyRisk($"Shell metacharacters in {sourceLabel} require confirmation", $"Run {sourceLabel}: {Truncate(trimmed, 60)}", trimmed);
         }
         if (requireReadOnlyAllowlist)
         {
@@ -1645,7 +1743,7 @@ public sealed class SafetyGate
             var firstToken = spaceIdx >= 0 ? norm[..spaceIdx] : norm;
             if (hasExtraMeta || !SilentReadOnlyShellBinaries.Contains(firstToken))
             {
-                return new SafetyRisk($"Non-read-only {sourceLabel} command requires confirmation", $"Run {sourceLabel}: {Truncate(trimmed, 60)}", trimmed, AllowSessionRemember: false);
+                return new SafetyRisk($"Non-read-only {sourceLabel} command requires confirmation", $"Run {sourceLabel}: {Truncate(trimmed, 60)}", trimmed);
             }
         }
         return null;
@@ -1661,13 +1759,14 @@ public sealed class SafetyGate
         Action<string> speakPrompt,
         Action stopTts,
         Action<string> log,
-        TimeSpan? timeout = null)
+        TimeSpan? timeout = null,
+        string? spokenPrompt = null)
     {
         if (risk.HardBlocked) return false;
         if (!ShouldAsk(risk, requireVoiceConfirmation)) return true;
-        if (IsAllowedForSession(risk))
+        if (risk.Message is { } sending && TakeAgreement(sending, risk.Summary))
         {
-            log($"SafetyGate: auto-allowed for session ({risk.Summary})");
+            log("SafetyGate: sending the message you agreed to");
             return true;
         }
 
@@ -1675,11 +1774,12 @@ public sealed class SafetyGate
         var pending = new PendingConfirmation(
             risk.Summary,
             risk.Reason,
-            risk.Preview,
-            risk.TargetRect,
-            IsSessionAllowable(risk),
-            AutoProceedSeconds: null);
-        // Never auto-confirm on a timer. Production calls (timeout == null) wait until the user explicitly confirms or cancels.
+            // The gate shortens what it logs. The card shows all of it.
+            risk.Message ?? (risk.FullPayload is { } full && full.StartsWith(risk.Preview, StringComparison.Ordinal) ? full : risk.Preview),
+            risk.Message is null ? risk.TargetRect : null,
+            AutoProceedSeconds: null,
+            IsMessage: risk.Message is not null);
+        // Never auto-confirm on a timer. Production calls (timeout == null) wait until the user allows or denies.
         TaskCompletionSource<bool> tcs;
         CancellationTokenSource timeoutCts;
         TaskCompletionSource<bool>? replacedTcs;
@@ -1688,8 +1788,8 @@ public sealed class SafetyGate
         {
             replacedCts = _timeoutCts;
             replacedTcs = _confirmationTcs;
-            _pendingRisk = risk;
             _activeSetPending = setPending;
+            _pendingRisk = risk;
             tcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
             _confirmationTcs = tcs;
             timeoutCts = timeout.HasValue ? new CancellationTokenSource(timeout.Value) : new CancellationTokenSource();
@@ -1701,10 +1801,10 @@ public sealed class SafetyGate
         setPhase(JarvisPhase.Confirming);
         setPending(pending);
         playConfirmCue();
-        speakPrompt($"Please confirm: {risk.Summary}");
+        speakPrompt(spokenPrompt ?? ConfirmCopy.For(pending).Spoken);
 
         bool approved;
-        using (timeoutCts.Token.Register(() => ResolveIfCurrent(tcs, approved: false, allowSession: false, setPending, stopTts)))
+        using (timeoutCts.Token.Register(() => ResolveIfCurrent(tcs, approved: false, setPending, stopTts)))
         {
             approved = await tcs.Task.ConfigureAwait(false);
         }
@@ -1715,8 +1815,8 @@ public sealed class SafetyGate
             if (ReferenceEquals(_confirmationTcs, tcs))
             {
                 _confirmationTcs = null;
-                _pendingRisk = null;
                 _activeSetPending = null;
+                _pendingRisk = null;
                 shouldClearPending = true;
             }
             if (ReferenceEquals(_timeoutCts, timeoutCts)) _timeoutCts = null;
@@ -1729,7 +1829,6 @@ public sealed class SafetyGate
     private void ResolveIfCurrent(
         TaskCompletionSource<bool> expectedTcs,
         bool approved,
-        bool allowSession,
         Action<PendingConfirmation?>? setPending = null,
         Action? stopTts = null)
     {
@@ -1741,12 +1840,10 @@ public sealed class SafetyGate
                 return;
             oldCts = _timeoutCts;
             _timeoutCts = null;
-            if (approved && allowSession && _pendingRisk is not null)
-                AllowForSession(_pendingRisk);
-            _pendingRisk = null;
             clearPending = setPending ?? _activeSetPending;
             _activeSetPending = null;
             _confirmationTcs = null;
+            _pendingRisk = null;
         }
         try { oldCts?.Cancel(); } catch (ObjectDisposedException) { }
         stopTts?.Invoke();
@@ -1754,7 +1851,45 @@ public sealed class SafetyGate
         expectedTcs.TrySetResult(approved);
     }
 
-    public void ResolveConfirmation(bool approved, bool allowSession, Action<PendingConfirmation?>? setPending = null, Action? stopTts = null)
+    /// <summary>
+    /// The user said something about the message instead of yes or no. It is not sent; the model hears what was said, and
+    /// may send exactly this message without a second question when <paramref name="mayMeanYes"/>.
+    /// </summary>
+    public void AnswerMessage(bool mayMeanYes, Action<PendingConfirmation?>? setPending = null, Action? stopTts = null)
+    {
+        lock (_lock)
+        {
+            _agreedMessage = mayMeanYes && _pendingRisk is { Message: { } message } risk
+                ? (message, risk.Summary, Clock.GetTimestamp())
+                : null;
+        }
+        ResolveConfirmation(false, setPending, stopTts);
+    }
+
+    /// <summary>The user said yes to this message, but it could not go right then.</summary>
+    public void Agree(SafetyRisk risk)
+    {
+        if (risk.Message is not { } message) return;
+        lock (_lock) _agreedMessage = (message, risk.Summary, Clock.GetTimestamp());
+    }
+
+    /// <summary>The user said something else since, or stopped: every message is asked about again.</summary>
+    public void ForgetAgreement()
+    {
+        lock (_lock) _agreedMessage = null;
+    }
+
+    private bool TakeAgreement(string message, string place)
+    {
+        lock (_lock)
+        {
+            var agreed = _agreedMessage;
+            _agreedMessage = null;
+            return agreed is { } a && a.Text == message && a.Place == place && Clock.GetElapsedTime(a.At) < AgreementLifetime;
+        }
+    }
+
+    public void ResolveConfirmation(bool approved, Action<PendingConfirmation?>? setPending = null, Action? stopTts = null)
     {
         TaskCompletionSource<bool>? tcs;
         CancellationTokenSource? oldCts;
@@ -1766,12 +1901,10 @@ public sealed class SafetyGate
                 return;
             oldCts = _timeoutCts;
             _timeoutCts = null;
-            if (approved && allowSession && _pendingRisk is not null)
-                AllowForSession(_pendingRisk);
-            _pendingRisk = null;
             clearPending = setPending ?? _activeSetPending;
             _activeSetPending = null;
             _confirmationTcs = null;
+            _pendingRisk = null;
         }
         try { oldCts?.Cancel(); } catch (ObjectDisposedException) { }
         stopTts?.Invoke();

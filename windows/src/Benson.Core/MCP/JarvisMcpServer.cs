@@ -372,11 +372,13 @@ public sealed class JarvisMcpServer
 
     private static (bool Enabled, HashSet<string> ExcludedApps, bool DefaultBackground) ReadPrivacySettings()
     {
+        // Privacy Shield is always on: the Hidden apps and sites list always applies, and a browser showing a bank,
+        // payment or password manager site (or a site in the list) is hidden like an app.
         var s = SettingsStore.Load();
-        var excluded = s.EnablePrivacyShield
-            ? PrivacyAppPolicy.ParseExcludedAppNames(s.ExcludedPrivacyApps)
-            : new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        return (s.EnablePrivacyShield, excluded, s.BackgroundModeEnabled);
+        var excluded = PrivacyAppPolicy.ParseExcludedAppNames(s.ExcludedPrivacyApps);
+        SensitiveSiteGuard.Shared.UpdateUserEntries(SensitiveSites.SplitEntries(s.ExcludedPrivacyApps));
+        SensitiveSiteGuard.Shared.Refresh();
+        return (true, excluded, s.BackgroundModeEnabled);
     }
 
     private static (bool Enabled, HashSet<string> ExcludedApps, bool DefaultBackground) NormalizePrivacyPrefs(
@@ -527,6 +529,7 @@ public sealed class JarvisMcpServer
                     var hit = _accessibility.HitTestElement(cached.Center);
                     var nodeTitle = cached.Title ?? string.Empty;
                     var step = new ActionStep { Op = "ax_press", Id = axId, Label = nodeTitle };
+                    var outbound = DialogContext(cached.Center, nodeTitle, hit?.Title);
                     var risk = SafetyGate.EvaluateRisk(
                         step,
                         front.AppName,
@@ -538,7 +541,8 @@ public sealed class JarvisMcpServer
                         webTainted: true,
                         frontmostPid: front.Pid,
                         targetPid: hit?.Pid ?? 0,
-                        privacyShieldEnabled: prefs.Enabled);
+                        privacyShieldEnabled: prefs.Enabled,
+                        outbound: outbound);
                     if (risk is not null) return TextContent($"Blocked by Benson SafetyGate: {risk.Reason}", isError: true);
                     if (hit is not null && !string.IsNullOrEmpty(hit.Title) && !string.Equals(hit.Title, nodeTitle, StringComparison.OrdinalIgnoreCase))
                     {
@@ -553,7 +557,8 @@ public sealed class JarvisMcpServer
                             webTainted: true,
                             frontmostPid: front.Pid,
                             targetPid: hit.Pid,
-                            privacyShieldEnabled: prefs.Enabled);
+                            privacyShieldEnabled: prefs.Enabled,
+                            outbound: outbound);
                         if (hitRisk is not null) return TextContent($"Blocked by Benson SafetyGate: {hitRisk.Reason}", isError: true);
                     }
                     var res = _accessibility.Press(axId, bg);
@@ -613,15 +618,16 @@ public sealed class JarvisMcpServer
                     if (hit is not null && !string.IsNullOrWhiteSpace(hit.Text))
                     {
                         var ocrRisk = SafetyGate.EvaluateRisk(
-                            new ActionStep { Op = "ocr_click", Target = hit.Text, Label = target },
+                            new ActionStep { Op = "ocr_click", Target = hit.LabelText, Label = target },
                             front.AppName,
                             front.ProcessName,
-                            targetElementTitle: hit.Text,
+                            targetElementTitle: hit.LabelText,
                             excludedAppNames: prefs.ExcludedApps,
                             webTainted: true,
                             frontmostPid: front.Pid,
                             targetPid: 0,
-                            privacyShieldEnabled: prefs.Enabled);
+                            privacyShieldEnabled: prefs.Enabled,
+                            outbound: DialogContext(hitPt.Value, target, hit.LabelText));
                         if (ocrRisk is not null) return TextContent($"Blocked by Benson SafetyGate: {ocrRisk.Reason}", isError: true);
                     }
                     return await PerformSafeClickAsync(hitPt.Value, bg, doubleClick, rightClick, prefs, ct).ConfigureAwait(false);
@@ -642,7 +648,8 @@ public sealed class JarvisMcpServer
                 if (_accessibility.IsSecureInputEnabled())
                     return TextContent("Blocked: password field is focused", isError: true);
                 var front = _accessibility.GetFrontmostApp();
-                var risk = SafetyGate.EvaluateRisk(new ActionStep { Op = "type_text", Text = text }, front.AppName, front.ProcessName, excludedAppNames: prefs.ExcludedApps, webTainted: true, frontmostPid: front.Pid, privacyShieldEnabled: prefs.Enabled);
+                var step = new ActionStep { Op = "type_text", Text = text };
+                var risk = SafetyGate.EvaluateRisk(step, front.AppName, front.ProcessName, excludedAppNames: prefs.ExcludedApps, webTainted: true, frontmostPid: front.Pid, privacyShieldEnabled: prefs.Enabled, outbound: DialogContext(step));
                 if (risk is not null) return TextContent($"Blocked by Benson SafetyGate: {risk.Reason}", isError: true);
                 await _input.TypeTextAsync(text, ct).ConfigureAwait(false);
                 return TextContent($"Typed {text.Length} chars");
@@ -654,7 +661,8 @@ public sealed class JarvisMcpServer
                 if (keys.Count == 0 && GetString(args, "key") is { Length: > 0 } k) keys.Add(k);
                 if (keys.Count == 0) return TextContent("Missing `keys` or `key`", isError: true);
                 var front = _accessibility.GetFrontmostApp();
-                var risk = SafetyGate.EvaluateRisk(new ActionStep { Op = "hotkey", Keys = keys }, front.AppName, front.ProcessName, excludedAppNames: prefs.ExcludedApps, webTainted: true, frontmostPid: front.Pid, privacyShieldEnabled: prefs.Enabled);
+                var step = new ActionStep { Op = "hotkey", Keys = keys };
+                var risk = SafetyGate.EvaluateRisk(step, front.AppName, front.ProcessName, excludedAppNames: prefs.ExcludedApps, webTainted: true, frontmostPid: front.Pid, privacyShieldEnabled: prefs.Enabled, outbound: DialogContext(step));
                 if (risk is not null) return TextContent($"Blocked by Benson SafetyGate: {risk.Reason}", isError: true);
                 _input.PressHotkey(keys);
                 return TextContent($"Pressed {string.Join("+", keys)}");
@@ -771,6 +779,18 @@ public sealed class JarvisMcpServer
         return false;
     }
 
+    /// <summary>The dialog a click on a plain "OK" would answer. There is no card here, so agreeing to something hard to take back is refused.</summary>
+    private SafetyOutboundContext DialogContext(PointD at, params ReadOnlySpan<string?> names)
+    {
+        foreach (string? name in names)
+            if (DialogConsequencePolicy.IsBareAssent(name)) return new SafetyOutboundContext(Dialog: _accessibility.DialogAt(at));
+        return new SafetyOutboundContext();
+    }
+
+    private SafetyOutboundContext DialogContext(ActionStep keys) => SafetyGate.AnswersDialog(keys)
+        ? new SafetyOutboundContext(Dialog: _accessibility.DialogWithKeyboard(SafetyGate.IsSpaceAction(keys)))
+        : new SafetyOutboundContext();
+
     private async Task<JsonObject> PerformSafeClickAsync(
         PointD pt,
         bool background,
@@ -796,13 +816,19 @@ public sealed class JarvisMcpServer
             webTainted: true,
             frontmostPid: front.Pid,
             targetPid: hit?.Pid ?? 0,
-            privacyShieldEnabled: prefs.Enabled);
+            privacyShieldEnabled: prefs.Enabled,
+            outbound: DialogContext(pt, hit?.Title));
         if (risk is not null) return TextContent($"Blocked by Benson SafetyGate: {risk.Reason}", isError: true);
 
         if (background && !rightClick && !doubleClick)
         {
-            if (_accessibility.BackgroundPress(pt))
-                return TextContent($"Background-invoked ({(int)pt.X},{(int)pt.Y})");
+            var where = $"Background-invoked ({(int)pt.X},{(int)pt.Y})";
+            switch (_accessibility.BackgroundPress(pt))
+            {
+                case PressOutcome.Pressed: return TextContent(where);
+                // Not confirmed is not "not pressed": a click now could press it a second time.
+                case PressOutcome.Uncertain: return TextContent(PressCheck.Uncertain(where).Output, isError: true);
+            }
             await _input.ClickPreservingCursorAsync(pt, false, false, ct).ConfigureAwait(false);
             return TextContent($"Background clicked ({(int)pt.X},{(int)pt.Y}) and restored cursor");
         }

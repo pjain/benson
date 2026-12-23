@@ -2,7 +2,8 @@ import AppKit
 import ServiceManagement
 import SwiftUI
 
-/// Startup, shortcuts, the top bar, updates, memory files and examples.
+/// Startup, shortcuts, updates, memory files and examples. The top bar has no setting: drag it to move it,
+/// right-click it to put it back.
 struct GeneralSettingsPage: View {
     @ObservedObject var appState: AppState
     let onRerunSetup: (() -> Void)?
@@ -43,19 +44,10 @@ struct GeneralSettingsPage: View {
 
                 SettingsToggle(
                     title: "Always show command bar",
-                    detail: "Keeps the compact type and voice bar at the top of the screen while idle. \(appState.commandShortcut.name.map { "Click it or press \($0) to type." } ?? "Click it to type.")",
+                    detail: "Keeps the compact type and voice bar at the top of the screen while idle. \(appState.commandShortcut.name.map { "Click it or press \($0) to type." } ?? "Click it to type.") Drag it to move it; right-click it to put it back.",
                     isOn: $alwaysShowCommandBar,
                     entry: SettingsIndex.alwaysShowCommandBar
                 )
-
-                Picker(selection: $appState.abortHotkey) {
-                    ForEach(AbortHotkey.allCases) { hotkey in
-                        Text(hotkey.displayName).tag(hotkey)
-                    }
-                } label: {
-                    SettingLabel(title: "Stop Benson", detail: "Halts whatever Benson is doing.")
-                }
-                .settingAnchor(SettingsIndex.stopShortcut)
 
                 Picker(selection: $appState.pushToTalkTrigger) {
                     ForEach(PushToTalkTrigger.allCases) { trigger in
@@ -76,21 +68,6 @@ struct GeneralSettingsPage: View {
                     }
                     .pickerStyle(.segmented)
                     .settingAnchor(SettingsIndex.pushToTalkMode)
-                }
-            }
-
-            Section("Top bar") {
-                SettingsRow(
-                    title: "Position",
-                    detail: "Drag the bar to put it anywhere. Right-click it to move it back.",
-                    entry: SettingsIndex.topBarPosition
-                ) {
-                    SettingsStatusBadge(text: topBarPositionSummary, tint: .secondary)
-                        .accessibilityLabel("Top bar position: \(topBarPositionSummary)")
-                    Button("Move to Top Center") {
-                        StatusPillController.shared.moveToTopCenter()
-                    }
-                    .disabled(appState.topBarPositions.isTopCenterEverywhere)
                 }
             }
 
@@ -125,10 +102,13 @@ struct GeneralSettingsPage: View {
                 }
             }
 
+            SkillsSettingsView(isOn: $appState.usesSkills)
+
             Section {
-                SettingsRow(
+                SettingsToggleWithAccessory(
                     title: "Personal memory",
-                    detail: memoryClearedNote ? "Memory cleared." : "Standing instructions in memory.md. Say \u{201C}Benson, remember that…\u{201D} to add one.",
+                    detail: memoryDetail,
+                    isOn: $appState.usesMemory,
                     entry: SettingsIndex.personalMemory
                 ) {
                     Button("Open") {
@@ -159,7 +139,7 @@ struct GeneralSettingsPage: View {
             } header: {
                 Text("Memory and voice shortcuts")
             } footer: {
-                Text("Both files stay on your Mac and cost nothing while they are empty.")
+                Text("Both files are kept on your Mac. While memory is on, what it says goes to your AI model with each request.")
                     .foregroundStyle(.secondary)
             }
 
@@ -182,6 +162,16 @@ struct GeneralSettingsPage: View {
 
             SettingsAdvancedToggle(page: .general)
             if navigatorExpanded {
+                Section("Stop") {
+                    Picker(selection: $appState.abortHotkey) {
+                        ForEach(AbortHotkey.allCases) { hotkey in
+                            Text(hotkey.displayName).tag(hotkey)
+                        }
+                    } label: {
+                        SettingLabel(title: "Stop shortcut", detail: "Halts whatever Benson is doing. Esc twice and the Stop button always work too.")
+                    }
+                    .settingAnchor(SettingsIndex.stopShortcut)
+                }
                 Section("Setup") {
                     SettingsRow(
                         title: "Run setup again",
@@ -224,10 +214,6 @@ struct GeneralSettingsPage: View {
     @EnvironmentObject private var navigator: SettingsNavigator
     private var navigatorExpanded: Bool { navigator.isAdvancedExpanded(.general) }
 
-    private var topBarPositionSummary: String {
-        appState.topBarPositions.summary(forDisplay: StatusPillController.shared.currentDisplayKey)
-    }
-
     private var versionString: String {
         let info = Bundle.main.infoDictionary
         let version = (info?["CFBundleShortVersionString"] as? String) ?? "dev"
@@ -252,6 +238,13 @@ struct GeneralSettingsPage: View {
                 }
             }
         )
+    }
+
+    private var memoryDetail: String {
+        if memoryClearedNote { return "Memory cleared." }
+        return appState.usesMemory
+            ? "Standing instructions in memory.md. Say \u{201C}Benson, remember that…\u{201D} to add one."
+            : "Off. Nothing is added, and what is saved is not used."
     }
 
     private func clearMemory() {

@@ -56,6 +56,7 @@ Benson uses your own key, so you pay the model provider directly for what you us
 - Get an Anthropic key at [console.anthropic.com/settings/keys](https://console.anthropic.com/settings/keys). Claude Haiku 5.5 is the recommended model.
 - Rough cost: about a tenth of a cent per step on Haiku 5.5, so most tasks cost less than a cent. That is an estimate from Anthropic's published prices; Benson shows the real running cost.
 - Opening apps and sites, scrolling, tab and window commands, dictation and your own shortcuts run on your computer and cost nothing.
+- Benson asks before paid models cost more than your daily limit ($5 unless you change it in Settings), and once within a single command that gets expensive.
 - **OpenAI** (`GPT-6 Luna`) and **OpenRouter** also work. For OpenRouter, save your [OpenRouter API key](https://openrouter.ai/settings/keys) and search the live model picker, which lists models with image input and tool calling and shows their prices (it defaults to `anthropic/claude-haiku-5.5`). Local and custom models are experimental.
 
 ## Talking to Benson
@@ -66,28 +67,38 @@ Prefer typing? Press **Option + Space** on a Mac, **Alt + Space** on Windows or 
 
 After each command Benson keeps listening for follow-ups for about a minute, so you do not have to repeat the wake word. The microphone on the bar shows when that is on. Click it to end it early.
 
+### Messages
+
+Before Benson sends a message it wrote, it shows it to you and asks "How does that look?". Say "Benson, yes" to send it, "Benson, no" to leave it, or say what to change, for example "make it friendlier".
+
+### Skills (Mac)
+
+A skill repeats a task you already did. Do the task once, then say "save that as a skill called morning setup". From then on, say "Benson, morning setup". Benson saves one only when you ask, and it still asks before anything risky.
+
 ## How to stop it
 
 | To do this | Do this |
 |---|---|
 | Stop Benson right now | Press **Esc twice**, press **Option + Esc** (Mac), **Alt + Esc** (Windows) or **Ctrl + Esc** (Linux), or say **"stop"**. On Linux under Wayland, use the Stop button or `benson --stop` |
 | Pause and take over yourself | Move your mouse (on Linux, X11 only). Benson pauses with a Resume button; click it or say "continue" to carry on |
-| Approve or refuse a risky action | Click the card or say "confirm" or "cancel". On a Mac you can also press **Control + Option + Return** or **Control + Option + Esc** |
+| Approve or refuse a risky action | Click the card or say "allow" or "deny". On a Mac you can also press **Control + Option + Return** or **Control + Option + Esc** |
 | Undo what it just did | Say **"undo that"** or click the Undo chip |
 | End open mic early | Say **"sleep"** or click the microphone on the bar |
 | Stop listening | Turn off **Listening** in the Benson menu (Mac) or the tray menu (Linux), or the wake word in Settings (Windows) |
 
-Benson asks before destructive actions such as deleting files, and it refuses to tamper with credentials and system security settings.
+Benson asks before destructive actions such as deleting files and before it sends a message it wrote, and it refuses to tamper with credentials and system security settings.
 
 ## Privacy
 
-Your speech is recognized on your computer and never leaves it; screenshots go only to the model provider whose key you entered, only when a task needs them, with passwords, keys and card numbers masked first.
+Your speech is recognized on your computer, and the recording stays there unless you choose cloud transcription in Settings (Mac). Screenshots go only to the model provider whose key you entered, only when a task needs them, with passwords, keys and card numbers masked first.
+
+When you use OpenRouter and say Benson's name, Benson checks whether you were talking to it or only about it. That sentence, with up to 12 words you said just before the name, goes to a small model on OpenRouter that is not allowed to keep it. With your own Jev key, it goes to TypeSafe instead. Without either, nothing is checked and nothing extra is sent.
 
 API keys are stored only in the macOS Keychain, Windows Credential Manager or the Linux desktop keyring (Secret Service: GNOME Keyring or KWallet). Password managers and any apps you block are never captured.
 
 ## Updates
 
-Benson asks once whether it may keep itself up to date. If you say yes, it looks for a new release on GitHub once a day, downloads it in the background and installs it when you quit, or when Benson has been idle for ten minutes. It installs only what carries Benson's signature. Change your answer with **Update automatically** in Settings.
+Benson asks once whether it may keep itself up to date. If you say yes, it looks for a new release on GitHub every hour, downloads it in the background and installs it when you quit, or when Benson has been idle for ten minutes. It installs only what carries Benson's signature. Change your answer with **Update automatically** in Settings.
 
 If you say no, Benson only tells you when a new version is out. Download the new archive and replace the app (on Linux, run `./install.sh` from the new folder). v0.5.12 and earlier always work that way.
 
@@ -97,6 +108,6 @@ On a Mac, releases from v0.5.12 on are signed with Benson's Apple Developer ID e
 
 - **Nothing happens when I talk.** Check that listening is on. Then hover the Benson menu-bar or tray icon: its tooltip says what is wrong (microphone in use, key rejected, offline).
 - **The command bar shortcut does nothing.** Another app may own it (ChatGPT also uses Option + Space on a Mac). Pick a different one in Settings.
-- **It wakes when people only mention its name.** Switch the wake phrase to "Hey Benson" in Settings.
+- **It wakes when people only mention its name.** With OpenRouter, Benson checks for this by itself. With another key, switch the wake phrase to "Hey Benson" in Settings.
 - **Linux: clicks or the screen do not work.** Run `benson --self-test` in a terminal: it checks capture, input, the accessibility bus and the keyring in your session and says what is missing.
 - **Reporting a problem.** **Copy Diagnostics** in Settings (under Advanced on a Mac) puts a summary on the clipboard. It contains no keys, and what you said is reduced to word counts. Then [open an issue](https://github.com/kenveroworks/benson/issues).

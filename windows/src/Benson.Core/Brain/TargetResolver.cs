@@ -234,19 +234,12 @@ public static class TargetResolver
         return new TargetMatch(best.Node, best.Score, ties);
     }
 
-    /// <summary>
-    /// Best OCR text target for <paramref name="label"/>, optionally spatially disambiguated closest to
-    /// <paramref name="near"/> (searched across OCR targets and optional UIA/AX anchor nodes).
-    /// </summary>
-    public static OcrTargetMatch? BestOcrMatch(
-        string? label,
+    /// <summary>Where the text named by <paramref name="near"/> is, from the text read on screen or the UIA/AX nodes.</summary>
+    public static PointD? NearAnchor(
+        string? near,
         IReadOnlyList<OcrTextTarget> ocrTargets,
-        string? near = null,
         IReadOnlyList<AXNodeSnapshot>? axAnchors = null)
     {
-        if (string.IsNullOrWhiteSpace(label) || ocrTargets is null || ocrTargets.Count == 0)
-            return null;
-
         var nearText = (near ?? string.Empty).Trim();
         PointD? anchor = null;
         if (nearText.Length > 0)
@@ -276,7 +269,24 @@ public static class TargetResolver
             if (bestAnchorScore < MinimumScore)
                 anchor = null;
         }
+        return anchor;
+    }
 
+    /// <summary>
+    /// Best OCR text target for <paramref name="label"/>, optionally spatially disambiguated closest to
+    /// <paramref name="near"/> (searched across OCR targets and optional UIA/AX anchor nodes). A line that reads
+    /// as a control's name goes before a sentence that holds the same words.
+    /// </summary>
+    public static OcrTargetMatch? BestOcrMatch(
+        string? label,
+        IReadOnlyList<OcrTextTarget> ocrTargets,
+        string? near = null,
+        IReadOnlyList<AXNodeSnapshot>? axAnchors = null)
+    {
+        if (string.IsNullOrWhiteSpace(label) || ocrTargets is null || ocrTargets.Count == 0)
+            return null;
+
+        var anchor = NearAnchor(near, ocrTargets, axAnchors);
         var scored = new List<(OcrTextTarget Target, int Score)>();
         foreach (var target in ocrTargets)
         {
@@ -301,7 +311,9 @@ public static class TargetResolver
 
         scored.Sort(static (a, b) =>
         {
-            int cmp = b.Score.CompareTo(a.Score);
+            int cmp = IsSentence(a.Target.Text).CompareTo(IsSentence(b.Target.Text));
+            if (cmp != 0) return cmp;
+            cmp = b.Score.CompareTo(a.Score);
             if (cmp != 0) return cmp;
             if (Math.Abs(a.Target.Center.Y - b.Target.Center.Y) > 1.0)
                 return a.Target.Center.Y.CompareTo(b.Target.Center.Y);
@@ -316,6 +328,8 @@ public static class TargetResolver
                 ties++;
         }
         return new OcrTargetMatch(best.Target, best.Score, ties);
+
+        static bool IsSentence(string text) => Vision.OnScreenLabelSearch.ReadsAsRunningText(text);
     }
 
     /// <summary>

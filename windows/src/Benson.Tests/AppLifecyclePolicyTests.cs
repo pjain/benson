@@ -118,6 +118,21 @@ public sealed class AppLifecyclePolicyTests
         Assert.That(recorder.FinishTurn(), Is.Null);
     }
 
+    [TestCase("Watcher started: private notes", "Watcher started: [2 words]")]
+    [TestCase("Watcher fired: private notes", "Watcher fired: [2 words]")]
+    [TestCase("Watcher expired after 30 min: private notes", "Watcher expired after 30 min: [2 words]")]
+    [TestCase("Cancelled: Schedule: read the blue notebook", "Cancelled: [5 words]")]
+    [TestCase("Scheduled item \"read \"private\" notes\" skipped while screen is locked.",
+        "Scheduled item skipped while screen is locked.")]
+    [TestCase("Scheduled command \"private: first\nsecond\" skipped because another task is active.",
+        "Scheduled command skipped because another task is active.")]
+    [TestCase("STT (kept Earlybird 95% - Parakeet clipped 'don't forget the blue notebook'): don't forget the blue notebook today",
+        "STT (kept Earlybird 95% - Parakeet clipped [text]): [6 words]")]
+    public void DiagnosticsReport_RedactsPrivateLogText(string line, string expected)
+    {
+        Assert.That(DiagnosticsReport.RedactLogLine($"[12:34:56] {line}"), Is.EqualTo($"[12:34:56] {expected}"));
+    }
+
     [Test]
     public void DiagnosticsReportShortAnswerAndEffortHelpers_RedactSpeechAndSecrets()
     {
@@ -143,12 +158,15 @@ public sealed class AppLifecyclePolicyTests
             Permissions: [("Mic", "Granted")],
             Timings: [],
             LastError: "Bad key sk-ant-api03-1234567890abcdef1234",
-            RecentLog: ["User: confidential message here"]);
+            RecentLog: ["User: confidential message here", "[12:34:56] Command: private\nmessage",
+                "Reminder: private message", "Running scheduled item: private message", "Completion check: private message"]);
         var rendered = DiagnosticsReport.Render(snapshot);
         Assert.That(rendered, Does.Contain("Benson Diagnostics"));
         Assert.That(rendered, Does.Not.Contain("confidential message"));
         Assert.That(rendered, Does.Not.Contain("sk-ant-api03"));
         Assert.That(rendered, Does.Contain("User: [3 words]"));
+        Assert.That(rendered, Does.Contain("[12:34:56] Command: [2 words]"));
+        Assert.That(rendered, Does.Not.Contain("private"));
 
         // ShortAnswerPolicy ignores '?' inside URLs.
         Assert.That(ShortAnswerPolicy.ReplyInvitesAnswer("Opened https://example.com/search?q=weather"), Is.False);

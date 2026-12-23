@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Globalization;
 using Benson.Core.Models;
+using Benson.Linux.Platform.Tools;
 using SkiaSharp;
 
 namespace Benson.Linux.Platform.Vision;
@@ -47,6 +48,7 @@ internal static class TesseractOcr
             CreateNoWindow = true
         };
         foreach (var a in new[] { "stdin", "stdout", "--psm", "11", "tsv" }) psi.ArgumentList.Add(a);
+        ProcessRunner.ScrubEnvironment(psi);
         psi.Environment["OMP_THREAD_LIMIT"] = "2";
 
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct);

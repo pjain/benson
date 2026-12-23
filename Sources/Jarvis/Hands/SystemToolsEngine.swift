@@ -101,6 +101,87 @@ private final class SystemLookupCache: @unchecked Sendable {
     }
 }
 
+/// An answer from macOS or another app that may never come. The first to arrive counts: the answer or the time limit.
+struct Answer<T: Sendable>: Sendable {
+    private let once = ResumeOnce<T>()
+
+    func resume(returning value: T) { once.resume(value) }
+
+    static func within(_ seconds: TimeInterval, else fallback: T, _ start: (Answer<T>) -> Void) async -> T {
+        let answer = Answer<T>()
+        return await withCheckedContinuation { continuation in
+            answer.once.set(continuation)
+            start(answer)
+            DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + seconds) {
+                answer.once.resume(fallback)
+            }
+        }
+    }
+}
+
+enum BrowserControlPermission {
+    /// macOS has not had the user's yes or no yet. A plain "no" and "not running" fail at once by themselves.
+    static func isUnanswered(_ status: OSStatus) -> Bool {
+        status == OSStatus(errAEEventWouldRequireUserConsent)
+    }
+
+    fileprivate static func ask(_ bundleID: String, promptingUser: Bool) -> OSStatus {
+        let target = NSAppleEventDescriptor(bundleIdentifier: bundleID)
+        guard let desc = target.aeDesc else { return noErr }
+        return AEDeterminePermissionToAutomateTarget(desc, typeWildCard, typeWildCard, promptingUser)
+    }
+
+    fileprivate static func runningProcess(_ bundleID: String) -> pid_t {
+        NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).first?.processIdentifier ?? 0
+    }
+}
+
+/// Whether Benson may control a browser. macOS normally says so within a few milliseconds, but it can also leave the
+/// question open for good while the browser itself works. Nobody waits for that: the page opens the plain way.
+final class BrowserControlGate: @unchecked Sendable {
+    private let patience: TimeInterval
+    private let ask: @Sendable (_ bundleID: String, _ promptingUser: Bool) -> OSStatus
+    private let runningProcess: @Sendable (_ bundleID: String) -> pid_t
+    private let lock = NSLock()
+    /// Questions macOS has not answered yet. A browser that was opened again is asked about again.
+    private var open: Set<String> = []
+    private var askedUser: Set<String> = []
+
+    init(
+        patience: TimeInterval = 0.5,
+        ask: @escaping @Sendable (_ bundleID: String, _ promptingUser: Bool) -> OSStatus = BrowserControlPermission.ask,
+        runningProcess: @escaping @Sendable (_ bundleID: String) -> pid_t = BrowserControlPermission.runningProcess
+    ) {
+        self.patience = patience
+        self.ask = ask
+        self.runningProcess = runningProcess
+    }
+
+    /// False while macOS has no answer, or still waits for the user to answer "Benson wants to control Safari" (asked
+    /// once, alongside). A script sent then only sits out its whole timeout.
+    func mayControl(_ bundleID: String) -> Bool {
+        let question = "\(bundleID) \(runningProcess(bundleID))"
+        guard lock.withLock({ open.insert(question).inserted }) else { return false }
+        let answered = DispatchSemaphore(value: 0)
+        let answer = StatusBox()
+        DispatchQueue.global(qos: .userInitiated).async {
+            answer.status = self.ask(bundleID, false)
+            _ = self.lock.withLock { self.open.remove(question) }
+            answered.signal()
+        }
+        guard answered.wait(timeout: .now() + patience) == .success else { return false }
+        guard BrowserControlPermission.isUnanswered(answer.status) else { return true }
+        if lock.withLock({ askedUser.insert(bundleID).inserted }) {
+            DispatchQueue.global(qos: .userInitiated).async { _ = self.ask(bundleID, true) }
+        }
+        return false
+    }
+
+    private final class StatusBox: @unchecked Sendable {
+        var status: OSStatus = noErr
+    }
+}
+
 /// Serialized, precompiled `NSAppleScript` runner for bulk browser tab inspection & O(1) tab actions.
 /// Runs exclusively on one dedicated serial queue (AppleScript's Component Manager is not thread-safe)
 /// and passes all dynamic arguments strictly out-of-band via `NSAppleEventDescriptor` subroutines.
@@ -129,6 +210,29 @@ private final class PrecompiledBrowserAppleScriptRunner: @unchecked Sendable {
 
         var unminimizeProp: String {
             (self == .chrome || self == .brave) ? "minimized" : "miniaturized"
+        }
+
+        var bundleID: String {
+            switch self {
+            case .safari: "com.apple.Safari"
+            case .chrome: "com.google.Chrome"
+            case .brave: "com.brave.Browser"
+            case .arc: "company.thebrowser.Browser"
+            }
+        }
+    }
+
+    private let gate = BrowserControlGate()
+
+    private func mayControl(_ kind: BrowserKind) -> Bool { gate.mayControl(kind.bundleID) }
+
+    /// Longer than any script here may take by itself (they stop after 2 seconds).
+    private static let longest: TimeInterval = 5
+
+    /// Runs `work` on the script queue. When it has not answered in time, the caller goes on with `fallback`.
+    private func onQueue<T: Sendable>(_ fallback: T, _ work: @escaping @Sendable (Answer<T>) -> Void) async -> T {
+        await Answer.within(Self.longest, else: fallback) { answer in
+            self.queue.async { work(answer) }
         }
     }
 
@@ -176,56 +280,58 @@ private final class PrecompiledBrowserAppleScriptRunner: @unchecked Sendable {
 
     func fetchBulkTabSnapshot(browser: String) async -> BulkTabSnapshot? {
         guard let kind = BrowserKind(rawValue: browser) else { return nil }
-        return await withCheckedContinuation { cont in
-            queue.async {
-                let source = """
-                with timeout of 2 seconds
-                    tell application "\(kind.rawValue)"
-                        if (count of windows) = 0 then return {{}, ""}
-                        set allURLs to URL of every tab of every window
-                        set activeURL to ""
-                        try
-                            set activeURL to (URL of \(kind.activeTabTerm) of front window) as text
-                        end try
-                        return {allURLs, activeURL}
-                    end tell
-                end timeout
-                """
-                guard let script = self.compiledScript(cacheKey: "list:\(kind.rawValue)", source: source) else {
-                    cont.resume(returning: nil)
-                    return
-                }
-                var errDict: NSDictionary?
-                let res = script.executeAndReturnError(&errDict)
-                guard errDict == nil, res.numberOfItems >= 2 else {
-                    cont.resume(returning: nil)
-                    return
-                }
-                var windows: [[String]] = []
-                if let winListDesc = res.atIndex(1) {
-                    let winCount = winListDesc.numberOfItems
-                    if winCount > 0 {
-                        windows.reserveCapacity(winCount)
-                        for wIdx in 1...winCount {
-                            var tabURLs: [String] = []
-                            if let tabsDesc = winListDesc.atIndex(wIdx) {
-                                let tabCount = tabsDesc.numberOfItems
-                                if tabCount > 0 {
-                                    tabURLs.reserveCapacity(tabCount)
-                                    for tIdx in 1...tabCount {
-                                        tabURLs.append(tabsDesc.atIndex(tIdx)?.stringValue ?? "")
-                                    }
-                                } else if let single = tabsDesc.stringValue {
-                                    tabURLs.append(single)
+        return await onQueue(BulkTabSnapshot?.none) { cont in
+            guard self.mayControl(kind) else {
+                cont.resume(returning: nil)
+                return
+            }
+            let source = """
+            with timeout of 2 seconds
+                tell application "\(kind.rawValue)"
+                    if (count of windows) = 0 then return {{}, ""}
+                    set allURLs to URL of every tab of every window
+                    set activeURL to ""
+                    try
+                        set activeURL to (URL of \(kind.activeTabTerm) of front window) as text
+                    end try
+                    return {allURLs, activeURL}
+                end tell
+            end timeout
+            """
+            guard let script = self.compiledScript(cacheKey: "list:\(kind.rawValue)", source: source) else {
+                cont.resume(returning: nil)
+                return
+            }
+            var errDict: NSDictionary?
+            let res = script.executeAndReturnError(&errDict)
+            guard errDict == nil, res.numberOfItems >= 2 else {
+                cont.resume(returning: nil)
+                return
+            }
+            var windows: [[String]] = []
+            if let winListDesc = res.atIndex(1) {
+                let winCount = winListDesc.numberOfItems
+                if winCount > 0 {
+                    windows.reserveCapacity(winCount)
+                    for wIdx in 1...winCount {
+                        var tabURLs: [String] = []
+                        if let tabsDesc = winListDesc.atIndex(wIdx) {
+                            let tabCount = tabsDesc.numberOfItems
+                            if tabCount > 0 {
+                                tabURLs.reserveCapacity(tabCount)
+                                for tIdx in 1...tabCount {
+                                    tabURLs.append(tabsDesc.atIndex(tIdx)?.stringValue ?? "")
                                 }
+                            } else if let single = tabsDesc.stringValue {
+                                tabURLs.append(single)
                             }
-                            windows.append(tabURLs)
                         }
+                        windows.append(tabURLs)
                     }
                 }
-                let activeURL = res.atIndex(2)?.stringValue ?? ""
-                cont.resume(returning: BulkTabSnapshot(windows: windows, activeURL: activeURL))
             }
+            let activeURL = res.atIndex(2)?.stringValue ?? ""
+            cont.resume(returning: BulkTabSnapshot(windows: windows, activeURL: activeURL))
         }
     }
 
@@ -238,234 +344,230 @@ private final class PrecompiledBrowserAppleScriptRunner: @unchecked Sendable {
         activateBrowser: Bool
     ) async -> Bool {
         guard let kind = BrowserKind(rawValue: browser) else { return false }
-        return await withCheckedContinuation { cont in
-            queue.async {
-                let selectBody: String
-                switch kind {
-                case .safari:
-                    selectBody = """
-                        set w to window wIdx
-                        set t to tab tIdx of w
-                        set current tab of w to t
-                        if keepPath is 0 then
-                            if ((URL of t) as text) is not targetURL then
-                                set URL of t to targetURL
-                            end if
+        return await onQueue(false) { cont in
+            let selectBody: String
+            switch kind {
+            case .safari:
+                selectBody = """
+                    set w to window wIdx
+                    set t to tab tIdx of w
+                    set current tab of w to t
+                    if keepPath is 0 then
+                        if ((URL of t) as text) is not targetURL then
+                            set URL of t to targetURL
                         end if
-                    """
-                case .arc:
-                    selectBody = """
-                        set w to window wIdx
-                        set t to tab tIdx of w
-                        select t
-                        if keepPath is 0 then
-                            if ((URL of t) as text) is not targetURL then
-                                set URL of t to targetURL
-                            end if
-                        end if
-                    """
-                case .chrome, .brave:
-                    selectBody = """
-                        set w to window wIdx
-                        set active tab index of w to tIdx
-                        if keepPath is 0 then
-                            if ((URL of tab tIdx of w) as text) is not targetURL then
-                                set URL of tab tIdx of w to targetURL
-                            end if
-                        end if
-                    """
-                }
-                let source = """
-                on focustab(wIdx, tIdx, targetURL, keepPath, shouldActivate)
-                    with timeout of 2 seconds
-                        tell application "\(kind.rawValue)"
-                            \(selectBody)
-                            if shouldActivate is 1 then
-                                try
-                                    set \(kind.unminimizeProp) of w to false
-                                end try
-                                set index of w to 1
-                                activate
-                            end if
-                            return "REUSED"
-                        end tell
-                    end timeout
-                end focustab
+                    end if
                 """
-                guard let script = self.compiledScript(cacheKey: "focus:\(kind.rawValue)", source: source) else {
-                    cont.resume(returning: false)
-                    return
-                }
-                let out = self.invokeSubroutine(
-                    script: script,
-                    lowercaseHandlerName: "focustab",
-                    arguments: [
-                        NSAppleEventDescriptor(int32: Int32(windowIndex)),
-                        NSAppleEventDescriptor(int32: Int32(tabIndex)),
-                        NSAppleEventDescriptor(string: targetURL),
-                        NSAppleEventDescriptor(int32: keepPath ? 1 : 0),
-                        NSAppleEventDescriptor(int32: activateBrowser ? 1 : 0)
-                    ]
-                )
-                cont.resume(returning: out?.stringValue == "REUSED")
+            case .arc:
+                selectBody = """
+                    set w to window wIdx
+                    set t to tab tIdx of w
+                    select t
+                    if keepPath is 0 then
+                        if ((URL of t) as text) is not targetURL then
+                            set URL of t to targetURL
+                        end if
+                    end if
+                """
+            case .chrome, .brave:
+                selectBody = """
+                    set w to window wIdx
+                    set active tab index of w to tIdx
+                    if keepPath is 0 then
+                        if ((URL of tab tIdx of w) as text) is not targetURL then
+                            set URL of tab tIdx of w to targetURL
+                        end if
+                    end if
+                """
             }
+            let source = """
+            on focustab(wIdx, tIdx, targetURL, keepPath, shouldActivate)
+                with timeout of 2 seconds
+                    tell application "\(kind.rawValue)"
+                        \(selectBody)
+                        if shouldActivate is 1 then
+                            try
+                                set \(kind.unminimizeProp) of w to false
+                            end try
+                            set index of w to 1
+                            activate
+                        end if
+                        return "REUSED"
+                    end tell
+                end timeout
+            end focustab
+            """
+            guard let script = self.compiledScript(cacheKey: "focus:\(kind.rawValue)", source: source) else {
+                cont.resume(returning: false)
+                return
+            }
+            let out = self.invokeSubroutine(
+                script: script,
+                lowercaseHandlerName: "focustab",
+                arguments: [
+                    NSAppleEventDescriptor(int32: Int32(windowIndex)),
+                    NSAppleEventDescriptor(int32: Int32(tabIndex)),
+                    NSAppleEventDescriptor(string: targetURL),
+                    NSAppleEventDescriptor(int32: keepPath ? 1 : 0),
+                    NSAppleEventDescriptor(int32: activateBrowser ? 1 : 0)
+                ]
+            )
+            cont.resume(returning: out?.stringValue == "REUSED")
         }
     }
 
     func replaceActiveTab(browser: String, targetURL: String, activateBrowser: Bool) async -> Bool {
         guard let kind = BrowserKind(rawValue: browser) else { return false }
-        return await withCheckedContinuation { cont in
-            queue.async {
-                let source = """
-                on replaceactivetab(targetURL, shouldActivate)
-                    with timeout of 2 seconds
-                        tell application "\(kind.rawValue)"
-                            set URL of \(kind.activeTabTerm) of front window to targetURL
-                            if shouldActivate is 1 then
-                                try
-                                    set \(kind.unminimizeProp) of front window to false
-                                end try
-                                activate
-                            end if
-                            return "REPLACED"
-                        end tell
-                    end timeout
-                end replaceactivetab
-                """
-                guard let script = self.compiledScript(cacheKey: "replace:\(kind.rawValue)", source: source) else {
-                    cont.resume(returning: false)
-                    return
-                }
-                let out = self.invokeSubroutine(
-                    script: script,
-                    lowercaseHandlerName: "replaceactivetab",
-                    arguments: [
-                        NSAppleEventDescriptor(string: targetURL),
-                        NSAppleEventDescriptor(int32: activateBrowser ? 1 : 0)
-                    ]
-                )
-                cont.resume(returning: out?.stringValue == "REPLACED")
+        return await onQueue(false) { cont in
+            let source = """
+            on replaceactivetab(targetURL, shouldActivate)
+                with timeout of 2 seconds
+                    tell application "\(kind.rawValue)"
+                        set URL of \(kind.activeTabTerm) of front window to targetURL
+                        if shouldActivate is 1 then
+                            try
+                                set \(kind.unminimizeProp) of front window to false
+                            end try
+                            activate
+                        end if
+                        return "REPLACED"
+                    end tell
+                end timeout
+            end replaceactivetab
+            """
+            guard let script = self.compiledScript(cacheKey: "replace:\(kind.rawValue)", source: source) else {
+                cont.resume(returning: false)
+                return
             }
+            let out = self.invokeSubroutine(
+                script: script,
+                lowercaseHandlerName: "replaceactivetab",
+                arguments: [
+                    NSAppleEventDescriptor(string: targetURL),
+                    NSAppleEventDescriptor(int32: activateBrowser ? 1 : 0)
+                ]
+            )
+            cont.resume(returning: out?.stringValue == "REPLACED")
         }
     }
 
     func openNewTabInExistingWindow(browser: String, targetURL: String, activateBrowser: Bool) async -> Bool {
         guard let kind = BrowserKind(rawValue: browser) else { return false }
-        return await withCheckedContinuation { cont in
-            queue.async {
-                let makeTabBody: String
-                switch kind {
-                case .safari:
-                    makeTabBody = """
-                        set newTab to (make new tab at end of tabs of w with properties {URL:targetURL})
-                        set current tab of w to newTab
-                    """
-                case .arc:
-                    makeTabBody = """
-                        tell w
-                            make new tab with properties {URL:targetURL}
-                        end tell
-                    """
-                case .chrome, .brave:
-                    makeTabBody = """
-                        make new tab at end of tabs of w with properties {URL:targetURL}
-                        set active tab index of w to (count of tabs of w)
-                    """
-                }
-                let zeroWindowBody: String
-                switch kind {
-                case .safari:
-                    zeroWindowBody = """
-                        make new document with properties {URL:targetURL}
-                        if shouldActivate is 1 then
-                            activate
+        return await onQueue(false) { cont in
+            guard self.mayControl(kind) else {
+                cont.resume(returning: false)
+                return
+            }
+            let makeTabBody: String
+            switch kind {
+            case .safari:
+                makeTabBody = """
+                    set newTab to (make new tab at end of tabs of w with properties {URL:targetURL})
+                    set current tab of w to newTab
+                """
+            case .arc:
+                makeTabBody = """
+                    tell w
+                        make new tab with properties {URL:targetURL}
+                    end tell
+                """
+            case .chrome, .brave:
+                makeTabBody = """
+                    make new tab at end of tabs of w with properties {URL:targetURL}
+                    set active tab index of w to (count of tabs of w)
+                """
+            }
+            let zeroWindowBody: String
+            switch kind {
+            case .safari:
+                zeroWindowBody = """
+                    make new document with properties {URL:targetURL}
+                    if shouldActivate is 1 then
+                        activate
+                    end if
+                    return "OPENED_IN_EXISTING"
+                """
+            case .chrome, .brave:
+                zeroWindowBody = """
+                    make new window
+                    set w to front window
+                    set URL of active tab of w to targetURL
+                    if shouldActivate is 1 then
+                        set index of w to 1
+                        activate
+                    end if
+                    return "OPENED_IN_EXISTING"
+                """
+            case .arc:
+                zeroWindowBody = """
+                    return "NO_WINDOW"
+                """
+            }
+            let source = """
+            on openinexisting(targetURL, shouldActivate)
+                with timeout of 2 seconds
+                    tell application "\(kind.rawValue)"
+                        if (count of windows) is 0 then
+                            \(zeroWindowBody)
                         end if
-                        return "OPENED_IN_EXISTING"
-                    """
-                case .chrome, .brave:
-                    zeroWindowBody = """
-                        make new window
                         set w to front window
-                        set URL of active tab of w to targetURL
+                        if shouldActivate is 1 then
+                            try
+                                set \(kind.unminimizeProp) of w to false
+                            end try
+                        end if
+                        \(makeTabBody)
                         if shouldActivate is 1 then
                             set index of w to 1
                             activate
                         end if
                         return "OPENED_IN_EXISTING"
-                    """
-                case .arc:
-                    zeroWindowBody = """
-                        return "NO_WINDOW"
-                    """
-                }
-                let source = """
-                on openinexisting(targetURL, shouldActivate)
-                    with timeout of 2 seconds
-                        tell application "\(kind.rawValue)"
-                            if (count of windows) is 0 then
-                                \(zeroWindowBody)
-                            end if
-                            set w to front window
-                            if shouldActivate is 1 then
-                                try
-                                    set \(kind.unminimizeProp) of w to false
-                                end try
-                            end if
-                            \(makeTabBody)
-                            if shouldActivate is 1 then
-                                set index of w to 1
-                                activate
-                            end if
-                            return "OPENED_IN_EXISTING"
-                        end tell
-                    end timeout
-                end openinexisting
-                """
-                guard let script = self.compiledScript(cacheKey: "newtab:\(kind.rawValue)", source: source) else {
-                    cont.resume(returning: false)
-                    return
-                }
-                let out = self.invokeSubroutine(
-                    script: script,
-                    lowercaseHandlerName: "openinexisting",
-                    arguments: [
-                        NSAppleEventDescriptor(string: targetURL),
-                        NSAppleEventDescriptor(int32: activateBrowser ? 1 : 0)
-                    ]
-                )
-                cont.resume(returning: out?.stringValue == "OPENED_IN_EXISTING")
+                    end tell
+                end timeout
+            end openinexisting
+            """
+            guard let script = self.compiledScript(cacheKey: "newtab:\(kind.rawValue)", source: source) else {
+                cont.resume(returning: false)
+                return
             }
+            let out = self.invokeSubroutine(
+                script: script,
+                lowercaseHandlerName: "openinexisting",
+                arguments: [
+                    NSAppleEventDescriptor(string: targetURL),
+                    NSAppleEventDescriptor(int32: activateBrowser ? 1 : 0)
+                ]
+            )
+            cont.resume(returning: out?.stringValue == "OPENED_IN_EXISTING")
         }
     }
 
     func closeTab(browser: String, windowIndex: Int, tabIndex: Int) async -> Bool {
         guard let kind = BrowserKind(rawValue: browser) else { return false }
-        return await withCheckedContinuation { cont in
-            queue.async {
-                let source = """
-                on closetab(wIdx, tIdx)
-                    with timeout of 2 seconds
-                        tell application "\(kind.rawValue)"
-                            close tab tIdx of window wIdx
-                            return "CLOSED"
-                        end tell
-                    end timeout
-                end closetab
-                """
-                guard let script = self.compiledScript(cacheKey: "close:\(kind.rawValue)", source: source) else {
-                    cont.resume(returning: false)
-                    return
-                }
-                let out = self.invokeSubroutine(
-                    script: script,
-                    lowercaseHandlerName: "closetab",
-                    arguments: [
-                        NSAppleEventDescriptor(int32: Int32(windowIndex)),
-                        NSAppleEventDescriptor(int32: Int32(tabIndex))
-                    ]
-                )
-                cont.resume(returning: out?.stringValue == "CLOSED")
+        return await onQueue(false) { cont in
+            let source = """
+            on closetab(wIdx, tIdx)
+                with timeout of 2 seconds
+                    tell application "\(kind.rawValue)"
+                        close tab tIdx of window wIdx
+                        return "CLOSED"
+                    end tell
+                end timeout
+            end closetab
+            """
+            guard let script = self.compiledScript(cacheKey: "close:\(kind.rawValue)", source: source) else {
+                cont.resume(returning: false)
+                return
             }
+            let out = self.invokeSubroutine(
+                script: script,
+                lowercaseHandlerName: "closetab",
+                arguments: [
+                    NSAppleEventDescriptor(int32: Int32(windowIndex)),
+                    NSAppleEventDescriptor(int32: Int32(tabIndex))
+                ]
+            )
+            cont.resume(returning: out?.stringValue == "CLOSED")
         }
     }
 }
@@ -603,7 +705,7 @@ public actor SystemToolsEngine {
         }
 
         guard let appURL = Self.resolveTrustedAppURL(named: trimmed) else {
-            return ToolExecResult(ok: false, output: "App not found in Applications: \(trimmed)")
+            return ToolExecResult(ok: false, output: Self.appNotFound(trimmed, excludedAppNames: excludedAppNames, privacyShieldEnabled: privacyShieldEnabled))
         }
 
         let displayName = appURL.deletingPathExtension().lastPathComponent
@@ -616,8 +718,18 @@ public actor SystemToolsEngine {
         return await Self.launchTrustedApp(at: appURL, displayName: displayName)
     }
 
+    /// Not a dead end: what the name sounds like, among apps and sites that exist.
+    private nonisolated static func appNotFound(_ name: String, excludedAppNames: Set<String>, privacyShieldEnabled: Bool) -> String {
+        let real = NameCatalog.installedApps(excluding: excludedAppNames, privacyShieldEnabled: privacyShieldEnabled) + NameCatalog.sites(opened: OpenedSites.all())
+        let closest = NameMatcher.match(name, among: real).closest
+        return "App not found in Applications: \(name)." + (closest.isEmpty ? "" : " It sounds like: \(NameCatalog.list(closest)).")
+    }
+
+    /// A big app may take this long to start. macOS that never answers must not hold up the next command.
+    private nonisolated static let openPatience: TimeInterval = 20
+
     private nonisolated static func launchTrustedApp(at appURL: URL, displayName: String) async -> ToolExecResult {
-        await withCheckedContinuation { cont in
+        await Answer.within(openPatience, else: ToolExecResult(ok: false, output: "\(displayName) did not open: macOS gave no answer")) { cont in
             let config = NSWorkspace.OpenConfiguration()
             config.activates = true
             NSWorkspace.shared.openApplication(at: appURL, configuration: config) { _, error in
@@ -630,7 +742,7 @@ public actor SystemToolsEngine {
         }
     }
 
-    private nonisolated static func resolveTrustedAppURL(named rawName: String) -> URL? {
+    nonisolated static func resolveTrustedAppURL(named rawName: String) -> URL? {
         let cacheKey = rawName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !cacheKey.isEmpty else { return nil }
         return lookupCache.getAppURL(key: cacheKey) {
@@ -701,7 +813,8 @@ public actor SystemToolsEngine {
         activates: Bool,
         preferredBrowser: String? = nil
     ) async -> Bool {
-        await withCheckedContinuation { cont in
+        let isRunning = isBrowserRunning(named: preferredBrowser ?? defaultBrowserName())
+        return await Answer.within(isRunning ? 5 : openPatience, else: false) { cont in
             let config = NSWorkspace.OpenConfiguration()
             config.activates = activates
             if let preferredBrowser,
@@ -735,10 +848,21 @@ public actor SystemToolsEngine {
             return ToolExecResult(ok: false, output: "Blocked unsafe URL scheme: \(raw)")
         }
 
+        OpenedSites.record(normalized, isHidden: SensitiveSiteGuard.shared.isHiddenSite(url: normalized))
         let browser = Self.preferredBrowserName()
         if let rawHost = url.host?.lowercased(), !rawHost.isEmpty {
             let cleanHost = rawHost.hasPrefix("www.") ? String(rawHost.dropFirst(4)) : rawHost
             let isRootNav = (url.path.isEmpty || url.path == "/") && url.query == nil && url.fragment == nil
+
+            // Fast-path 0: Benson's extension in that browser reuses a tab on the same site or opens a new one.
+            if let opened = await BrowserPageAgent.shared.openURL(
+                normalized,
+                inBrowserNamed: browser,
+                activate: activateBrowser,
+                keepPathIfRoot: isRootNav
+            ) {
+                return ToolExecResult(ok: true, output: opened)
+            }
 
             // Fast-path 1: Instant loopback CDP tab activation & navigation (both root and non-root paths,
             // independent of the AppleScript toggle), activating whichever browser actually serves `cdpPort`.
@@ -858,6 +982,182 @@ public actor SystemToolsEngine {
         let ok = target.terminate()
         let display = target.localizedName ?? trimmed
         return ToolExecResult(ok: ok, output: ok ? "Closed \(display)" : "Could not close \(display)")
+    }
+
+    /// Deterministic list of open browser tabs (CDP fast path, falling back to precompiled AppleScript).
+    public func listBrowserTabs(allowAppleScript: Bool = true, cdpPort: Int? = nil) async -> ToolExecResult {
+        let browser = Self.preferredBrowserName()
+        if let port = cdpPort {
+            let safePort = Self.clampedPort(port)
+            let tabs = await listCDPTabs(port: safePort)
+            if !tabs.isEmpty {
+                let lines = tabs.prefix(30).enumerated().map { idx, t in
+                    "\(idx + 1). \"\(t.title.prefix(70))\" (\(Self.sanitizedTabURL(t.url)))"
+                }
+                return ToolExecResult(ok: true, output: "OPEN TABS (\(tabs.count) via CDP):\n" + lines.joined(separator: "\n"))
+            }
+        }
+        guard allowAppleScript,
+              Self.isBrowserRunning(named: browser),
+              (browser == "Brave Browser" || browser == "Google Chrome" || browser == "Safari" || browser == "Arc"),
+              let snap = await PrecompiledBrowserAppleScriptRunner.shared.fetchBulkTabSnapshot(browser: browser) else {
+            return ToolExecResult(ok: false, output: "Could not read tabs from \(browser).")
+        }
+        var lines: [String] = []
+        var idx = 1
+        for (wIdx, tabs) in snap.windows.enumerated() {
+            // Bank, password manager and hidden sites are left out, as in the debugging-port list.
+            for tabURL in tabs where !SensitiveSiteGuard.shared.isHiddenSite(url: tabURL) {
+                guard lines.count < 30 else { break }
+                let marker = (!snap.activeURL.isEmpty && tabURL == snap.activeURL) ? " *active" : ""
+                lines.append("\(idx). [W\(wIdx + 1)] \(Self.sanitizedTabURL(tabURL))\(marker)")
+                idx += 1
+            }
+        }
+        guard !lines.isEmpty else {
+            return ToolExecResult(ok: true, output: "No open tabs in \(browser).")
+        }
+        return ToolExecResult(ok: true, output: "OPEN TABS in \(browser) (\(lines.count)):\n" + lines.joined(separator: "\n"))
+    }
+
+    /// Open tabs in the default browser as title and address (AppleScript gives no titles). Hidden sites are left out.
+    public func openTabs(allowAppleScript: Bool, cdpPort: Int?) async -> [(title: String, url: String)] {
+        if let port = cdpPort {
+            let tabs = await listCDPTabs(port: Self.clampedPort(port))
+            if !tabs.isEmpty { return tabs.prefix(80).map { ($0.title, $0.url) } }
+        }
+        let browser = Self.preferredBrowserName()
+        guard allowAppleScript,
+              Self.isBrowserRunning(named: browser),
+              (browser == "Brave Browser" || browser == "Google Chrome" || browser == "Safari" || browser == "Arc"),
+              let snap = await PrecompiledBrowserAppleScriptRunner.shared.fetchBulkTabSnapshot(browser: browser) else { return [] }
+        return snap.windows.flatMap { $0 }.filter { !SensitiveSiteGuard.shared.isHiddenSite(url: $0) }.prefix(80).map { ("", $0) }
+    }
+
+    /// Deterministically switches to an open browser tab matching `query` (by 1-based index, domain/URL, or title).
+    public func switchBrowserTab(
+        matching query: String,
+        allowAppleScript: Bool = true,
+        cdpPort: Int? = nil
+    ) async -> ToolExecResult {
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty else { return ToolExecResult(ok: false, output: "Missing tab query") }
+        let qLow = q.lowercased()
+        let numericIdx = Int(q)
+        let browser = Self.preferredBrowserName()
+
+        if let port = cdpPort {
+            let safePort = Self.clampedPort(port)
+            let tabs = await listCDPTabs(port: safePort)
+            if !tabs.isEmpty {
+                let match: CDPTab? = {
+                    if let n = numericIdx, n >= 1, n <= tabs.count { return tabs[n - 1] }
+                    return tabs.first(where: { Self.tabURLMatchesHost($0.url, targetHost: qLow) })
+                        ?? tabs.first(where: { $0.title.lowercased().contains(qLow) || $0.url.lowercased().contains(qLow) })
+                }()
+                if let match,
+                   Self.isValidCDPTabID(match.id),
+                   let activateURL = URL(string: "http://127.0.0.1:\(safePort)/json/activate/\(match.id)"),
+                   let (_, resp) = try? await session.data(from: activateURL),
+                   let http = resp as? HTTPURLResponse,
+                   (200..<300).contains(http.statusCode) {
+                    let serving = await resolveCDPBrowserName(port: safePort, fallback: browser)
+                    Self.activateRunningBrowser(named: serving)
+                    return ToolExecResult(ok: true, output: "Switched to tab \"\(match.title.prefix(60))\" in \(serving)")
+                }
+            }
+        }
+
+        guard allowAppleScript,
+              Self.isBrowserRunning(named: browser),
+              (browser == "Brave Browser" || browser == "Google Chrome" || browser == "Safari" || browser == "Arc"),
+              let snap = await PrecompiledBrowserAppleScriptRunner.shared.fetchBulkTabSnapshot(browser: browser) else {
+            return ToolExecResult(ok: false, output: "Could not switch tab matching \"\(q.prefix(60))\" in \(browser).")
+        }
+
+        var flat: [(w: Int, t: Int, url: String)] = []
+        for (wZero, tabs) in snap.windows.enumerated() {
+            for (tZero, url) in tabs.enumerated() where !SensitiveSiteGuard.shared.isHiddenSite(url: url) {
+                flat.append((wZero + 1, tZero + 1, url))
+            }
+        }
+        let target: (w: Int, t: Int, url: String)? = {
+            if let n = numericIdx, n >= 1, n <= flat.count { return flat[n - 1] }
+            return flat.first(where: { Self.tabURLMatchesHost($0.url, targetHost: qLow) })
+                ?? flat.first(where: { $0.url.lowercased().contains(qLow) })
+        }()
+        guard let target else {
+            return ToolExecResult(ok: false, output: "No open tab matching \"\(q.prefix(60))\" in \(browser).")
+        }
+        let ok = await PrecompiledBrowserAppleScriptRunner.shared.focusTab(
+            browser: browser,
+            windowIndex: target.w,
+            tabIndex: target.t,
+            targetURL: target.url,
+            keepPath: true,
+            activateBrowser: true
+        )
+        return ToolExecResult(
+            ok: ok,
+            output: ok ? "Switched to tab \(Self.sanitizedTabURL(target.url)) in \(browser)" : "Failed to focus matching tab in \(browser)"
+        )
+    }
+
+    /// Closes an open browser tab matching a query (domain, URL fragment, or title).
+    public func closeBrowserTabMatching(
+        query: String,
+        allowAppleScript: Bool = true,
+        cdpPort: Int? = nil
+    ) async -> ToolExecResult {
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty else { return ToolExecResult(ok: false, output: "Missing tab query to close") }
+        let qLow = q.lowercased()
+        let browser = Self.preferredBrowserName()
+
+        if let port = cdpPort {
+            let safePort = Self.clampedPort(port)
+            let tabs = await listCDPTabs(port: safePort)
+            if let match = tabs.first(where: { Self.tabURLMatchesHost($0.url, targetHost: qLow) })
+                ?? tabs.first(where: { $0.title.lowercased().contains(qLow) || $0.url.lowercased().contains(qLow) }),
+               Self.isValidCDPTabID(match.id),
+               let closeURL = URL(string: "http://127.0.0.1:\(safePort)/json/close/\(match.id)"),
+               let (_, resp) = try? await session.data(from: closeURL),
+               let http = resp as? HTTPURLResponse,
+               (200..<300).contains(http.statusCode) {
+                evictPooledCDPSocket(port: safePort, tabID: match.id)
+                let serving = await resolveCDPBrowserName(port: safePort, fallback: browser)
+                return ToolExecResult(ok: true, output: "Closed tab \"\(match.title.prefix(60))\" in \(serving)")
+            }
+        }
+
+        if q.contains(".") {
+            let res = await closeBrowserTab(matchingURL: q, allowAppleScript: allowAppleScript, cdpPort: cdpPort)
+            if res.ok { return res }
+        }
+
+        guard allowAppleScript,
+              Self.isBrowserRunning(named: browser),
+              (browser == "Brave Browser" || browser == "Google Chrome" || browser == "Safari" || browser == "Arc"),
+              let snap = await PrecompiledBrowserAppleScriptRunner.shared.fetchBulkTabSnapshot(browser: browser) else {
+            return ToolExecResult(ok: false, output: "No matching tab closed for \"\(q.prefix(60))\".")
+        }
+        for (wZero, tabs) in snap.windows.enumerated() {
+            for tZero in stride(from: tabs.count - 1, through: 0, by: -1)
+            where !SensitiveSiteGuard.shared.isHiddenSite(url: tabs[tZero]) {
+                if Self.tabURLMatchesHost(tabs[tZero], targetHost: qLow) || tabs[tZero].lowercased().contains(qLow) {
+                    let closed = await PrecompiledBrowserAppleScriptRunner.shared.closeTab(
+                        browser: browser,
+                        windowIndex: wZero + 1,
+                        tabIndex: tZero + 1
+                    )
+                    return ToolExecResult(
+                        ok: closed,
+                        output: closed ? "Closed tab \(Self.sanitizedTabURL(tabs[tZero])) in \(browser)" : "Failed to close tab in \(browser)"
+                    )
+                }
+            }
+        }
+        return ToolExecResult(ok: false, output: "No open tab matching \"\(q.prefix(60))\" found in \(browser).")
     }
 
     /// Closes an open browser tab matching a website's exact domain (CDP fast-path or timeout-bounded AppleScript).
@@ -1219,7 +1519,7 @@ public actor SystemToolsEngine {
         _ script: String,
         arguments: [String] = [],
         timeoutSeconds: Double = 8.0,
-        sanitizedEnvironment: Bool = false
+        sanitizedEnvironment: Bool = true
     ) async -> ToolExecResult {
         var args = ["-e", script]
         if !arguments.isEmpty {
@@ -1257,8 +1557,10 @@ public actor SystemToolsEngine {
                 proc.arguments = arguments
 
                 if sanitizedEnvironment {
+                    // System tools come first, so a read-only command name always runs the system's own binary;
+                    // Homebrew's tools are still found after them.
                     proc.environment = [
-                        "PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
+                        "PATH": "/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin",
                         "HOME": FileManager.default.homeDirectoryForCurrentUser.path,
                         "LANG": "en_US.UTF-8",
                         "TERM": "dumb"
@@ -1373,7 +1675,8 @@ public actor SystemToolsEngine {
             let status = (response as? HTTPURLResponse)?.statusCode ?? 0
             guard (200..<300).contains(status) else { return [] }
             let tabs = try JSONDecoder().decode([CDPTab].self, from: data)
-            return tabs.filter { $0.type == "page" }
+            // Bank, payment and password manager tabs (and sites the user hides) are never listed or read.
+            return tabs.filter { $0.type == "page" && !SensitiveSiteGuard.shared.isHiddenSite(url: $0.url) }
         } catch {
             return []
         }
@@ -1456,6 +1759,8 @@ public actor SystemToolsEngine {
     private struct CDPEvalOutcome: Sendable {
         let result: ToolExecResult?
         let keepAlive: Bool
+        /// The browser has the request, so it may have been carried out even without an answer.
+        var sent = true
     }
 
     private nonisolated static func runCDPWebSocketEval(
@@ -1481,8 +1786,10 @@ public actor SystemToolsEngine {
 
         return await withTaskGroup(of: CDPEvalOutcome?.self) { group in
             group.addTask {
+                var sent = false
                 do {
                     try await taskBox.value.send(.string(payloadString))
+                    sent = true
                     while !Task.isCancelled {
                         let msg = try await taskBox.value.receive()
                         let rawText: String
@@ -1512,9 +1819,9 @@ public actor SystemToolsEngine {
                             keepAlive: false
                         )
                     }
-                    return CDPEvalOutcome(result: nil, keepAlive: false)
+                    return CDPEvalOutcome(result: nil, keepAlive: false, sent: sent)
                 }
-                return CDPEvalOutcome(result: nil, keepAlive: false)
+                return CDPEvalOutcome(result: nil, keepAlive: false, sent: sent)
             }
             group.addTask {
                 try? await Task.sleep(nanoseconds: UInt64(timeoutSeconds * 1_000_000_000))
@@ -1610,6 +1917,10 @@ public actor SystemToolsEngine {
 
     /// Executes a CDP JSON-RPC command over a checked-out persistent WebSocket for `(port, tab.id)`,
     /// avoiding concurrent `receive()` contention and reconnecting once automatically if a pooled socket dropped.
+    ///
+    /// `repeatable` is false for anything that acts on the page (a click, a script that may press or send). That is
+    /// never sent twice: it gets a new connection, so that a kept one that has gone stale cannot leave it in doubt,
+    /// and an answer that never came is reported as such.
     private func executePooledCDPRequest(
         port: Int,
         tab: CDPTab,
@@ -1618,9 +1929,11 @@ public actor SystemToolsEngine {
         expectedID: Int,
         timeoutSeconds: Double,
         maxOutputChars: Int,
+        repeatable: Bool,
         allowReconnectRetry: Bool = true
     ) async -> ToolExecResult? {
         pruneExpiredCDPSockets()
+        if !repeatable { evictPooledCDPSocket(port: port, tabID: tab.id) }
         let key = CDPPoolKey(port: port, tabID: tab.id)
         let task: URLSessionWebSocketTask
         let wasReused: Bool
@@ -1653,6 +1966,9 @@ public actor SystemToolsEngine {
         }
 
         taskBox.value.cancel(with: .goingAway, reason: nil)
+        if !repeatable && outcome.sent {
+            return ToolExecResult(ok: false, output: "The browser did not answer: \(PressCheck.uncertainNote)")
+        }
         if wasReused && allowReconnectRetry && outcome.result == nil && !Task.isCancelled {
             return await executePooledCDPRequest(
                 port: port,
@@ -1662,6 +1978,7 @@ public actor SystemToolsEngine {
                 expectedID: expectedID,
                 timeoutSeconds: timeoutSeconds,
                 maxOutputChars: maxOutputChars,
+                repeatable: repeatable,
                 allowReconnectRetry: false
             )
         }
@@ -1670,11 +1987,13 @@ public actor SystemToolsEngine {
 
     /// Evaluate JavaScript in the active browser tab via validated loopback CDP WebSocket
     /// (with active-tab matching, strict JSON-RPC `id` filtering, 3s timeout, and optional AppleScript fallback).
+    /// Unless the script `onlyReads`, it is run at most once.
     public func browserEvalJS(
         _ js: String,
         port: Int = 9222,
         allowAppleScriptFallback: Bool = false,
-        preferredWindowTitle: String? = nil
+        preferredWindowTitle: String? = nil,
+        onlyReads: Bool = false
     ) async -> ToolExecResult {
         guard !js.contains("\0") else {
             return ToolExecResult(ok: false, output: "Blocked JS containing NUL byte")
@@ -1701,7 +2020,8 @@ public actor SystemToolsEngine {
                     payloadString: str,
                     expectedID: reqID,
                     timeoutSeconds: 3.0,
-                    maxOutputChars: 3000
+                    maxOutputChars: 3000,
+                    repeatable: onlyReads
                 ) {
                     return res
                 }
@@ -1729,7 +2049,12 @@ public actor SystemToolsEngine {
         return await runAppleScript(script, arguments: [js])
     }
 
-    // MARK: - C3 + C13: Smart Browser DOM Snapshot & Zero-Hijack Background CDP Worker
+    // MARK: - C13: Zero-Hijack Background CDP Worker
+
+    /// Reading the page, taking a picture of it or loading an address twice does no harm. Input and scripts might.
+    static func isRepeatableCDPMethod(_ method: String) -> Bool {
+        !method.hasPrefix("Input.") && !method.hasPrefix("Runtime.")
+    }
 
     private func sendCDPCommand(
         method: String,
@@ -1766,7 +2091,8 @@ public actor SystemToolsEngine {
                 payloadString: str,
                 expectedID: reqID,
                 timeoutSeconds: timeoutSeconds,
-                maxOutputChars: 6_000_000
+                maxOutputChars: 6_000_000,
+                repeatable: Self.isRepeatableCDPMethod(method)
             ) {
                 let json = res.output.data(using: .utf8).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
                 return (res.ok, json, String(res.output.prefix(3000)), pooled.tab)
@@ -1798,181 +2124,13 @@ public actor SystemToolsEngine {
             payloadString: str,
             expectedID: reqID,
             timeoutSeconds: timeoutSeconds,
-            maxOutputChars: 6_000_000
+            maxOutputChars: 6_000_000,
+            repeatable: Self.isRepeatableCDPMethod(method)
         ) else {
             return (false, nil, "CDP command failed", tab)
         }
         let json = res.output.data(using: .utf8).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
         return (res.ok, json, String(res.output.prefix(3000)), tab)
-    }
-
-    private struct CDPDOMItem: Decodable {
-        let tag: String
-        let label: String
-        let cx: Double
-        let cy: Double
-        let w: Double
-        let h: Double
-    }
-
-    /// C3: Compact read-only viewport DOM snapshot over loopback CDP (`Runtime.evaluate`) extracting visible,
-    /// unoccluded interactive controls across light DOM, open `shadowRoot`s, and same-origin `iframe`s
-    /// (strictly skipping password fields!). When both `webAreaOrigin` and `frame` are provided, projects
-    /// viewport CSS coordinates into the attached screenshot's pixel coordinate space.
-    public func captureCDPInteractiveDOM(
-        port: Int = 9222,
-        preferredWindowTitle: String? = nil,
-        maxElements: Int = 40,
-        webAreaOrigin: CGPoint? = nil,
-        frame: CapturedFrame? = nil
-    ) async -> String? {
-        let cap = max(5, min(60, maxElements))
-        let js = #"""
-        (() => {
-          const vw = window.innerWidth || 1280, vh = window.innerHeight || 800;
-          const cap = \#(cap);
-          const maxVisited = 2500;
-          const maxDepth = 16;
-          const selector = 'a,button,input,textarea,select,[role="button"],[role="link"],[role="tab"],[role="menuitem"],[role="checkbox"],[role="switch"],[role="textbox"],[role="combobox"],[contenteditable="true"],[contenteditable=""]';
-          const out = [];
-          const seen = new Set();
-          let visited = 0;
-
-          function isVisibleAndUnoccluded(el, doc, win, ox, oy, ownerFrame, r) {
-            if (r.width < 6 || r.height < 6) return false;
-            const gx0 = ox + r.left, gy0 = oy + r.top, gx1 = ox + r.right, gy1 = oy + r.bottom;
-            if (gy1 < 0 || gy0 > vh || gx1 < 0 || gx0 > vw) return false;
-            const st = win.getComputedStyle(el);
-            if (!st || st.visibility === 'hidden' || st.display === 'none' || parseFloat(st.opacity) === 0 || st.pointerEvents === 'none') return false;
-            const lcx = Math.min(Math.max(r.left + r.width / 2, 1), Math.max(1, (win.innerWidth || vw) - 1));
-            const lcy = Math.min(Math.max(r.top + r.height / 2, 1), Math.max(1, (win.innerHeight || vh) - 1));
-            const gcx = ox + lcx, gcy = oy + lcy;
-            if (gcx < 0 || gcx > vw || gcy < 0 || gcy > vh) return false;
-            if (ownerFrame && typeof document.elementFromPoint === 'function') {
-              const outerHit = document.elementFromPoint(gcx, gcy);
-              if (outerHit && outerHit !== ownerFrame && !ownerFrame.contains(outerHit)) return false;
-            }
-            const root = el.getRootNode ? el.getRootNode() : doc;
-            if (typeof doc.elementFromPoint === 'function') {
-              const topHit = doc.elementFromPoint(lcx, lcy);
-              if (topHit && topHit !== el && !el.contains(topHit)) {
-                let inHost = false;
-                let cur = root;
-                while (cur && cur.host) {
-                  if (cur.host === topHit || topHit.contains(cur.host)) { inHost = true; break; }
-                  cur = cur.host.getRootNode ? cur.host.getRootNode() : null;
-                }
-                if (!inHost) return false;
-                if (root !== doc && typeof root.elementFromPoint === 'function') {
-                  const shHit = root.elementFromPoint(lcx, lcy);
-                  if (shHit && shHit !== el && !el.contains(shHit)) return false;
-                }
-              }
-            }
-            return true;
-          }
-
-          function walkRoot(root, doc, win, ox, oy, ownerFrame, depth) {
-            if (!root || depth > maxDepth || out.length >= cap || visited >= maxVisited) return;
-            let all;
-            try { all = root.querySelectorAll('*'); } catch (e) { return; }
-            for (const el of all) {
-              if (out.length >= cap || visited >= maxVisited) break;
-              visited++;
-              const tag = el.tagName;
-              if (el.getAttribute && el.getAttribute('aria-hidden') === 'true') continue;
-              if (tag === 'IFRAME' || tag === 'FRAME') {
-                try {
-                  const cDoc = el.contentDocument;
-                  if (cDoc) {
-                    const fr = el.getBoundingClientRect();
-                    if (fr.width >= 10 && fr.height >= 10) {
-                      walkRoot(cDoc, cDoc, cDoc.defaultView || win, ox + fr.left, oy + fr.top, ownerFrame || el, depth + 1);
-                    }
-                  }
-                } catch (e) {}
-                continue;
-              }
-              if (!seen.has(el) && el.matches && el.matches(selector)) {
-                seen.add(el);
-                if (tag === 'INPUT') {
-                  const t = (el.type || '').toLowerCase();
-                  if (t === 'password' || t === 'hidden') continue;
-                }
-                if (el.disabled) continue;
-                const r = el.getBoundingClientRect();
-                if (isVisibleAndUnoccluded(el, doc, win, ox, oy, ownerFrame, r)) {
-                  const label = (el.getAttribute('aria-label') || el.innerText || el.getAttribute('placeholder') || el.getAttribute('title') || el.name || '').replace(/\s+/g, ' ').trim().slice(0, 64);
-                  if (label || tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') {
-                    const role = el.getAttribute('role') || tag.toLowerCase();
-                    out.push({
-                      tag: role.toLowerCase(),
-                      label: label,
-                      cx: ox + r.left + r.width / 2,
-                      cy: oy + r.top + r.height / 2,
-                      w: r.width,
-                      h: r.height
-                    });
-                  }
-                }
-              }
-              if (el.shadowRoot) {
-                walkRoot(el.shadowRoot, doc, win, ox, oy, ownerFrame, depth + 1);
-              }
-            }
-          }
-
-          walkRoot(document, document, window, 0, 0, null, 0);
-          return JSON.stringify(out);
-        })()
-        """#
-        let resp = await sendCDPCommand(
-            method: "Runtime.evaluate",
-            params: ["expression": js, "returnByValue": true],
-            port: port,
-            preferredWindowTitle: preferredWindowTitle,
-            timeoutSeconds: 1.5
-        )
-        guard resp.ok,
-              let resultObj = resp.rawJSON?["result"] as? [String: Any],
-              let inner = resultObj["result"] as? [String: Any],
-              let val = inner["value"] as? String,
-              let jsonData = val.data(using: .utf8),
-              let items = try? JSONDecoder().decode([CDPDOMItem].self, from: jsonData),
-              !items.isEmpty else {
-            return nil
-        }
-
-        let canProject: Bool = {
-            guard webAreaOrigin != nil, let frame else { return false }
-            return frame.logicalBounds.width > 0 && frame.logicalBounds.height > 0
-                && frame.encodedSize.width > 0 && frame.encodedSize.height > 0
-        }()
-
-        var lines: [String] = []
-        lines.reserveCapacity(items.count)
-        for item in items {
-            let safeLabel = String(PrivacyRedactor.redactText(item.label).prefix(48))
-            if canProject, let origin = webAreaOrigin, let frame {
-                let logicalPt = CGPoint(x: origin.x + item.cx, y: origin.y + item.cy)
-                if let imgPt = frame.toImagePoint(logicalPoint: logicalPt) {
-                    let sx = frame.encodedSize.width / frame.logicalBounds.width
-                    let sy = frame.encodedSize.height / frame.logicalBounds.height
-                    let pw = max(1, Int((item.w * Double(sx)).rounded()))
-                    let ph = max(1, Int((item.h * Double(sy)).rounded()))
-                    lines.append("\(item.tag) \"\(safeLabel)\" @(\(Int(imgPt.x.rounded())),\(Int(imgPt.y.rounded()))) \(pw)x\(ph)")
-                } else {
-                    lines.append("\(item.tag) \"\(safeLabel)\" [off-crop]")
-                }
-            } else {
-                lines.append("\(item.tag) \"\(safeLabel)\" @(\(Int(item.cx.rounded())),\(Int(item.cy.rounded()))) \(Int(item.w.rounded()))x\(Int(item.h.rounded()))")
-            }
-        }
-        let body = lines.joined(separator: "\n")
-        let header = canProject
-            ? "Interactive Browser DOM (coords in attached screenshot px):\n"
-            : "Interactive Browser DOM (viewport CSS px — reference only; use screenshot px for click/annotate):\n"
-        return header + String(body.prefix(3500))
     }
 
     /// C13: Zero-hijack background browser screenshot via CDP `Page.captureScreenshot` (no focus steal!).

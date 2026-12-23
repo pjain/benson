@@ -79,7 +79,7 @@ internal sealed class LinuxScreenRecorder : IScreenRecorderEngine, IDisposable
             RedirectStandardError = true
         };
         foreach (var a in FfmpegArguments(Environment.GetEnvironmentVariable("DISPLAY") ?? ":0", area, output)) psi.ArgumentList.Add(a);
-        foreach (var v in ProcessRunner.PrivateVariables) psi.Environment.Remove(v);
+        ProcessRunner.ScrubEnvironment(psi);
         try
         {
             var p = Process.Start(psi);

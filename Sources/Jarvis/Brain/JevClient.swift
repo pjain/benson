@@ -7,6 +7,9 @@ public struct JevVoiceTriage: Sendable, Equatable {
     public let inputTokens: Int
     public let latencyMs: Int
 
+    /// What OpenRouter says the answer cost; nil when the request went straight to TypeSafe.
+    public var costUSD: Double? = nil
+
     public var isLikelySideChatter: Bool { addressedToJarvisProb < 0.25 && wantsSleepProb < 0.5 }
     public var wantsSleep: Bool { wantsSleepProb >= 0.78 }
 }
@@ -52,13 +55,36 @@ public final class JevClient: @unchecked Sendable {
     /// Published TypeSafe Jev rate: $0.042 per 1M input tokens, $0.00 output tokens.
     public static let inputCostPerMillionUSD: Double = 0.042
 
-    private let session: URLSession = LLMNetworking.makeHardenedSession(requestTimeout: 8, resourceTimeout: 12)
-    private let endpointURL = URL(string: "https://api.typesafe.ai/v1/systemone")!
+    /// Where a request goes and which key opens it: straight to TypeSafe, or through OpenRouter's Decisions API, which
+    /// serves the same model to anyone who already runs Benson on an OpenRouter key.
+    public enum Access: Equatable, Sendable {
+        case typeSafe(key: String)
+        case openRouter(key: String)
 
-    private init() {}
+        var key: String {
+            switch self {
+            case .typeSafe(let key), .openRouter(let key): return key
+            }
+        }
 
-    public func prewarmConnection() {
-        LLMNetworking.prewarm(url: endpointURL, session: session)
+        var url: URL {
+            switch self {
+            case .typeSafe: return URL(string: "https://api.typesafe.ai/v1/systemone")!
+            case .openRouter: return URL(string: OpenRouterCatalog.baseURL + "/decisions")!
+            }
+        }
+    }
+
+    public static let openRouterModelID = "typesafe/jev-1.16"
+
+    private let session: URLSession
+
+    init(session: URLSession = LLMNetworking.makeHardenedSession(requestTimeout: 8, resourceTimeout: 12)) {
+        self.session = session
+    }
+
+    public func prewarmConnection(access: Access = .typeSafe(key: "")) {
+        LLMNetworking.prewarm(url: access.url, session: session)
     }
 
     public static func estimatedCostUSD(inputTokens: Int) -> Double {
@@ -67,45 +93,58 @@ public final class JevClient: @unchecked Sendable {
 
     // MARK: - 1. Open-Mic Side-Conversation & Sleep Filter (~90 ms)
 
+    /// The two questions about something heard. The wording was fixed before it was scored on 160 sentences
+    /// with the name in them.
+    static var addresseeQuestions: [String: Any] {
+        [
+            "addressed_to_assistant": [
+                "type": "noul",
+                "instructions": "Determine whether the speaker is talking to the assistant itself right now: giving it a command, asking it a question, correcting it or telling it to stop. It is false when the speaker is talking to another person or to themselves, also when they mention the assistant by name, describe what it does or did, or quote a command."
+            ],
+            "wants_sleep": [
+                "type": "noul",
+                "instructions": "Determine whether the speaker is directly instructing the assistant to stop listening, pause listening, or go to sleep."
+            ]
+        ]
+    }
+
+    /// `utterance` is the whole sentence as it was said, with the name in it when it was said.
     public func classifyVoiceUtterance(
         _ utterance: String,
         wakeWord: String,
         frontmostApp: String,
-        apiKey: String
+        access: Access
     ) async -> JevVoiceTriage? {
-        guard !apiKey.isEmpty else { return nil }
-        let state: [String: Any] = [
-            "assistant_name": wakeWord,
-            "active_app": frontmostApp,
-            "heard_speech": utterance
-        ]
-        let questions: [String: Any] = [
-            "addressed_to_assistant": [
-                "type": "noul",
-                "instructions": "The speaker is directly addressing their desktop assistant (giving a command, asking a question, or telling it to pause/stop) rather than talking to another human or explaining hypothetically how the assistant works."
-            ],
-            "wants_sleep": [
-                "type": "noul",
-                "instructions": "The speaker is directly instructing the assistant to stop listening, pause listening, or go to sleep."
+        guard !access.key.isEmpty else { return nil }
+        let body: [String: Any]
+        switch access {
+        case .typeSafe:
+            body = [
+                "model": "jev-latest",
+                "state": ["assistant_name": wakeWord, "active_app": frontmostApp, "heard_speech": utterance],
+                "questions": Self.addresseeQuestions
             ]
-        ]
-
-        guard let resp = await callSystemOne(
-            model: "jev-latest",
-            state: state,
-            assets: nil,
-            questions: questions,
-            apiKey: apiKey
-        ) else { return nil }
-
-        let addrProb = Self.extractNoul(from: resp.answers, key: "addressed_to_assistant") ?? 1.0
-        let sleepProb = Self.extractNoul(from: resp.answers, key: "wants_sleep") ?? 0.0
+        case .openRouter:
+            body = Self.openRouterAddresseeBody(utterance, wakeWord: wakeWord, frontmostApp: frontmostApp)
+        }
+        guard let resp = await sendRawBody(body, includeVisionHeader: false, access: access) else { return nil }
         return JevVoiceTriage(
-            addressedToJarvisProb: addrProb,
-            wantsSleepProb: sleepProb,
+            addressedToJarvisProb: Self.extractNoul(from: resp.answers, key: "addressed_to_assistant") ?? 1.0,
+            wantsSleepProb: Self.extractNoul(from: resp.answers, key: "wants_sleep") ?? 0.0,
             inputTokens: resp.inputTokens,
-            latencyMs: resp.latencyMs
+            latencyMs: resp.latencyMs,
+            costUSD: resp.costUSD
         )
+    }
+
+    /// Only an endpoint that stores nothing may answer.
+    static func openRouterAddresseeBody(_ utterance: String, wakeWord: String, frontmostApp: String) -> [String: Any] {
+        [
+            "model": openRouterModelID,
+            "state": "Assistant name: \(wakeWord)\nActive macOS app: \(frontmostApp)\nTranscript: \(utterance)",
+            "questions": addresseeQuestions,
+            "provider": ["data_collection": "deny", "zdr": true] as [String: Any]
+        ]
     }
 
     // MARK: - 2. Semantic Prompt-Injection Guard (~90 ms)
@@ -145,7 +184,7 @@ public final class JevClient: @unchecked Sendable {
     ) async -> JevBoxResult? {
         guard !apiKey.isEmpty, !targetDescription.isEmpty else { return nil }
         let body = buildVisionBoxRequestBody(targetDescription: targetDescription, jpegData: jpegData)
-        guard let resp = await sendRawBody(body, includeVisionHeader: true, apiKey: apiKey) else {
+        guard let resp = await sendRawBody(body, includeVisionHeader: true, access: .typeSafe(key: apiKey)) else {
             return nil
         }
         guard let box = Self.extractBox(from: resp.answers, key: "target_box") else {
@@ -229,14 +268,14 @@ public final class JevClient: @unchecked Sendable {
         ]
     }
 
-    public static func parseSystemOneJSON(_ data: Data) -> (answers: [String: Any], inputTokens: Int)? {
+    public static func parseSystemOneJSON(_ data: Data) -> (answers: [String: Any], inputTokens: Int, costUSD: Double?)? {
         guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let answers = root["answers"] as? [String: Any] else {
             return nil
         }
         let usage = root["usage"] as? [String: Any]
         let inTokens = (usage?["input_tokens"] as? NSNumber)?.intValue ?? 0
-        return (answers, inTokens)
+        return (answers, inTokens, (usage?["cost"] as? NSNumber)?.doubleValue)
     }
 
     public static func extractNoul(from answers: [String: Any], key: String) -> Double? {
@@ -276,13 +315,15 @@ public final class JevClient: @unchecked Sendable {
 
     // MARK: - HTTP Transport
 
+    private typealias Reply = (answers: [String: Any], inputTokens: Int, latencyMs: Int, costUSD: Double?)
+
     private func callSystemOne(
         model: String,
         state: Any,
         assets: [String: Any]?,
         questions: [String: Any],
         apiKey: String
-    ) async -> (answers: [String: Any], inputTokens: Int, latencyMs: Int)? {
+    ) async -> Reply? {
         var body: [String: Any] = [
             "model": model,
             "state": state,
@@ -291,24 +332,30 @@ public final class JevClient: @unchecked Sendable {
         if let assets {
             body["assets"] = assets
         }
-        return await sendRawBody(body, includeVisionHeader: assets != nil, apiKey: apiKey)
+        return await sendRawBody(body, includeVisionHeader: assets != nil, access: .typeSafe(key: apiKey))
     }
 
     private func sendRawBody(
         _ body: [String: Any],
         includeVisionHeader: Bool,
-        apiKey: String
-    ) async -> (answers: [String: Any], inputTokens: Int, latencyMs: Int)? {
+        access: Access
+    ) async -> Reply? {
         let clock = ContinuousClock()
         let start = clock.now
 
         guard let httpBody = try? JSONSerialization.data(withJSONObject: body, options: [.withoutEscapingSlashes]) else {
             return nil
         }
-        var req = URLRequest(url: endpointURL)
+        var req = URLRequest(url: access.url)
         req.httpMethod = "POST"
-        req.assumesHTTP3Capable = true
-        req.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
+        switch access {
+        case .typeSafe:
+            req.assumesHTTP3Capable = true
+        case .openRouter:
+            req.setValue(OpenRouterCatalog.appReferer, forHTTPHeaderField: "HTTP-Referer")
+            req.setValue(OpenRouterCatalog.appTitle, forHTTPHeaderField: "X-Title")
+        }
+        req.setValue("Bearer \(access.key)", forHTTPHeaderField: "Authorization")
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         if includeVisionHeader {
             req.setValue("true", forHTTPHeaderField: "TypeSafe-Danger-Zone-Images")
@@ -324,7 +371,7 @@ public final class JevClient: @unchecked Sendable {
             }
             let elapsed = start.duration(to: clock.now)
             let ms = Int(Double(elapsed.components.seconds) * 1000.0 + Double(elapsed.components.attoseconds) / 1e15)
-            return (parsed.answers, parsed.inputTokens, ms)
+            return (parsed.answers, parsed.inputTokens, ms, parsed.costUSD)
         } catch {
             return nil
         }

@@ -1,3 +1,4 @@
+using Benson.Core.Security;
 using Benson.Core.Models;
 using Benson.Core.Vision;
 
@@ -16,7 +17,8 @@ public interface IAccessibilityEngine
     bool IsFocusedElementTextInput();
     string? CachedMenuSummary(int pid);
     ToolExecResult InvokeMenuItem(string query, int pid);
-    bool BackgroundPress(PointD globalPoint);
+    /// <summary>Presses the control at a point without the mouse. A click may follow only after <see cref="PressOutcome.NotPressed"/>.</summary>
+    PressOutcome BackgroundPress(PointD globalPoint);
     ToolExecResult Press(int id, bool backgroundOnly = false);
     ToolExecResult SetValue(int id, string value, bool backgroundOnly = false);
     AXNodeSnapshot? FindBestMatch(string query, AccessibilitySnapshot? snapshot = null);
@@ -26,6 +28,19 @@ public interface IAccessibilityEngine
     void ActivateWindow(IntPtr hwnd, string? processName = null);
     PointD? ResolveScrollFallbackPoint(PointD cursor) => null;
     RectD? GetFocusedElementBounds(IReadOnlySet<string>? excludedAppNames = null, bool privacyShieldEnabled = true) => null;
+    /// <summary>What the dialog around the control at a point says; null when it is not in one.</summary>
+    DialogFacts? DialogAt(PointD globalPoint) => null;
+    /// <summary>
+    /// What the dialog that takes the keys says, and the button Enter (or Space) presses in it. Null when there is
+    /// none, or when the key would only be typed.
+    /// </summary>
+    DialogFacts? DialogWithKeyboard(bool bySpace = false) => null;
+    /// <summary>
+    /// What is in the text field with the keyboard, and what the field is called. Null when that is not a text field, a
+    /// password field, or in a protected or hidden app. The text is compared, or shown to the user before a message
+    /// goes, and never logged.
+    /// </summary>
+    FocusedField? ReadFocusedField() => null;
 }
 
 public interface IInputInjector : IDisposable
@@ -256,6 +271,10 @@ public interface ISoundCuePlayer : IDisposable
     void Play(SoundCue cue);
 }
 
+/// <summary>
+/// The system speech engine (Windows Speech on Windows; none on Linux). It hears everything only when the Earlybird
+/// weights are missing, and transcribes commands in a language the voice pack does not cover.
+/// </summary>
 public interface IWindowsSpeechEngine : IDisposable
 {
     event Action<string, bool>? TranscriptReceived;
@@ -265,6 +284,16 @@ public interface IWindowsSpeechEngine : IDisposable
     void FeedAudio16k(ReadOnlySpan<short> pcm16k);
     void ResetBuffer();
     void Flush();
+
+    /// <summary>Two-letter codes of the languages the engine can transcribe on this computer.</summary>
+    IReadOnlySet<string> InstalledLanguages => new HashSet<string>(StringComparer.Ordinal);
+
+    /// <summary>
+    /// Transcribes a recorded 16 kHz mono command in <paramref name="languageTag"/> ("ja-JP"). Null when the engine
+    /// has no recognizer for it or heard nothing.
+    /// </summary>
+    Task<string?> TranscribePcm16Async(short[] pcm16k, string languageTag, CancellationToken ct = default) =>
+        Task.FromResult<string?>(null);
 }
 
 public interface IOverlayHost
@@ -273,6 +302,8 @@ public interface IOverlayHost
     void RecordCommandHistory(string command);
     Task<T> WithStatusPillDodgeAsync<T>(PointD globalPoint, Func<Task<T>> action);
     void SyncStatusPillNow();
+    /// <summary>Gives the keyboard back to the app the user was in, when they were typing to Benson.</summary>
+    Task LeaveTypingAsync() => Task.CompletedTask;
     void RunOnUiThread(Action action);
     void ShowSettingsWindow();
     void ToggleCommandBar();

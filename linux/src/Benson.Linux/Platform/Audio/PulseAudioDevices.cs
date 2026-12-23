@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using Benson.Core.Abstractions;
+using Benson.Linux.Platform.Tools;
 
 namespace Benson.Linux.Platform.Audio;
 
@@ -46,6 +47,7 @@ internal sealed class PulseAudioDevices : IAudioInputDeviceProvider
         {
             var psi = new ProcessStartInfo(exe) { RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false };
             foreach (var a in args) psi.ArgumentList.Add(a);
+            ProcessRunner.ScrubEnvironment(psi);
             psi.Environment["LC_ALL"] = "C";
             using var p = Process.Start(psi);
             if (p is null) return null;

@@ -524,6 +524,9 @@ internal static class Win32
         uint uTimeout,
         out UIntPtr lpdwResult);
 
+    [DllImport(User32)]
+    internal static extern IntPtr GetDlgItem(IntPtr hDlg, int nIDDlgItem);
+
     // user32.dll — Clipboard
     [DllImport(User32, SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
@@ -698,6 +701,17 @@ internal static class Win32
         {
             return string.Empty;
         }
+    }
+
+    /// <summary>The button Enter presses in a standard dialog box; zero when it has none or does not answer.</summary>
+    internal static IntPtr DefaultDialogButton(IntPtr dialog)
+    {
+        const uint DM_GETDEFID = 0x0400;
+        const int DC_HASDEFID = 0x534B;
+        if (dialog == IntPtr.Zero || ReadWindowClassName(dialog) != "#32770") return IntPtr.Zero;
+        if (SendMessageTimeoutW(dialog, DM_GETDEFID, UIntPtr.Zero, IntPtr.Zero, SMTO_ABORTIFHUNG, 60, out UIntPtr answer) == IntPtr.Zero) return IntPtr.Zero;
+        uint value = unchecked((uint)answer.ToUInt64());
+        return value >> 16 == DC_HASDEFID ? GetDlgItem(dialog, (int)(value & 0xFFFF)) : IntPtr.Zero;
     }
 
     internal static bool IsWindowCloaked(IntPtr hwnd)

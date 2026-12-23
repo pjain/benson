@@ -1,5 +1,6 @@
 using System.Text.Json.Nodes;
 using Benson.Core.Models;
+using Benson.Core.Security;
 using Benson.Core.State;
 using Benson.Linux.App;
 using Benson.Linux.Platform;
@@ -153,6 +154,39 @@ public sealed class AtspiTests
             Assert.That(Benson.Core.Brain.TargetResolver.IsInteractive(AtspiRoles.Classify(role, false).Role), Is.True, role);
     }
 
+    [TestCase("org.freedesktop.DBus.Error.UnknownObject", true)]
+    [TestCase("org.freedesktop.DBus.Error.UnknownMethod", true)]
+    [TestCase("org.freedesktop.DBus.Error.ServiceUnknown", true)]
+    [TestCase("org.freedesktop.DBus.Error.NoReply", false)]
+    [TestCase("org.freedesktop.DBus.Error.Failed", false)]
+    [TestCase("org.example.Editor.Error.UnknownObject", false)]
+    [TestCase(null, false)]
+    public void OnlyAnActionThatNeverArrived_CountsAsNotPressed(string? error, bool certain) =>
+        Assert.That(AtspiClient.ProvesNothingHappened(error), Is.EqualTo(certain));
+
+    [TestCase("dialog", DialogPart.Dialog)]
+    [TestCase("alert", DialogPart.Dialog)]
+    [TestCase("frame", DialogPart.Group)]
+    [TestCase("panel", DialogPart.Group)]
+    [TestCase("paragraph", DialogPart.Group)]
+    [TestCase("label", DialogPart.Text)]
+    [TestCase("static", DialogPart.Text)]
+    [TestCase("heading", DialogPart.Heading)]
+    [TestCase("push button", DialogPart.Button)]
+    [TestCase("link", DialogPart.Link)]
+    [TestCase("check box", DialogPart.Other)]
+    [TestCase("table", DialogPart.Other)]
+    [TestCase("list item", DialogPart.Other)]
+    public void SaysWhatAControlIsInADialog(string role, DialogPart part) =>
+        Assert.That(AtspiRoles.DialogPartOf(role, editable: false, multiLine: false), Is.EqualTo(part));
+
+    [Test]
+    public void EnterInAnEditorStartsANewLine()
+    {
+        Assert.That(AtspiRoles.DialogPartOf("text", editable: true, multiLine: true), Is.EqualTo(DialogPart.LongText));
+        Assert.That(AtspiRoles.DialogPartOf("entry", editable: true, multiLine: false), Is.EqualTo(DialogPart.Other));
+    }
+
     [Test]
     public void PicksThePressAction()
     {
@@ -297,6 +331,19 @@ public sealed class SessionTests
 [TestFixture]
 public sealed class ToolsTests
 {
+    [Test]
+    public void HelperEnvironmentDropsProviderKeysAndKeepsToolSettings()
+    {
+        var psi = new System.Diagnostics.ProcessStartInfo();
+        psi.Environment["BENSON_API_KEY"] = "test-key";
+        psi.Environment["OPENAI_API_KEY"] = "test-key";
+        psi.Environment["OMP_THREAD_LIMIT"] = "2";
+        ProcessRunner.ScrubEnvironment(psi);
+        Assert.That(psi.Environment.ContainsKey("BENSON_API_KEY"), Is.False);
+        Assert.That(psi.Environment.ContainsKey("OPENAI_API_KEY"), Is.False);
+        Assert.That(psi.Environment["OMP_THREAD_LIMIT"], Is.EqualTo("2"));
+    }
+
     [Test]
     public void ShellEnvironmentNeverCarriesKeys()
     {

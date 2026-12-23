@@ -1,3 +1,4 @@
+using Benson.Core.Security;
 namespace Benson.Linux.Platform.AtSpi;
 
 /// <summary>How an AT-SPI role is used in Benson's element list.</summary>
@@ -80,6 +81,25 @@ public static class AtspiRoles
                     return new("Edit", AtspiRoleKind.Interactive, false, true);
                 return new(string.Empty, AtspiRoleKind.Container, false, false);
         }
+    }
+
+    /// <summary>What a control is to <see cref="DialogReader{TNode}"/>.</summary>
+    public static DialogPart DialogPartOf(string roleName, bool editable, bool multiLine)
+    {
+        string r = (roleName ?? string.Empty).Trim().ToLowerInvariant();
+        if (r is "dialog" or "alert") return DialogPart.Dialog;
+        if (editable) return multiLine ? DialogPart.LongText : DialogPart.Other;
+        if (r == "heading") return DialogPart.Heading;
+        if (r is "table" or "tree" or "tree table" or "menu bar" or "tool bar") return DialogPart.Other;
+        // A browser names a paragraph after its text only in its pieces, so it is walked like any other container.
+        return Classify(r, editable: false) switch
+        {
+            { Role: "Button" } => DialogPart.Button,
+            { Role: "Hyperlink" } => DialogPart.Link,
+            { Role: "Text" } => DialogPart.Text,
+            { Kind: AtspiRoleKind.Container } => DialogPart.Group,
+            _ => DialogPart.Other
+        };
     }
 
     public static bool IsPasswordRole(string roleName) =>

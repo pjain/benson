@@ -2,6 +2,7 @@ using System.Net.Http;
 using System.Net.WebSockets;
 using System.Text;
 using System.Text.Json;
+using Benson.Core.Abstractions;
 using Benson.Core.Models;
 using Benson.Core.Security;
 
@@ -360,10 +361,18 @@ public sealed class CdpBrowserClient : IDisposable
         using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
         timeoutCts.CancelAfter(timeout);
 
+        // A script or input that the browser has taken may have been carried out even without an answer.
+        bool sent = false;
+        (bool, string?, string) NoAnswer(string why) =>
+            (false, null, sent && (method.StartsWith("Runtime.", StringComparison.Ordinal) || method.StartsWith("Input.", StringComparison.Ordinal))
+                ? $"{why}: {PressCheck.UncertainNote}"
+                : why);
+
         try
         {
             await ws.ConnectAsync(new Uri(targetTab.WebSocketDebuggerUrl), timeoutCts.Token).ConfigureAwait(false);
             await ws.SendAsync(payloadBytes, WebSocketMessageType.Text, endOfMessage: true, timeoutCts.Token).ConfigureAwait(false);
+            sent = true;
 
             var recvBuf = new byte[16_384];
             using var msgStream = new MemoryStream(16_384);
@@ -377,7 +386,7 @@ public sealed class CdpBrowserClient : IDisposable
                     recv = await ws.ReceiveAsync(recvBuf, timeoutCts.Token).ConfigureAwait(false);
                     if (recv.MessageType == WebSocketMessageType.Close)
                     {
-                        return (false, null, "CDP WebSocket closed");
+                        return NoAnswer("CDP WebSocket closed");
                     }
                     if (msgStream.Length + recv.Count > MaxCdpMessageBytes)
                     {
@@ -409,15 +418,15 @@ public sealed class CdpBrowserClient : IDisposable
                     : (false, rawText, parsed.ValueOrError);
             }
 
-            return (false, null, "CDP WebSocket closed before reply");
+            return NoAnswer("CDP WebSocket closed before reply");
         }
         catch (OperationCanceledException)
         {
-            return (false, null, ct.IsCancellationRequested ? "CDP request cancelled" : "CDP command timed out");
+            return NoAnswer(ct.IsCancellationRequested ? "CDP request cancelled" : "CDP command timed out");
         }
         catch (Exception ex)
         {
-            return (false, null, $"CDP error: {ex.Message}");
+            return NoAnswer($"CDP error: {ex.Message}");
         }
     }
 

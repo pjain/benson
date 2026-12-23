@@ -18,8 +18,8 @@ public static class TurnReasoningPolicy
 
     private static readonly string[] RejectForcedToolFamilies =
     [
-        "sonnet-5-5", "sonnet-5.5",
-        "opus-5-5", "opus-5.5",
+        "sonnet-5-5", "sonnet-5.5", "sonnet-5-6", "sonnet-5.6",
+        "opus-5-5", "opus-5.5", "opus-5-6", "opus-5.6",
         "fable-5-1", "fable-5.1", "fable-5-2", "fable-5.2",
         "mythos-5-1", "mythos-5.1", "mythos-5-2", "mythos-5.2"
     ];
@@ -27,8 +27,8 @@ public static class TurnReasoningPolicy
     private static readonly string[] PerMessageEffortFamilies =
     [
         "haiku-5-5", "haiku-5.5",
-        "sonnet-5-5", "sonnet-5.5",
-        "opus-5-5", "opus-5.5",
+        "sonnet-5-5", "sonnet-5.5", "sonnet-5-6", "sonnet-5.6",
+        "opus-5-5", "opus-5.5", "opus-5-6", "opus-5.6",
         "fable-5-1", "fable-5.1", "fable-5-2", "fable-5.2",
         "mythos-5-1", "mythos-5.1", "mythos-5-2", "mythos-5.2"
     ];
@@ -40,7 +40,7 @@ public static class TurnReasoningPolicy
     /// </summary>
     public static bool RejectsForcedToolChoice(string? modelId)
     {
-        var m = (modelId ?? string.Empty).ToLowerInvariant();
+        var m = (modelId ?? string.Empty).Trim().ToLowerInvariant();
         foreach (var fam in RejectForcedToolFamilies)
         {
             if (m.Contains(fam, StringComparison.Ordinal))
@@ -54,13 +54,13 @@ public static class TurnReasoningPolicy
     /// </summary>
     public static bool SupportsPerMessageEffort(string? modelId)
     {
-        var m = (modelId ?? string.Empty).ToLowerInvariant();
+        var m = (modelId ?? string.Empty).Trim().ToLowerInvariant();
         foreach (var fam in PerMessageEffortFamilies)
         {
             if (m.Contains(fam, StringComparison.Ordinal))
                 return true;
         }
-        // Claude Opus 5 (Opus 5.5 is handled above; 4.x models do not support it).
+        // Claude Opus 5 (Opus 5.5 and 5.6 are handled above; 4.x models do not support it).
         return m.EndsWith("opus-5", StringComparison.Ordinal);
     }
 

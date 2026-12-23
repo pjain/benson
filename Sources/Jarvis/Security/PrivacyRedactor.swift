@@ -228,17 +228,23 @@ public enum PrivacyRedactor {
 
     /// Search pre-computed Vision OCR observations (0 ms when reusing cached ring-buffer OCR!)
     /// while skipping secret-bearing text lines, computing exact matched substring bounding boxes,
-    /// and preferring exact-line hits nearest to `nearPoint`.
+    /// and preferring exact-line hits nearest to `nearPoint`. With `asLabel` the search is for a control to press:
+    /// see `OnScreenLabelSearch`.
     public static func searchObservations(
         _ observations: [VNRecognizedTextObservation],
         query: String,
         logicalBounds: CGRect,
         privacyShieldEnabled: Bool,
-        nearPoint: CGPoint? = nil
+        nearPoint: CGPoint? = nil,
+        asLabel: Bool = false
     ) -> OCRHit? {
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
         let qLow = q.lowercased()
         guard !qLow.isEmpty, !observations.isEmpty else { return nil }
+        if asLabel {
+            let lines = screenLines(observations, containing: q, logicalBounds: logicalBounds, privacyShieldEnabled: privacyShieldEnabled)
+            return OnScreenLabelSearch.best(OnScreenLabelSearch.matches(q, in: lines), nearPoint: nearPoint)
+        }
 
         var candidates: [(hit: OCRHit, isExact: Bool)] = []
         for obs in observations {
@@ -279,6 +285,41 @@ public enum PrivacyRedactor {
         return selectBestOCRHit(candidates, nearPoint: nearPoint)
     }
 
+    /// The lines Vision read, in global top-left points. Only lines holding `query` get the place of each word:
+    /// the others only matter for the layout around it.
+    private static func screenLines(
+        _ observations: [VNRecognizedTextObservation],
+        containing query: String,
+        logicalBounds: CGRect,
+        privacyShieldEnabled: Bool
+    ) -> [ScreenTextLine] {
+        func onScreen(_ box: CGRect) -> CGRect {
+            CGRect(
+                x: logicalBounds.minX + box.minX * logicalBounds.width,
+                y: logicalBounds.minY + (1 - box.maxY) * logicalBounds.height,
+                width: box.width * logicalBounds.width,
+                height: box.height * logicalBounds.height
+            )
+        }
+        return observations.compactMap { obs in
+            guard let top = obs.topCandidates(1).first else { return nil }
+            let text = top.string
+            if privacyShieldEnabled && containsSecret(text) { return nil }
+            var words: [ScreenTextLine.Word] = []
+            if text.range(of: query, options: .caseInsensitive) != nil {
+                for word in text.split(whereSeparator: \.isWhitespace) {
+                    let range = word.startIndex..<word.endIndex
+                    guard let box = try? top.boundingBox(for: range)?.boundingBox, box.width > 0.0005, box.height > 0.0005 else {
+                        words = []
+                        break
+                    }
+                    words.append(.init(range: range, frame: onScreen(box)))
+                }
+            }
+            return ScreenTextLine(text: text, frame: onScreen(obs.boundingBox), confidence: top.confidence, words: words)
+        }
+    }
+
     /// Single-pass Vision OCR that skips secret-bearing text lines AND locates `query` in one ANE call,
     /// computing exact matched substring bounding boxes (instead of whole OCR lines) and preferring matches
     /// nearest to `nearPoint`.
@@ -288,7 +329,8 @@ public enum PrivacyRedactor {
         logicalBounds: CGRect,
         privacyShieldEnabled: Bool,
         nearPoint: CGPoint? = nil,
-        recognitionLevel: VNRequestTextRecognitionLevel = .fast
+        recognitionLevel: VNRequestTextRecognitionLevel = .fast,
+        asLabel: Bool = false
     ) throws -> OCRHit? {
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !q.isEmpty else { return nil }
@@ -310,7 +352,8 @@ public enum PrivacyRedactor {
             query: q,
             logicalBounds: logicalBounds,
             privacyShieldEnabled: privacyShieldEnabled,
-            nearPoint: nearPoint
+            nearPoint: nearPoint,
+            asLabel: asLabel
         )
     }
 

@@ -801,6 +801,18 @@ public static class OrchestratorHelpers
             ? string.Create(CultureInfo.InvariantCulture, $"({pt.X:F3},{pt.Y:F3})")
             : $"({(int)Math.Round(pt.X)},{(int)Math.Round(pt.Y)})";
 
+    /// <summary>
+    /// What the user just said while the task was running, next to the job it is about. The model decides whether it adds
+    /// to the job, changes it or replaces it: only it knows what the words mean for this screen.
+    /// </summary>
+    internal static string SteeringNote(string said, string? job) =>
+        $"""
+        LIVE USER STEERING (HIGHEST PRIORITY), said while you work:
+        user_said: {said}
+        current_job: {(string.IsNullOrWhiteSpace(job) ? "the USER COMMAND above" : job)}
+        If `user_said` adds something, keep going with `current_job` and do this too, in whichever order is quickest. If it corrects or replaces part of the job, change that part at once. Do not repeat completed steps. `done: true` only when everything the user still wants is done.
+        """;
+
     public static string ComposeTurnText(
         string? command,
         string? preOpenedNote,
@@ -874,7 +886,7 @@ public static class OrchestratorHelpers
         }
 
         if (liveSteering.Count > 0)
-            parts.Add("LIVE USER STEERING (HIGHEST PRIORITY): " + string.Join(" ; ", liveSteering) + ". Refine your ongoing task if this clarifies/adds detail, or immediately pivot if the user is correcting where/what to do.");
+            parts.Add(SteeringNote(string.Join("; ", liveSteering), pinnedGoal));
 
         if (!string.IsNullOrWhiteSpace(extraTrustedNote))
             parts.Add(extraTrustedNote.Trim());
@@ -965,7 +977,7 @@ public static class OrchestratorHelpers
             JarvisPhase.Acting => (liveStatusText ?? string.Empty).Trim() is { Length: > 0 } live && AllowedActingStatusLabels.Contains(live)
                 ? live
                 : "Working",
-            JarvisPhase.Confirming => "Confirm action",
+            JarvisPhase.Confirming => "Waiting for you",
             JarvisPhase.Paused => PausePolicy.PausedStatusLabel,
             JarvisPhase.Error => !string.IsNullOrWhiteSpace(errorPillLabel) ? errorPillLabel.Trim() : "Error",
             JarvisPhase.Sleeping => isGuideActive ? $"Guide {guideProgressLabel}" : "Working",

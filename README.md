@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/icon.png" width="96" height="96" alt="Benson app icon" />
+  <img src="docs/logo.svg" width="96" height="96" alt="Benson logo" />
 </p>
 
 <h1 align="center">Benson</h1>
@@ -7,7 +7,7 @@
 <p align="center">
   <strong>The fastest open-source Skydive alternative for macOS, Windows and Linux.</strong><br/>
   Tell it what you want, and it looks at your screen, then clicks and types to get it done.<br/>
-  100% local voice, streaming actions that start before you finish speaking, BYOK, zero subscription.
+  Local-first voice, streaming actions that start before you finish speaking, BYOK, zero subscription.
 </p>
 
 <p align="center">
@@ -36,13 +36,14 @@
   <img src="docs/hud-states.png" width="560" alt="Benson's bar: Listening, Thinking, Opening Mail, Waiting for you" />
 </p>
 
+<p align="center">
+  <strong>"By far the best open source skydive I have used!"</strong><br/>
+  <sub><a href="https://github.com/kenveroworks/benson/issues/1">@ribeck18</a> on GitHub</sub>
+</p>
+
 https://github.com/user-attachments/assets/a097c641-787c-4eeb-92fe-eb5b4cdb278a
 
-<sub>The video shows an earlier version. The bar in the picture is from the next release.</sub>
-
-> "Been using this on my mac and it works great!! By far the best open source skydive I have used!"
->
-> [@ribeck18](https://github.com/kenveroworks/benson/issues/1) on GitHub
+<sub>The video shows an earlier version.</sub>
 
 ## What it can do
 
@@ -51,15 +52,17 @@ https://github.com/user-attachments/assets/a097c641-787c-4eeb-92fe-eb5b4cdb278a
 - **Answers about your screen:** point at something and ask "what is this?"
 - **Shows you how:** draws on your screen and guides you step by step
 - **Tells you when it's done:** ask it to let you know when something on screen finishes
+- **Learns skills:** do a task once and say "save that as a skill called morning setup". After that, just say "Benson, morning setup" (Mac)
 - **Runs your shortcuts:** say "when I say good morning, open Mail then open Calendar" once, then just say "good morning" (Mac)
 - **Does the basics for free:** opening apps, scrolling, dictation and undo use no AI credits
-- **Asks first:** you confirm before it deletes files, pays or sends a message it wrote
+- **Asks first:** you confirm before it deletes files, pays or sends a message it wrote, and you can say what to change
+- **Watches the cost:** it asks before paid models go over your daily limit
 - **Uses the AI you choose:** Claude, GPT or a model from OpenRouter, with your own key
 - **Works with coding agents:** Claude Code, Cursor and Codex can use it to control your computer (MCP)
 
 ## Five things to try
 
-1. **"Benson, open YouTube and search for lo-fi beats"**
+1. **"Benson, open my calendar and show me what's on tomorrow"**
 2. **"What is this?"** while pointing at something
 3. **"Reply to the last email and say thanks"**
 4. **"Tell me when this build finishes"**
@@ -76,13 +79,13 @@ Prefer typing? Press **Option + Space** (Mac), **Alt + Space** (Windows) or **Ct
 | **Cost** | Your own API key. Most tasks cost under a cent | ChatGPT Pro or Business Premium, with a weekly limit |
 | **Runs on** | macOS 14+, Windows 10 and 11, Linux | macOS 26 |
 | **Where** | Anywhere your API key works | Not on Pro in the EU, the UK or Switzerland |
-| **Your voice** | Recognized on your computer | Sent to the cloud |
+| **Your voice** | Recognized on your computer by default | Sent to the cloud |
 | **Your screen** | Screenshots, only when needed | Live video stream |
 | **Best at** | Everyday tasks: browsing, email, documents | Fast, visual work: games, 3D tools |
 
 ## Privacy in one line
 
-Speech is recognized on your computer, and screenshots go only to the AI providers whose keys you add, with passwords, keys and card numbers masked first.
+Speech is recognized on your computer unless you choose cloud transcription, and screenshots go only to the AI providers whose keys you add, with passwords, keys and card numbers masked first.
 
 ## How to stop it
 

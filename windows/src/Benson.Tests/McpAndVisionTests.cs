@@ -22,12 +22,17 @@ public sealed class McpAndVisionTests
             new(1234, "Notepad", "notepad.exe", "Untitled", new RectD(0, 0, 800, 600),
                 [new AXNodeSnapshot(1, "Button", "Save", null, 10, 10, 60, 24)], []);
         public AXNodeSnapshot? CachedNode(int id) => id == 1 ? new AXNodeSnapshot(1, "Button", "Save", null, 10, 10, 60, 24) : null;
-        public HitTestResult? HitTestElement(PointD globalPoint) => new(1234, "Notepad", "notepad.exe", "Button", "Save", new RectD(10, 10, 60, 24));
+        public HitTestResult? HitTestElement(PointD globalPoint) => new(1234, "Notepad", "notepad.exe", "Button", ButtonTitle, new RectD(10, 10, 60, 24));
+        public string ButtonTitle { get; init; } = "Save";
+        public DialogFacts? Dialog { get; init; }
+        public DialogFacts? DialogAt(PointD globalPoint) => Dialog;
+        public DialogFacts? DialogWithKeyboard(bool bySpace = false) => Dialog;
         public string? ReadSelectedTextIfSafe() => null;
         public bool IsFocusedElementTextInput() => false;
         public string? CachedMenuSummary(int pid) => null;
         public ToolExecResult InvokeMenuItem(string query, int pid) => new(true, "ok");
-        public bool BackgroundPress(PointD globalPoint) => false;
+        public PressOutcome BackgroundAnswer { get; init; } = PressOutcome.NotPressed;
+        public PressOutcome BackgroundPress(PointD globalPoint) => BackgroundAnswer;
         public ToolExecResult Press(int id, bool backgroundOnly = false) => new(true, "pressed");
         public ToolExecResult SetValue(int id, string value, bool backgroundOnly = false) => new(true, "set");
         public AXNodeSnapshot? FindBestMatch(string query, AccessibilitySnapshot? snapshot = null) => null;
@@ -39,6 +44,7 @@ public sealed class McpAndVisionTests
 
     private sealed class StubInput : IInputInjector
     {
+        public int Clicks { get; private set; }
         public event Action? DoubleEscapeAbort { add { } remove { } }
         public event Action? ManualWakeHotkey { add { } remove { } }
         public event Action? HumanMouseOverride { add { } remove { } }
@@ -55,16 +61,17 @@ public sealed class McpAndVisionTests
         public void StopHardwareMonitor() { }
         public PointD CurrentMouseLocation() => new(100, 200);
         public Task GlideMouseAsync(PointD target, CancellationToken ct = default) => Task.CompletedTask;
-        public Task ClickAsync(PointD point, bool rightClick = false, bool doubleClick = false, CancellationToken ct = default) => Task.CompletedTask;
-        public Task ClickPreservingCursorAsync(PointD point, bool rightClick = false, bool doubleClick = false, CancellationToken ct = default) => Task.CompletedTask;
+        public Task ClickAsync(PointD point, bool rightClick = false, bool doubleClick = false, CancellationToken ct = default) { Clicks++; return Task.CompletedTask; }
+        public Task ClickPreservingCursorAsync(PointD point, bool rightClick = false, bool doubleClick = false, CancellationToken ct = default) { Clicks++; return Task.CompletedTask; }
         public Task HoverAsync(PointD point, bool preserveCursor = false, CancellationToken ct = default) => Task.CompletedTask;
         public Task DragAsync(PointD start, PointD end, bool preserveCursor = false, CancellationToken ct = default) => Task.CompletedTask;
         public void Scroll(int dx, int dy, PointD? at = null, bool preserveCursor = false) { }
         public Task ScrollSmoothAsync(int dxPixels, int dyPixels, int steps, PointD? at = null, CancellationToken ct = default) => Task.CompletedTask;
         public Task TypeTextAsync(string text, CancellationToken ct = default) => Task.CompletedTask;
         public Task PasteReplacingSelectionAsync(string text, CancellationToken ct = default) => Task.CompletedTask;
-        public void PressKey(string key) { }
-        public void PressHotkey(IReadOnlyList<string> keys) { }
+        public int Keys { get; private set; }
+        public void PressKey(string key) => Keys++;
+        public void PressHotkey(IReadOnlyList<string> keys) => Keys++;
         public void PostMediaKey(MediaKeyKind kind, int repeat = 1) { }
         public void ReleaseAllModifiers() { }
         public void Dispose() { }
@@ -143,6 +150,35 @@ public sealed class McpAndVisionTests
 
         var snippet = JarvisMcpServer.McpConfigSnippet(@"C:\Benson\Benson.exe");
         Assert.That(snippet, Does.Contain("--mcp"));
+    }
+
+    [TestCase(PressOutcome.Pressed, 0, false)]
+    [TestCase(PressOutcome.Uncertain, 0, true)]
+    [TestCase(PressOutcome.NotPressed, 1, false)]
+    public async Task McpServer_ClicksInTheBackgroundOnlyWhenTheControlWasCertainlyNotPressed(PressOutcome answer, int clicks, bool isError)
+    {
+        var input = new StubInput();
+        var server = new JarvisMcpServer(new StubAx { BackgroundAnswer = answer }, input, new StubVision(), new StubTools(), new InMemorySecretStore(),
+            () => (true, PrivacyAppPolicy.ParseExcludedAppNames(AppSettings.DefaultExcludedApps), false));
+        var reply = JsonNode.Parse((await server.HandleJsonRpcRequestAsync("""{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"benson_click","arguments":{"x":40,"y":20,"background":true}}}"""))!)!;
+        Assert.That(input.Clicks, Is.EqualTo(clicks), reply.ToJsonString());
+        Assert.That(reply["result"]!["isError"]?.GetValue<bool>() ?? false, Is.EqualTo(isError));
+    }
+
+    [TestCase("benson_click", """{"x":40,"y":20}""", "The export will replace report.csv.", true)]
+    [TestCase("benson_hotkey", """{"keys":["enter"]}""", "The export will replace report.csv.", true)]
+    [TestCase("benson_click", """{"x":40,"y":20}""", "The export is ready.", false)]
+    [TestCase("benson_hotkey", """{"keys":["enter"]}""", "The export is ready.", false)]
+    public async Task McpServer_RefusesToAgreeToADialogThatAnnouncesSomethingHardToTakeBack(string tool, string arguments, string dialog, bool refused)
+    {
+        var input = new StubInput();
+        var ax = new StubAx { ButtonTitle = "OK", Dialog = new DialogFacts(dialog, "OK") };
+        var server = new JarvisMcpServer(ax, input, new StubVision(), new StubTools(), new InMemorySecretStore(),
+            () => (true, PrivacyAppPolicy.ParseExcludedAppNames(AppSettings.DefaultExcludedApps), false));
+        var reply = JsonNode.Parse((await server.HandleJsonRpcRequestAsync(
+            $$$"""{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"{{{tool}}}","arguments":{{{arguments}}} } }"""))!)!;
+        Assert.That(input.Clicks + input.Keys, Is.EqualTo(refused ? 0 : 1), reply.ToJsonString());
+        Assert.That(reply["result"]!["isError"]?.GetValue<bool>() ?? false, Is.EqualTo(refused));
     }
 
     [Test]

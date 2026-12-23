@@ -1,5 +1,4 @@
 using System.Text;
-using System.Text.RegularExpressions;
 using Benson.Core.Models;
 using Benson.Core.Security;
 using Benson.Core.State;
@@ -125,13 +124,10 @@ public static class DiagnosticsReport
     private static readonly string[] SpokenPrefixes =
     [
         "User:", "Jarvis:", "Jarvis (hidden):", "Benson:", "Steer:", "Steering:",
-        "STT", "Live dictated", "Live scrolled", "Mid-task triage", "Speculative"
+        "STT", "Live dictated", "Live scrolled", "Mid-task triage", "Speculative",
+        "Command:", "Reminder:", "Running scheduled item:", "Completion check:", "Cancelled:",
+        "Watcher started:", "Watcher fired:", "Watcher expired after "
     ];
-
-    private static readonly Regex ClippedQuoteRegex = new(
-        @"clipped '[^']*'",
-        RegexOptions.Compiled | RegexOptions.CultureInvariant,
-        TimeSpan.FromSeconds(1));
 
     public sealed record Snapshot(
         string AppVersion,
@@ -164,6 +160,14 @@ public static class DiagnosticsReport
             }
         }
 
+        // Match the fixed parts of each skip message because the label can contain quotes or newlines.
+        if (body.StartsWith("Scheduled item \"", StringComparison.Ordinal) &&
+            body.EndsWith("\" skipped while screen is locked.", StringComparison.Ordinal))
+            return stamp + "Scheduled item skipped while screen is locked.";
+        if (body.StartsWith("Scheduled command \"", StringComparison.Ordinal) &&
+            body.EndsWith("\" skipped because another task is active.", StringComparison.Ordinal))
+            return stamp + "Scheduled command skipped because another task is active.";
+
         foreach (string prefix in SpokenPrefixes)
         {
             if (!body.StartsWith(prefix, StringComparison.Ordinal))
@@ -174,23 +178,10 @@ public static class DiagnosticsReport
                 break;
 
             string head = body[..colon];
-            try
-            {
-                if (ClippedQuoteRegex.IsMatch(head))
-                {
-                    head = ClippedQuoteRegex.Replace(head, "clipped [text]");
-                }
-                else
-                {
-                    int quote = head.IndexOf('\'');
-                    if (quote >= 0)
-                        head = head[..quote].Trim() + " [text])";
-                }
-            }
-            catch (RegexMatchTimeoutException)
-            {
-                return "[REDACTED_LOG_LINE]";
-            }
+            // A clipped transcript may contain apostrophes. Drop everything from its opening quote.
+            int quote = head.IndexOf('\'');
+            if (quote >= 0)
+                head = head[..quote].Trim() + " [text])";
 
             string text = body[(colon + 2)..];
             int words = text.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries).Length;

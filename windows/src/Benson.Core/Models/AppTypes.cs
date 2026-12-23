@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Text;
 using Benson.Core.Security;
+using Benson.Core.Vision;
 
 namespace Benson.Core.Models;
 
@@ -17,13 +18,17 @@ public sealed record HUDDrawing(
     string? ColorHex = null,
     bool Persist = false);
 
+/// <param name="IsMessage">A message that is typed and waits to be sent.</param>
 public sealed record PendingConfirmation(
     string Summary,
     string Reason,
     string CommandPreview,
     RectD? TargetRect = null,
-    bool AllowSessionRemember = true,
-    double? AutoProceedSeconds = null);
+    double? AutoProceedSeconds = null,
+    bool IsMessage = false);
+
+/// <summary>What is in the text field with the keyboard, and what the field is called.</summary>
+public sealed record FocusedField(string Value, string Label = "", bool IsSearchField = false);
 
 public sealed record PermissionStatus(
     bool Microphone = false,
@@ -104,6 +109,10 @@ public static class RollingUsageLedger
         return next;
     }
 
+    /// <summary>Estimated spend recorded for one day, or 0.</summary>
+    public static double SpendOnDay(string dayKey, IEnumerable<DailyUsageBucket> buckets) =>
+        buckets.FirstOrDefault(b => b.DayKey == dayKey)?.Stats.TotalEstimatedUsd ?? 0;
+
     public static TokenUsageStats Aggregate(IEnumerable<DailyUsageBucket> buckets, DateTimeOffset? now = null, int maxDays = 30)
     {
         int inp = 0, cached = 0, outp = 0;
@@ -119,18 +128,21 @@ public static class RollingUsageLedger
     }
 }
 
+/// <param name="Message">
+/// The whole text of a message that is typed and waits to be sent. Benson asks about it in a sentence, and the user may
+/// answer with a change instead of a yes or a no.
+/// </param>
 public sealed record SafetyRisk(
     string Reason,
     string Summary,
     string Preview,
     bool HardBlocked = false,
     RectD? TargetRect = null,
-    bool AllowSessionRemember = true,
     string? FullPayload = null,
     double? AutoProceedSeconds = null,
-    bool IgnoresGlobalToggle = false)
+    bool IgnoresGlobalToggle = false,
+    string? Message = null)
 {
-    public bool AllowSessionRemember { get; init; } = !HardBlocked && AllowSessionRemember;
     public double? AutoProceedSeconds { get; init; } = HardBlocked ? null : AutoProceedSeconds;
     public SafetyRisk WithTargetRect(RectD? rect) => this with { TargetRect = rect ?? TargetRect };
 }
@@ -235,7 +247,17 @@ public sealed record RunningAppInfo(int Pid, string AppName, string ProcessName,
 
 public sealed record SoMBadge(int Id, RectD LogicalRect);
 
-public sealed record OcrHit(string Text, PointD Center, RectD Frame, float Confidence);
+/// <param name="Standing">Whether the text stands alone like a control's label or is a word inside a longer text.</param>
+/// <param name="Label">The whole label when it says more than the words searched for ("Save as…" for "Save").</param>
+public sealed record OcrHit(
+    string Text, PointD Center, RectD Frame, float Confidence,
+    LabelStanding Standing = LabelStanding.Alone, string? Label = null)
+{
+    public string LabelText => Label ?? Text;
+
+    /// <summary>The word was only found inside a longer text, so it may not be the control that was meant.</summary>
+    public bool IsInsideLongerText => Standing <= LabelStanding.InsideText;
+}
 
 public sealed record OcrLine(string Text, RectD NormalizedBounds, float Confidence, IReadOnlyList<OcrWord>? Words = null);
 
@@ -278,7 +300,8 @@ public sealed record ToolExecResult(bool Ok, string Output);
 
 public sealed record CdpTabInfo(string Id, string Title, string Url, string Type, string? WebSocketDebuggerUrl);
 
-public sealed record JevVoiceTriage(double AddressedToJarvisProb, double WantsSleepProb, int InputTokens, int LatencyMs)
+/// <param name="CostUsd">What OpenRouter says the answer cost; null when the request went straight to TypeSafe.</param>
+public sealed record JevVoiceTriage(double AddressedToJarvisProb, double WantsSleepProb, int InputTokens, int LatencyMs, double? CostUsd = null)
 {
     public bool IsLikelySideChatter => AddressedToJarvisProb < 0.25 && WantsSleepProb < 0.5;
     public bool WantsSleep => WantsSleepProb >= 0.78;

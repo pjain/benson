@@ -491,13 +491,13 @@ public sealed class VoiceTurnPolicyTests
         var settingsPath = Path.Combine(tempDir, "settings.json");
         var logPath = Path.Combine(tempDir, "events.log");
 
+        // Without the Earlybird weights the system speech engine hears everything (SttMode picks itself).
         var state = new AppState(new InMemorySecretStore(), earlybirdAvailable: false, settingsPath: settingsPath, eventsLogPath: logPath)
         {
-            SttMode = STTProviderMode.WindowsLocal,
             WakeWord = "benson",
-            EnableChimes = false,
-            UseSileroVad = false
+            EnableChimes = false
         };
+        Assert.That(state.SttMode, Is.EqualTo(STTProviderMode.WindowsLocal));
 
         var capture = new FakeAudioCaptureService();
         using var earlybird = new EarlybirdLocalStt();
@@ -507,7 +507,6 @@ public sealed class VoiceTurnPolicyTests
         using var cues = new FakeSoundCuePlayer();
         using var controller = new WakeAndSttController(
             state,
-            new InMemorySecretStore(),
             capture,
             earlybird,
             parakeet,
@@ -593,6 +592,43 @@ public sealed class VoiceTurnPolicyTests
             Assert.That(committed.Count, Is.EqualTo(3));
             Assert.That(committed[2], Is.EqualTo(("yes", true)));
             Assert.That(ShortAnswerWindow.IsOpenNow, Is.False, "Committing an answer closes ShortAnswerWindow.");
+
+            // 9. The confirmation card: a plain "yes" approves once it turns out to be the whole answer.
+            var answers = new List<bool>();
+            controller.ConfirmationResolved += approved => { lock (answers) answers.Add(approved); };
+            void Card()
+            {
+                lock (answers) answers.Clear();
+                state.Phase = JarvisPhase.Confirming;
+                controller.ResetForConfirmation();
+                Thread.Sleep(400);
+            }
+            bool[] Answers() { lock (answers) return answers.ToArray(); }
+
+            Card();
+            controller.HandleTranscriptForTest("Yes", isFinal: false);
+            Assert.That(Answers(), Is.Empty, "more may follow");
+            Assert.That(() => Answers(), Is.EqualTo(new[] { true }).After(2000, 50));
+
+            Card();
+            controller.HandleTranscriptForTest("Yes", isFinal: false);
+            Thread.Sleep(200);
+            controller.HandleTranscriptForTest("Yes, but the other one", isFinal: false);
+            Thread.Sleep(1200);
+            Assert.That(Answers(), Is.Empty, "a yes that goes on is no answer");
+
+            Card();
+            controller.HandleTranscriptForTest("Yes", isFinal: false);
+            controller.HandleTranscriptForTest("Yes no cancel", isFinal: false);
+            Thread.Sleep(1200);
+            Assert.That(Answers(), Is.EqualTo(new[] { false }));
+
+            Card();
+            controller.IsOpenMicHeldForMedia = () => true;
+            controller.HandleTranscriptForTest("Yes", isFinal: true);
+            Thread.Sleep(1200);
+            Assert.That(Answers(), Is.Empty, "a video says yes too");
+            state.Phase = JarvisPhase.Sleeping;
         }
         finally
         {
@@ -602,7 +638,7 @@ public sealed class VoiceTurnPolicyTests
         }
     }
 
-    private sealed class FakeAudioCaptureService : IAudioCaptureService
+    internal sealed class FakeAudioCaptureService : IAudioCaptureService
     {
         public event Action<float[], short[]>? AudioFrameCaptured16k { add { } remove { } }
         public bool IsRunning { get; private set; }
@@ -634,7 +670,7 @@ public sealed class VoiceTurnPolicyTests
         public void Dispose() => Stop();
     }
 
-    private sealed class FakeParakeetStt : IParakeetStt
+    internal sealed class FakeParakeetStt : IParakeetStt
     {
         public bool IsModelDownloaded => false;
         public bool IsLoadedInRam => false;
@@ -646,7 +682,7 @@ public sealed class VoiceTurnPolicyTests
         public void Dispose() { }
     }
 
-    private sealed class FakeSileroVad : ISileroVad
+    internal sealed class FakeSileroVad : ISileroVad
     {
         public bool IsModelCachedOnDisk => false;
         public bool IsReadyForAudioTap => false;
@@ -659,7 +695,7 @@ public sealed class VoiceTurnPolicyTests
         public void Dispose() { }
     }
 
-    private sealed class FakeWindowsSpeechEngine : IWindowsSpeechEngine
+    internal sealed class FakeWindowsSpeechEngine : IWindowsSpeechEngine
     {
         public event Action<string, bool>? TranscriptReceived { add { } remove { } }
         public bool IsActive { get; private set; }

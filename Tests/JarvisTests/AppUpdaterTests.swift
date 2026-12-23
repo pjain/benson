@@ -137,6 +137,16 @@ final class AppUpdaterTests: XCTestCase {
         XCTAssertTrue(script.contains("https://github.com/kenveroworks/benson/releases/latest/download/appcast.xml"))
     }
 
+    func testOnlyAPushedTagMayPublishOrWriteToTheRepository() throws {
+        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        let workflow = try String(contentsOf: root.appendingPathComponent(".github/workflows/release.yml"), encoding: .utf8)
+        let tagPush = "github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')"
+        XCTAssertEqual(workflow.components(separatedBy: tagPush).count, workflow.components(separatedBy: "startsWith(github.ref").count)
+        XCTAssertTrue(workflow.contains("\npermissions:\n  contents: read\n"))
+        XCTAssertEqual(workflow.components(separatedBy: "contents: write").count - 1, 1)
+        XCTAssertTrue(workflow.contains("    if: \(tagPush)\n    permissions:\n      contents: write\n"))
+    }
+
     // MARK: - Wording
 
     func testTheUpdateLineSaysWhatHappens() {

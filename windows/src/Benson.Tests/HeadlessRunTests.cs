@@ -6,6 +6,7 @@ using Benson.Core.Abstractions;
 using Benson.Core.Brain;
 using Benson.Core.Headless;
 using Benson.Core.Models;
+using Benson.Core.Security;
 using NUnit.Framework;
 
 namespace Benson.Tests;
@@ -84,6 +85,26 @@ public sealed class HeadlessRunTests
 
     private static Func<string, string?> Env(Dictionary<string, string> values) => k => values.TryGetValue(k, out var v) ? v : null;
 
+    [Test, NonParallelizable]
+    public void OneShotKeyIsAvailableToTheProviderButNotChildProcesses()
+    {
+        string[] variables = [HeadlessEnvironment.ApiKeyVar, HeadlessEnvironment.ProviderVar, HeadlessEnvironment.ModelVar];
+        var original = variables.ToDictionary(name => name, Environment.GetEnvironmentVariable);
+        try
+        {
+            Environment.SetEnvironmentVariable(HeadlessEnvironment.ApiKeyVar, "test-run-key");
+            Environment.SetEnvironmentVariable(HeadlessEnvironment.ProviderVar, "anthropic");
+            Environment.SetEnvironmentVariable(HeadlessEnvironment.ModelVar, null);
+            Assert.That(HeadlessEnvironment.TryReadAndClearProcessKey(out var config, out var error), Is.True, error);
+            Assert.That(config!.ApiKey, Is.EqualTo("test-run-key"));
+            Assert.That(new System.Diagnostics.ProcessStartInfo().Environment.ContainsKey(HeadlessEnvironment.ApiKeyVar), Is.False);
+        }
+        finally
+        {
+            foreach (var (name, value) in original) Environment.SetEnvironmentVariable(name, value);
+        }
+    }
+
     [Test]
     public void Environment_DefaultsToAnthropic_AndKeepsTheKeyOutOfToString()
     {
@@ -159,7 +180,7 @@ public sealed class HeadlessRunTests
     /// A loopback OpenAI-compatible endpoint that answers every turn with the plan from <paramref name="plan"/>.
     /// Streaming requests get HTTP 400, which makes the client fall back to plain JSON responses.
     /// </summary>
-    private sealed class FakeModelServer : IDisposable
+    internal sealed class FakeModelServer : IDisposable
     {
         private readonly HttpListener _listener = new();
         private readonly Func<int, string> _plan;
@@ -176,7 +197,10 @@ public sealed class HeadlessRunTests
         }
 
         public string BaseUrl { get; }
+        /// <summary>Answer as a stream. Off: streaming is refused, so the client asks again without it.</summary>
+        public bool Streams { get; init; }
         public int Turns => Volatile.Read(ref _turns);
+        public System.Collections.Concurrent.ConcurrentQueue<string> Bodies { get; } = new();
 
         private static int FreePort()
         {
@@ -200,6 +224,34 @@ public sealed class HeadlessRunTests
                     string body = await reader.ReadToEndAsync();
                     bool stream = body.Contains("\"stream\":true", StringComparison.Ordinal);
                     byte[] bytes;
+                    if (stream && Streams)
+                    {
+                        int turn = Interlocked.Increment(ref _turns);
+                        Bodies.Enqueue(body);
+                        var chunk = new JsonObject
+                        {
+                            ["choices"] = new JsonArray(new JsonObject
+                            {
+                                ["index"] = 0,
+                                ["finish_reason"] = "tool_calls",
+                                ["delta"] = new JsonObject
+                                {
+                                    ["tool_calls"] = new JsonArray(new JsonObject
+                                    {
+                                        ["index"] = 0,
+                                        ["id"] = $"call_{turn}",
+                                        ["type"] = "function",
+                                        ["function"] = new JsonObject { ["name"] = "execute_batch", ["arguments"] = _plan(turn) }
+                                    })
+                                }
+                            })
+                        };
+                        bytes = Encoding.UTF8.GetBytes($"data: {chunk.ToJsonString()}\n\ndata: [DONE]\n\n");
+                        ctx.Response.ContentType = "text/event-stream";
+                        await ctx.Response.OutputStream.WriteAsync(bytes);
+                        ctx.Response.Close();
+                        continue;
+                    }
                     if (stream)
                     {
                         ctx.Response.StatusCode = 400;
@@ -208,6 +260,7 @@ public sealed class HeadlessRunTests
                     else
                     {
                         int turn = Interlocked.Increment(ref _turns);
+                        Bodies.Enqueue(body);
                         var reply = new JsonObject
                         {
                             ["id"] = "chatcmpl-test",
@@ -269,6 +322,14 @@ public sealed class HeadlessRunTests
         Assert.That(report.Provider, Is.EqualTo("custom"));
         Assert.That(report.Model, Is.EqualTo("fake-model"));
         Assert.That(server.Turns, Is.GreaterThanOrEqualTo(1));
+
+        if (!OperatingSystem.IsWindows())
+        {
+            Assert.That(report.LogPath, Is.Not.Null);
+            const UnixFileMode owner = UnixFileMode.UserRead | UnixFileMode.UserWrite;
+            Assert.That(File.GetUnixFileMode(Path.GetDirectoryName(report.LogPath!)!), Is.EqualTo(owner | UnixFileMode.UserExecute));
+            Assert.That(File.GetUnixFileMode(report.LogPath!), Is.EqualTo(owner));
+        }
     }
 
     [Test]
@@ -304,24 +365,112 @@ public sealed class HeadlessRunTests
         if (report.Status == "declined") Assert.That(report.DeclinedConfirmations, Is.GreaterThanOrEqualTo(1));
     }
 
+    // ---------------- a press is done once ----------------
+
+    /// <summary>An app whose only control answers a press with <paramref name="answer"/>.</summary>
+    private static async Task<(HeadlessRunReport Report, PressingAx Ax, StubInput Input, FakeModelServer Server)> PressAsync(string label, string op, ToolExecResult answer)
+    {
+        var server = new FakeModelServer(turn => turn == 1
+            ? $"{{\"actions\":[{op}],\"done\":false,\"need_screenshot\":false,\"escalate_deep\":false}}"
+            : "{\"say\":\"All set.\",\"actions\":[],\"done\":true,\"need_screenshot\":false,\"escalate_deep\":false}");
+        var provider = new HeadlessProviderConfig(LLMProviderChoice.Custom, string.Empty, "fake-model", server.BaseUrl);
+        var ax = new PressingAx(label, answer);
+        var input = new StubInput();
+        var report = await HeadlessTaskRunner.RunAsync(
+            new HeadlessRunOptions($"please find {label} in this window and use it", MaxTurns: 3, TimeoutSeconds: 45),
+            provider, new HeadlessPlatform(ax, input, new StubVision(), new StubTools()));
+        return (report, ax, input, server);
+    }
+
+    [TestCase("Export", """{"op":"press","label":"Export"}""")]
+    [TestCase("Mute", """{"op":"press","target":"Mute"}""")]
+    [TestCase("Bookmark", """{"op":"ax_press","id":7}""")]
+    [CancelAfter(60_000)]
+    public async Task APressTheAppDidNotConfirm_IsNotFollowedByAClick_AndTheModelHearsIt(string label, string op)
+    {
+        var (report, ax, input, server) = await PressAsync(label, op, PressCheck.Uncertain("Invoked UI element #7"));
+        using (server)
+        {
+            Assert.That(ax.Presses, Is.EqualTo(1), report.ToJson());
+            Assert.That(input.Clicks, Is.Zero);
+            Assert.That(server.Bodies.Skip(1).Any(b => b.Contains(PressCheck.UncertainMark, StringComparison.Ordinal)), Is.True);
+        }
+    }
+
+    [Test]
+    [CancelAfter(60_000)]
+    public async Task APressTheControlCannotTake_IsStillClicked()
+    {
+        var (report, ax, input, server) = await PressAsync("Archive", """{"op":"press","label":"Archive"}""", new ToolExecResult(false, "UI element #7 does not support invoke"));
+        using (server)
+        {
+            Assert.That(ax.Presses, Is.EqualTo(1), report.ToJson());
+            Assert.That(input.Clicks, Is.EqualTo(1));
+        }
+    }
+
+    // ---------------- agreeing to a dialog ----------------
+
+    [TestCase("""{"op":"press","label":"OK"}""", "14 notes will be permanently deleted.", 0)]
+    [TestCase("""{"op":"ax_press","id":7}""", "14 notes will be permanently deleted.", 0)]
+    [TestCase("""{"op":"key","key":"enter"}""", "14 notes will be permanently deleted.", 0)]
+    [TestCase("""{"op":"press","label":"OK"}""", "The notes are in the right order now.", 1)]
+    [CancelAfter(60_000)]
+    public async Task AnOkInADialog_IsDeclinedWhenTheDialogAnnouncesSomethingHardToTakeBack(string op, string dialog, int presses)
+    {
+        using var server = new FakeModelServer(turn => turn == 1
+            ? $"{{\"actions\":[{op}],\"done\":false,\"need_screenshot\":false,\"escalate_deep\":false}}"
+            : "{\"say\":\"All set.\",\"actions\":[],\"done\":true,\"need_screenshot\":false,\"escalate_deep\":false}");
+        var provider = new HeadlessProviderConfig(LLMProviderChoice.Custom, string.Empty, "fake-model", server.BaseUrl);
+        var ax = new PressingAx("OK", new ToolExecResult(true, "Invoked UI element #7")) { Dialog = new DialogFacts(dialog, "OK") };
+        var input = new StubInput();
+        var report = await HeadlessTaskRunner.RunAsync(
+            new HeadlessRunOptions("please put my notes in order", MaxTurns: 3, TimeoutSeconds: 45),
+            provider, new HeadlessPlatform(ax, input, new StubVision(), new StubTools()));
+
+        Assert.That(ax.Presses, Is.EqualTo(presses), report.ToJson());
+        Assert.That(input.Clicks + input.Keys, Is.Zero);
+        Assert.That(report.DeclinedConfirmations, presses == 0 ? Is.GreaterThanOrEqualTo(1) : Is.Zero, report.ToJson());
+    }
+
+    private sealed class PressingAx(string label, ToolExecResult answer) : StubAx
+    {
+        public DialogFacts? Dialog { get; init; }
+        public override DialogFacts? DialogAt(PointD globalPoint) => Dialog;
+        public override DialogFacts? DialogWithKeyboard(bool bySpace = false) => Dialog;
+        private readonly AXNodeSnapshot _node = new(7, "Button", label, null, 100, 100, 80, 24);
+        public int Presses { get; private set; }
+        public override AccessibilitySnapshot CaptureFrontmostSnapshot(int maxElements = 90, int maxDepth = 9, IReadOnlySet<string>? excludedAppNames = null) =>
+            new(4242, "Text Editor", "gnome-text-editor", "Untitled", new RectD(0, 0, 1280, 720), [_node], []);
+        public override AXNodeSnapshot? CachedNode(int id) => id == 7 ? _node : null;
+        public override ToolExecResult Press(int id, bool backgroundOnly = false)
+        {
+            Presses++;
+            return answer;
+        }
+    }
+
     // ---------------- stubs ----------------
 
-    private sealed class StubAx : IAccessibilityEngine
+    internal class StubAx : IAccessibilityEngine
     {
         public bool HasPermission => true;
         public bool IsSecureInputEnabled() => false;
-        public RunningAppInfo GetFrontmostApp() => new(4242, "Text Editor", "gnome-text-editor");
-        public string FocusedWindowHint(int pid) => "Untitled";
-        public AccessibilitySnapshot CaptureFrontmostSnapshot(int maxElements = 90, int maxDepth = 9, IReadOnlySet<string>? excludedAppNames = null) =>
+        public virtual RunningAppInfo GetFrontmostApp() => new(4242, "Text Editor", "gnome-text-editor");
+        public virtual string FocusedWindowHint(int pid) => "Untitled";
+        public virtual FocusedField? ReadFocusedField() => null;
+        public virtual AccessibilitySnapshot CaptureFrontmostSnapshot(int maxElements = 90, int maxDepth = 9, IReadOnlySet<string>? excludedAppNames = null) =>
             new(4242, "Text Editor", "gnome-text-editor", "Untitled", new RectD(0, 0, 1280, 720), [], []);
-        public AXNodeSnapshot? CachedNode(int id) => null;
+        public virtual AXNodeSnapshot? CachedNode(int id) => null;
         public HitTestResult? HitTestElement(PointD globalPoint) => null;
+        public virtual DialogFacts? DialogAt(PointD globalPoint) => null;
+        public virtual DialogFacts? DialogWithKeyboard(bool bySpace = false) => null;
         public string? ReadSelectedTextIfSafe() => null;
         public bool IsFocusedElementTextInput() => true;
         public string? CachedMenuSummary(int pid) => null;
         public ToolExecResult InvokeMenuItem(string query, int pid) => new(false, "");
-        public bool BackgroundPress(PointD globalPoint) => false;
-        public ToolExecResult Press(int id, bool backgroundOnly = false) => new(false, "");
+        public PressOutcome BackgroundPress(PointD globalPoint) => PressOutcome.NotPressed;
+        public virtual ToolExecResult Press(int id, bool backgroundOnly = false) => new(false, "");
         public ToolExecResult SetValue(int id, string value, bool backgroundOnly = false) => new(false, "");
         public AXNodeSnapshot? FindBestMatch(string query, AccessibilitySnapshot? snapshot = null) => null;
         public AXNodeSnapshot? FindBestTextField(string query, AccessibilitySnapshot? snapshot = null) => null;
@@ -330,7 +479,7 @@ public sealed class HeadlessRunTests
         public void ActivateWindow(IntPtr hwnd, string? processName = null) { }
     }
 
-    private sealed class StubInput : IInputInjector
+    internal sealed class StubInput : IInputInjector
     {
 #pragma warning disable CS0067
         public event Action? DoubleEscapeAbort;
@@ -342,6 +491,8 @@ public sealed class HeadlessRunTests
         public event Action<PointD>? UserClickObserved;
 #pragma warning restore CS0067
         public List<string> Typed { get; } = [];
+        public int Clicks { get; private set; }
+        public int Keys { get; private set; }
         public bool IsCurrentlyActing => false;
         public ulong BeginAgentActing() => 1;
         public void EndAgentActing(ulong token) { }
@@ -351,8 +502,8 @@ public sealed class HeadlessRunTests
         public void StopHardwareMonitor() { }
         public PointD CurrentMouseLocation() => new(10, 10);
         public Task GlideMouseAsync(PointD target, CancellationToken ct = default) => Task.CompletedTask;
-        public Task ClickAsync(PointD point, bool rightClick = false, bool doubleClick = false, CancellationToken ct = default) => Task.CompletedTask;
-        public Task ClickPreservingCursorAsync(PointD point, bool rightClick = false, bool doubleClick = false, CancellationToken ct = default) => Task.CompletedTask;
+        public Task ClickAsync(PointD point, bool rightClick = false, bool doubleClick = false, CancellationToken ct = default) { Clicks++; return Task.CompletedTask; }
+        public Task ClickPreservingCursorAsync(PointD point, bool rightClick = false, bool doubleClick = false, CancellationToken ct = default) { Clicks++; return Task.CompletedTask; }
         public Task HoverAsync(PointD point, bool preserveCursor = false, CancellationToken ct = default) => Task.CompletedTask;
         public Task DragAsync(PointD start, PointD end, bool preserveCursor = false, CancellationToken ct = default) => Task.CompletedTask;
         public void Scroll(int dx, int dy, PointD? at = null, bool preserveCursor = false) { }
@@ -363,14 +514,19 @@ public sealed class HeadlessRunTests
             return Task.CompletedTask;
         }
         public Task PasteReplacingSelectionAsync(string text, CancellationToken ct = default) => TypeTextAsync(text, ct);
-        public void PressKey(string key) { }
-        public void PressHotkey(IReadOnlyList<string> keys) { }
+        public List<string> Pressed { get; } = [];
+        public void PressKey(string key)
+        {
+            Keys++;
+            lock (Pressed) Pressed.Add(key);
+        }
+        public void PressHotkey(IReadOnlyList<string> keys) => PressKey(string.Join('+', keys));
         public void PostMediaKey(MediaKeyKind kind, int repeat = 1) { }
         public void ReleaseAllModifiers() { }
         public void Dispose() { }
     }
 
-    private sealed class StubVision : IScreenVisionEngine
+    internal sealed class StubVision : IScreenVisionEngine
     {
         private int _hash;
         public bool HasPermission => true;
@@ -398,7 +554,7 @@ public sealed class HeadlessRunTests
         public void Dispose() { }
     }
 
-    private sealed class StubTools : ISystemToolsEngine
+    internal sealed class StubTools : ISystemToolsEngine
     {
         public string DefaultBrowserName() => "Firefox";
         public Task<ToolExecResult> OpenAppAsync(string nameOrPath, IReadOnlySet<string>? excludedAppNames = null, CancellationToken ct = default) => Task.FromResult(new ToolExecResult(true, "ok"));
@@ -413,7 +569,9 @@ public sealed class HeadlessRunTests
         public Task<ToolExecResult> RunScriptAsync(string script, int timeoutSeconds = 8, CancellationToken ct = default) => Task.FromResult(new ToolExecResult(true, ""));
         public Task<ToolExecResult> SetDarkModeAsync(bool? enable, CancellationToken ct = default) => Task.FromResult(new ToolExecResult(true, ""));
         public Task<IReadOnlyList<CdpTabInfo>> ListCdpTabsAsync(int port, CancellationToken ct = default) => Task.FromResult<IReadOnlyList<CdpTabInfo>>([]);
-        public Task<string?> CdpSummaryAsync(int port, CancellationToken ct = default) => Task.FromResult<string?>(null);
+        /// <summary>What a browser that lets Benson read its tabs would say.</summary>
+        public string? Tabs { get; set; }
+        public Task<string?> CdpSummaryAsync(int port, CancellationToken ct = default) => Task.FromResult(Tabs);
         public Task<string?> CaptureCdpInteractiveDomAsync(int port, int maxElements = 40, CancellationToken ct = default) => Task.FromResult<string?>(null);
         public Task<ToolExecResult> BrowserEvalJsAsync(string script, int? cdpPort = null, CancellationToken ct = default) => Task.FromResult(new ToolExecResult(false, ""));
         public Task<byte[]?> CdpCaptureScreenshotAsync(int port, string? tabId = null, CancellationToken ct = default) => Task.FromResult<byte[]?>(null);

@@ -32,7 +32,7 @@ internal static class ProcessRunner
         return null;
     }
 
-    private static void ScrubEnvironment(ProcessStartInfo psi)
+    internal static void ScrubEnvironment(ProcessStartInfo psi)
     {
         foreach (var v in PrivateVariables) psi.Environment.Remove(v);
         // Avalonia and .NET set these for Benson itself; apps should not inherit them.

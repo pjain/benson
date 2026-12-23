@@ -99,6 +99,8 @@ public static class Program
         using var input = new WindowsInputInjector();
         using var vision = new WindowsScreenVisionEngine();
         using var tools = new WindowsSystemToolsEngine(ax, input);
+        // Sensitive sites: the front browser tab is checked before each tool call (see JarvisMcpServer).
+        Benson.Core.Security.SensitiveSiteGuard.Shared.Configure(() => ax.GetFrontmostApp(), WindowsBrowserAddressReader.Read);
         var server = new JarvisMcpServer(ax, input, vision, tools, secrets);
 
         try
@@ -136,7 +138,7 @@ public static class Program
             Console.Error.WriteLine(HeadlessRunArgs.Usage);
             return 2;
         }
-        if (!HeadlessEnvironment.TryRead(Environment.GetEnvironmentVariable, out var provider, out var envError) || provider is null)
+        if (!HeadlessEnvironment.TryReadAndClearProcessKey(out var provider, out var envError) || provider is null)
         {
             Console.Error.WriteLine(envError);
             return 2;

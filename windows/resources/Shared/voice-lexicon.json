@@ -6,7 +6,7 @@
       "liveDictationMs" : 720,
       "minSinceTextMs" : 160,
       "shortMs" : 820,
-      "speculativeDraftMs" : 260,
+      "speculativeDraftMs" : 180,
       "threeWordsMs" : 680
     },
     "earlybird" : {
@@ -15,7 +15,7 @@
       "liveDictationMs" : 600,
       "minSinceTextMs" : 120,
       "shortMs" : 700,
-      "speculativeDraftMs" : 240,
+      "speculativeDraftMs" : 150,
       "threeWordsMs" : 540
     },
     "emptyWakeListenMs" : 3800,
@@ -93,7 +93,7 @@
       "visit "
     ],
     "openSessionIdleSeconds" : 60,
-    "perceptionWarmupMs" : 220,
+    "perceptionWarmupMs" : 130,
     "pureScrollMs" : 240,
     "steeringContinuationGraceMs" : 6000,
     "steeringMs" : 440,
@@ -103,6 +103,7 @@
   },
   "english" : {
     "confirm" : [
+      "allow",
       "confirm",
       "confirm action",
       "approve",
@@ -278,6 +279,12 @@
       "abort",
       "halt",
       "freeze"
+    ],
+    "yes" : [
+      "yes",
+      "yeah",
+      "yep",
+      "yup"
     ]
   },
   "locales" : {
@@ -287,19 +294,26 @@
         "bestätige",
         "bestätigt",
         "mach weiter",
-        "genehmigen"
+        "genehmigen",
+        "erlauben",
+        "erlaube"
       ],
       "deny" : [
         "abbrechen",
         "nein",
         "stopp",
-        "vergiss es"
+        "vergiss es",
+        "ablehnen",
+        "nicht"
       ],
       "stop" : [
         "stopp",
         "halt",
         "anhalten",
         "abbrechen"
+      ],
+      "yes" : [
+        "ja"
       ]
     },
     "es" : {
@@ -308,20 +322,27 @@
         "confirmo",
         "confirma",
         "adelante",
-        "aprobar"
+        "aprobar",
+        "permitir",
+        "permite"
       ],
       "deny" : [
         "cancelar",
         "cancela",
         "no",
         "alto",
-        "olvídalo"
+        "olvídalo",
+        "denegar"
       ],
       "stop" : [
         "alto",
         "detente",
         "para",
         "basta"
+      ],
+      "yes" : [
+        "sí",
+        "si"
       ]
     },
     "fr" : {
@@ -330,20 +351,28 @@
         "confirme",
         "valider",
         "vas-y",
-        "approuver"
+        "approuver",
+        "autoriser",
+        "autorise"
       ],
       "deny" : [
         "annuler",
         "annule",
         "non",
         "arrête",
-        "laisse tomber"
+        "laisse tomber",
+        "refuser",
+        "pas"
       ],
       "stop" : [
         "arrête",
         "arrêter",
         "stoppe",
         "stop"
+      ],
+      "yes" : [
+        "oui",
+        "ouais"
       ]
     },
     "it" : {
@@ -352,20 +381,28 @@
         "confermo",
         "confermare",
         "procedi",
-        "approva"
+        "approva",
+        "consenti",
+        "permetti"
       ],
       "deny" : [
         "annulla",
         "annullare",
         "no",
         "ferma",
-        "lascia stare"
+        "lascia stare",
+        "nega",
+        "non"
       ],
       "stop" : [
         "ferma",
         "fermati",
         "basta",
         "stop"
+      ],
+      "yes" : [
+        "sì",
+        "si"
       ]
     },
     "nl" : {
@@ -373,19 +410,25 @@
         "bevestig",
         "bevestigen",
         "ga door",
-        "goedkeuren"
+        "goedkeuren",
+        "toestaan"
       ],
       "deny" : [
         "annuleer",
         "annuleren",
         "nee",
         "stop",
-        "laat maar"
+        "laat maar",
+        "weigeren",
+        "niet"
       ],
       "stop" : [
         "stop",
         "halt",
         "ophouden"
+      ],
+      "yes" : [
+        "ja"
       ]
     },
     "pt" : {
@@ -394,20 +437,26 @@
         "confirmo",
         "confirma",
         "pode ir",
-        "aprovar"
+        "aprovar",
+        "permitir",
+        "permite"
       ],
       "deny" : [
         "cancelar",
         "cancela",
         "não",
         "pare",
-        "esquece"
+        "esquece",
+        "negar"
       ],
       "stop" : [
         "pare",
         "para",
         "parar",
         "chega"
+      ],
+      "yes" : [
+        "sim"
       ]
     }
   },
@@ -602,7 +651,11 @@
         "venson",
         "vinson",
         "menson",
-        "fenson"
+        "fenson",
+        "benes",
+        "baynes",
+        "bainson",
+        "bains"
       ],
       "jarvis" : [
         "drivers",

@@ -1,5 +1,6 @@
 using Benson.Core.Brain;
 using Benson.Core.Models;
+using Benson.Core.Networking;
 using NUnit.Framework;
 
 namespace Benson.Tests;
@@ -34,6 +35,49 @@ public sealed class AgentCoreReasoningTests
         Assert.That(TurnReasoningPolicy.ShouldUseAutoToolChoice("claude-sonnet-5-5", "low"), Is.True);
         Assert.That(TurnReasoningPolicy.ShouldUseAutoToolChoice("claude-sonnet-4-6", "low", serverWebSearch: true), Is.True);
         Assert.That(TurnReasoningPolicy.ShouldUseAutoToolChoice("claude-sonnet-4-6", "low", forcedAuto: true), Is.True);
+    }
+
+    /// <summary>
+    /// The policy and the request builder must agree for every model: a model that rejects a forced tool call
+    /// gets <c>auto</c> in the body, and one that takes effort per message gets the marker.
+    /// </summary>
+    [TestCase("claude-sonnet-5-6", true, true)]
+    [TestCase("claude-sonnet-5-6-20260915", true, true)]
+    [TestCase("anthropic/claude-sonnet-5.6", true, true)]
+    [TestCase("claude-opus-5-6", true, true)]
+    [TestCase("anthropic/claude-opus-5.6", true, true)]
+    [TestCase("claude-sonnet-5-5", true, true)]
+    [TestCase("claude-opus-5-5", true, true)]
+    [TestCase("claude-fable-5-2", true, true)]
+    [TestCase("claude-mythos-5-1", true, true)]
+    [TestCase("claude-haiku-5-5", false, true)]
+    [TestCase("claude-opus-5", false, true)]
+    [TestCase("claude-sonnet-4-6", false, false)]
+    [TestCase("claude-opus-4-8", false, false)]
+    public void ForcedToolAndPerMessageEffort_ReachTheRequestForEachModel(string model, bool rejectsForced, bool perMessage)
+    {
+        Assert.That(TurnReasoningPolicy.RejectsForcedToolChoice(model), Is.EqualTo(rejectsForced), "policy, forced tool");
+        Assert.That(AnthropicClient.ModelRejectsForcedToolChoice(model), Is.EqualTo(rejectsForced), "client, forced tool");
+        Assert.That(TurnReasoningPolicy.SupportsPerMessageEffort(model), Is.EqualTo(perMessage), "policy, effort");
+        Assert.That(AnthropicClient.SupportsPerMessageEffort(model), Is.EqualTo(perMessage), "client, effort");
+
+        var messages = new List<ConversationMessage>
+        {
+            new(ConversationRole.User, "USER COMMAND: open the calendar"),
+            new(ConversationRole.Assistant, "Ran: open_app Calendar"),
+            new(ConversationRole.User, "OBSERVATION AFTER TURN 1:")
+        };
+        var routine = AnthropicClient.BuildRequestNode(
+            new LLMRequestPayload("SYS", messages, model, "sk-ant-test", ModelTier.Fast, ReasoningEffortLevel.Lowest),
+            new AnthropicClient.RequestOptions(EffortOverride: "low"), stream: false);
+        Assert.That(routine["tool_choice"]!["type"]!.GetValue<string>(), Is.EqualTo(rejectsForced ? "auto" : "tool"));
+
+        messages[2].EffortMarker = "high";
+        var harder = AnthropicClient.BuildRequestNode(
+            new LLMRequestPayload("SYS", messages, model, "sk-ant-test", ModelTier.Fast, ReasoningEffortLevel.Lowest),
+            new AnthropicClient.RequestOptions(), stream: false);
+        bool sentMarker = harder["messages"]!.AsArray().Any(m => m!["role"]!.GetValue<string>() == "system");
+        Assert.That(sentMarker, Is.EqualTo(perMessage));
     }
 
     [Test]

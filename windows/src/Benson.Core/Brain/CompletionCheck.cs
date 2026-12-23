@@ -122,7 +122,7 @@ public static class CompletionCheck
     {
         var parts = (goal ?? string.Empty).Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries);
         var flatGoal = string.Join(" ; ", parts).Trim();
-        var capped = flatGoal.Length <= 480 ? flatGoal : flatGoal[..480];
+        var capped = flatGoal.Length <= TaskGoal.MaxLength ? flatGoal : flatGoal[..TaskGoal.MaxLength];
         return $"""
             COMPLETION CHECK (do not act, send no actions).
             USER GOAL: {capped}

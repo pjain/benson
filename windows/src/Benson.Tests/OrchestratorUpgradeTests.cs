@@ -87,6 +87,20 @@ public sealed class OrchestratorUpgradeTests
     }
 
     [Test]
+    public void WindowsAndLinuxPrompts_AnswerFromKnowledge_AndStayQuietAfterActions()
+    {
+        foreach (var prompt in new[] { JarvisPrompts.WindowsSystemPrompt, JarvisPrompts.LinuxSystemPrompt })
+        {
+            Assert.That(prompt, Does.Contain("Answer from your own knowledge"));
+            Assert.That(prompt, Does.Contain("only for current or changing facts (news, prices, schedules, scores, recent releases)"));
+            Assert.That(prompt, Does.Contain("Never search timeless knowledge"));
+            Assert.That(prompt, Does.Contain("never summarize or narrate a page or progress unless asked"));
+            Assert.That(prompt.ReplaceLineEndings("\n").Length, Is.LessThanOrEqualTo(2500));
+        }
+        Assert.That(JarvisPrompts.ExecuteBatchSchemaJson, Does.Contain("never summarize or narrate a page unless asked"));
+    }
+
+    [Test]
     public void SystemPrompt_IsLeanWindowsPromptWithZeroEmOrEnDashes_AndFullSchema()
     {
         Assert.That(JarvisPrompts.SystemPrompt.Length, Is.LessThanOrEqualTo(2500));
@@ -319,11 +333,11 @@ public sealed class OrchestratorUpgradeTests
         state.HideReply();
         Assert.That(ShortAnswerWindow.IsOpen(), Is.False);
 
-        // Aliased settings stay synchronized.
-        state.AllowShellCommands = true;
-        Assert.That(state.EnableShellAndScripts, Is.True);
-        state.EnableShellAndScripts = false;
+        // "Terminal and script commands" is its own switch; Benson's own app and tab shortcuts never follow it.
+        state.AllowShellCommands = false;
         Assert.That(state.AllowShellCommands, Is.False);
+        state.AllowShellCommands = true;
+        Assert.That(state.AllowShellCommands, Is.True);
 
         state.ListeningEnabled = false;
         Assert.That(state.IsWakeListeningEnabled, Is.False);
@@ -459,7 +473,7 @@ public sealed class OrchestratorUpgradeTests
         public bool IsFocusedElementTextInput() => false;
         public string? CachedMenuSummary(int pid) => null;
         public ToolExecResult InvokeMenuItem(string query, int pid) => new(false, "");
-        public bool BackgroundPress(PointD globalPoint) => false;
+        public PressOutcome BackgroundPress(PointD globalPoint) => PressOutcome.NotPressed;
         public ToolExecResult Press(int id, bool backgroundOnly = false) => new(false, "");
         public ToolExecResult SetValue(int id, string value, bool backgroundOnly = false) => new(false, "");
         public AXNodeSnapshot? FindBestMatch(string query, AccessibilitySnapshot? snapshot = null) => null;

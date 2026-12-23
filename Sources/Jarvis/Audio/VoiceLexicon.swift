@@ -96,6 +96,8 @@ public struct VoiceLexicon: Codable, Equatable, Sendable {
         public var stop: [String]
         public var confirm: [String]
         public var deny: [String]
+        /// A plain yes. It approves only when it is the whole answer.
+        public var yes: [String]
         /// Multi-word phrases that put Benson dormant even mid-sentence.
         public var sleepPhrases: [String]
         /// Whole utterances that put Benson dormant.
@@ -108,11 +110,12 @@ public struct VoiceLexicon: Codable, Equatable, Sendable {
         public var shortAnswers: [String]
     }
 
-    /// Localized stop, confirm and deny words for one language.
+    /// Localized stop, confirm, deny and yes words for one language.
     public struct LocalePack: Codable, Equatable, Sendable {
         public var stop: [String]
         public var confirm: [String]
         public var deny: [String]
+        public var yes: [String]
     }
 
     public var schemaVersion: Int
@@ -131,6 +134,7 @@ public struct VoiceLexicon: Codable, Equatable, Sendable {
         public let stopWords: Set<String>
         public let confirmWords: Set<String>
         public let denyWords: Set<String>
+        public let yesWords: Set<String>
         public let fillerWords: Set<String>
         public let continuationWords: Set<String>
         public let shortAnswerWords: Set<String>
@@ -157,16 +161,19 @@ public struct VoiceLexicon: Codable, Equatable, Sendable {
             var stop = Set(lexicon.english.stop)
             var confirm = Set(lexicon.english.confirm)
             var deny = Set(lexicon.english.deny)
+            var yes = Set(lexicon.english.yes)
             for code in langs {
                 if let pack = lexicon.locales[code] {
                     stop.formUnion(pack.stop)
                     confirm.formUnion(pack.confirm)
                     deny.formUnion(pack.deny)
+                    yes.formUnion(pack.yes)
                 }
             }
             self.stopWords = stop
             self.confirmWords = confirm
             self.denyWords = deny
+            self.yesWords = yes
             self.fillerWords = Set(lexicon.english.filler)
             self.continuationWords = Set(lexicon.english.continuation)
             self.shortAnswerWords = Set(lexicon.english.shortAnswers)
@@ -293,7 +300,9 @@ public struct VoiceLexicon: Codable, Equatable, Sendable {
                 "jarvis": ["drivers", "office", "travis", "davis", "chavis", "jovis"],
                 "benson": [
                     "penson", "vincent", "bensen", "bensin", "bentsen", "bentson", "bensons", "jensen", "hanson",
-                    "incent", "enson", "ensen", "inson", "venson", "vinson", "menson", "fenson"
+                    "incent", "enson", "ensen", "inson", "venson", "vinson", "menson", "fenson",
+                    // How the voice pack writes the name when it is said first: "Benes", "Baynes", "Bainson", "Bains".
+                    "benes", "baynes", "bainson", "bains"
                 ]
             ],
             fuzzyBlockedWords: [
@@ -344,7 +353,7 @@ public struct VoiceLexicon: Codable, Equatable, Sendable {
                 instantCommandMs: 300,
                 liveDictationMs: 600,
                 minSinceTextMs: 120,
-                speculativeDraftMs: 240
+                speculativeDraftMs: 150
             ),
             apple: EngineEndpoint(
                 fourPlusWordsMs: 480,
@@ -353,14 +362,14 @@ public struct VoiceLexicon: Codable, Equatable, Sendable {
                 instantCommandMs: 340,
                 liveDictationMs: 720,
                 minSinceTextMs: 160,
-                speculativeDraftMs: 260
+                speculativeDraftMs: 180
             ),
             trailingContinuationMs: 2200,
             pureScrollMs: 240,
             steeringTrailingMs: 1800,
             steeringShortMs: 620,
             steeringMs: 440,
-            perceptionWarmupMs: 220,
+            perceptionWarmupMs: 130,
             fallbackCompleteMs: 850,
             fallbackShortMs: 1100,
             fallbackTrailingMs: 2500,
@@ -387,8 +396,9 @@ public struct VoiceLexicon: Codable, Equatable, Sendable {
         ),
         english: EnglishPack(
             stop: ["stop", "abort", "halt", "freeze"],
-            confirm: ["confirm", "confirm action", "approve", "approved", "go ahead"],
+            confirm: ["allow", "confirm", "confirm action", "approve", "approved", "go ahead"],
             deny: ["cancel", "no", "stop", "abort", "never mind", "deny"],
+            yes: ["yes", "yeah", "yep", "yup"],
             sleepPhrases: [
                 "stop listening", "pause listening", "quit listening", "turn off listening",
                 "don't listen", "do not listen", "no more listening",
@@ -423,33 +433,39 @@ public struct VoiceLexicon: Codable, Equatable, Sendable {
         locales: [
             "es": LocalePack(
                 stop: ["alto", "detente", "para", "basta"],
-                confirm: ["confirmar", "confirmo", "confirma", "adelante", "aprobar"],
-                deny: ["cancelar", "cancela", "no", "alto", "olvídalo"]
+                confirm: ["confirmar", "confirmo", "confirma", "adelante", "aprobar", "permitir", "permite"],
+                deny: ["cancelar", "cancela", "no", "alto", "olvídalo", "denegar"],
+                yes: ["sí", "si"]
             ),
             "fr": LocalePack(
                 stop: ["arrête", "arrêter", "stoppe", "stop"],
-                confirm: ["confirmer", "confirme", "valider", "vas-y", "approuver"],
-                deny: ["annuler", "annule", "non", "arrête", "laisse tomber"]
+                confirm: ["confirmer", "confirme", "valider", "vas-y", "approuver", "autoriser", "autorise"],
+                deny: ["annuler", "annule", "non", "arrête", "laisse tomber", "refuser", "pas"],
+                yes: ["oui", "ouais"]
             ),
             "de": LocalePack(
                 stop: ["stopp", "halt", "anhalten", "abbrechen"],
-                confirm: ["bestätigen", "bestätige", "bestätigt", "mach weiter", "genehmigen"],
-                deny: ["abbrechen", "nein", "stopp", "vergiss es"]
+                confirm: ["bestätigen", "bestätige", "bestätigt", "mach weiter", "genehmigen", "erlauben", "erlaube"],
+                deny: ["abbrechen", "nein", "stopp", "vergiss es", "ablehnen", "nicht"],
+                yes: ["ja"]
             ),
             "it": LocalePack(
                 stop: ["ferma", "fermati", "basta", "stop"],
-                confirm: ["conferma", "confermo", "confermare", "procedi", "approva"],
-                deny: ["annulla", "annullare", "no", "ferma", "lascia stare"]
+                confirm: ["conferma", "confermo", "confermare", "procedi", "approva", "consenti", "permetti"],
+                deny: ["annulla", "annullare", "no", "ferma", "lascia stare", "nega", "non"],
+                yes: ["sì", "si"]
             ),
             "pt": LocalePack(
                 stop: ["pare", "para", "parar", "chega"],
-                confirm: ["confirmar", "confirmo", "confirma", "pode ir", "aprovar"],
-                deny: ["cancelar", "cancela", "não", "pare", "esquece"]
+                confirm: ["confirmar", "confirmo", "confirma", "pode ir", "aprovar", "permitir", "permite"],
+                deny: ["cancelar", "cancela", "não", "pare", "esquece", "negar"],
+                yes: ["sim"]
             ),
             "nl": LocalePack(
                 stop: ["stop", "halt", "ophouden"],
-                confirm: ["bevestig", "bevestigen", "ga door", "goedkeuren"],
-                deny: ["annuleer", "annuleren", "nee", "stop", "laat maar"]
+                confirm: ["bevestig", "bevestigen", "ga door", "goedkeuren", "toestaan"],
+                deny: ["annuleer", "annuleren", "nee", "stop", "laat maar", "weigeren", "niet"],
+                yes: ["ja"]
             )
         ]
     )

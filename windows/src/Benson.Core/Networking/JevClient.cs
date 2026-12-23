@@ -8,9 +8,33 @@ using Benson.Core.Security;
 namespace Benson.Core.Networking;
 
 /// <summary>
+/// Where a Jev request goes and which key opens it: straight to TypeSafe, or through OpenRouter's Decisions API, which
+/// serves the same model to anyone who already runs Benson on an OpenRouter key.
+/// </summary>
+public readonly struct JevAccess
+{
+    private static readonly Uri TypeSafeEndpoint = new("https://api.typesafe.ai/v1/systemone");
+    private static readonly Uri OpenRouterEndpoint = new($"{OpenRouterCatalog.BaseUrl}/decisions");
+
+    private JevAccess(string key, bool viaOpenRouter)
+    {
+        Key = key;
+        ViaOpenRouter = viaOpenRouter;
+    }
+
+    public string Key { get; }
+    public bool ViaOpenRouter { get; }
+    public Uri Endpoint => ViaOpenRouter ? OpenRouterEndpoint : TypeSafeEndpoint;
+
+    public static JevAccess TypeSafe(string key) => new(key, viaOpenRouter: false);
+    public static JevAccess OpenRouter(string key) => new(key, viaOpenRouter: true);
+}
+
+/// <summary>
 /// Optional TypeSafe AI Jev ("System One") accelerator client (<c>POST https://api.typesafe.ai/v1/systemone</c>):
 /// - Fast single-forward-pass structured decisions ($0.042 / 1M input tokens, $0.00 output)
 /// - Open-mic side-chatter and sleep filter (<c>noul</c> via <c>jev-latest</c>)
+/// - Name check: was a sentence with Benson's name in it said to Benson, or about it (also through OpenRouter)
 /// - Semantic prompt-injection screening (<c>noul</c> via <c>jev-latest</c>)
 /// - Visual UI element bounding-box grounding (<c>box</c> via <c>jev-preview</c> with <c>TypeSafe-Danger-Zone-Images: true</c>)
 /// - Semantic UI Automation / accessibility node selection (<c>choice</c> via <c>jev-latest</c>)
@@ -32,9 +56,13 @@ public sealed class JevClient
     /// </summary>
     public const string PreviewModelId = "jev-preview";
 
+    /// <summary>
+    /// The same decision model as OpenRouter names it.
+    /// </summary>
+    public const string OpenRouterModelId = "typesafe/jev-1.16";
+
     private const string VisionHeaderName = "TypeSafe-Danger-Zone-Images";
     private const int MaxResponseBytes = 512 * 1024;
-    private static readonly Uri EndpointUri = new("https://api.typesafe.ai/v1/systemone");
 
     private readonly HttpClient _httpClient;
 
@@ -54,9 +82,9 @@ public sealed class JevClient
     /// <summary>
     /// Pre-warms the TCP/TLS connection to the Jev endpoint.
     /// </summary>
-    public void PrewarmConnection()
+    public void PrewarmConnection(JevAccess access)
     {
-        LlmNetworking.Prewarm(EndpointUri, _httpClient);
+        LlmNetworking.Prewarm(access.Endpoint, _httpClient);
     }
 
     /// <summary>
@@ -66,45 +94,69 @@ public sealed class JevClient
         Math.Max(0, inputTokens) * InputCostPerMillionUsd / 1_000_000.0;
 
     /// <summary>
-    /// Classifies whether an open-mic utterance is directly addressed to Benson and/or requests sleep.
+    /// The two questions about something heard, word for word as on the Mac: they were scored on 160 sentences with the
+    /// name in them.
+    /// </summary>
+    private static JsonObject AddresseeQuestions() => new()
+    {
+        ["addressed_to_assistant"] = new JsonObject
+        {
+            ["type"] = "noul",
+            ["instructions"] = "Determine whether the speaker is talking to the assistant itself right now: giving it a command, asking it a question, correcting it or telling it to stop. It is false when the speaker is talking to another person or to themselves, also when they mention the assistant by name, describe what it does or did, or quote a command."
+        },
+        ["wants_sleep"] = new JsonObject
+        {
+            ["type"] = "noul",
+            ["instructions"] = "Determine whether the speaker is directly instructing the assistant to stop listening, pause listening, or go to sleep."
+        }
+    };
+
+    /// <summary>
+    /// Classifies whether something heard was said to Benson and/or requests sleep. <paramref name="utterance"/> is the
+    /// whole sentence as it was said, with the name in it when it was said.
     /// </summary>
     public async Task<JevVoiceTriage?> ClassifyVoiceUtteranceAsync(
         string utterance,
         string wakeWord,
         string frontmostApp,
-        string apiKey,
+        JevAccess access,
         CancellationToken ct = default)
     {
-        if (string.IsNullOrEmpty(apiKey))
+        if (string.IsNullOrEmpty(access.Key))
             return null;
 
-        var state = new JsonObject
-        {
-            ["assistant_name"] = wakeWord,
-            ["active_app"] = frontmostApp,
-            ["heard_speech"] = utterance
-        };
-        var questions = new JsonObject
-        {
-            ["addressed_to_assistant"] = new JsonObject
-            {
-                ["type"] = "noul",
-                ["instructions"] = "The speaker is directly addressing their desktop assistant (giving a command, asking a question, or telling it to pause/stop) rather than talking to another human or explaining hypothetically how the assistant works."
-            },
-            ["wants_sleep"] = new JsonObject
-            {
-                ["type"] = "noul",
-                ["instructions"] = "The speaker is directly instructing the assistant to stop listening, pause listening, or go to sleep."
-            }
-        };
-
-        var resp = await CallSystemOneAsync(LatestModelId, state, assets: null, questions, apiKey, ct).ConfigureAwait(false);
+        string json = BuildAddresseeRequestJson(utterance, wakeWord, frontmostApp, access.ViaOpenRouter);
+        var resp = await SendRawJsonAsync(json, includeVisionHeader: false, access, ct).ConfigureAwait(false);
         if (resp is null)
             return null;
 
         double addrProb = ExtractNoul(resp.Value.Answers, "addressed_to_assistant") ?? 1.0;
         double sleepProb = ExtractNoul(resp.Value.Answers, "wants_sleep") ?? 0.0;
-        return new JevVoiceTriage(addrProb, sleepProb, resp.Value.InputTokens, resp.Value.LatencyMs);
+        return new JevVoiceTriage(addrProb, sleepProb, resp.Value.InputTokens, resp.Value.LatencyMs, resp.Value.CostUsd);
+    }
+
+    /// <summary>
+    /// Serializes the addressee request. On OpenRouter only an endpoint that stores nothing may answer.
+    /// </summary>
+    public static string BuildAddresseeRequestJson(string utterance, string wakeWord, string frontmostApp, bool viaOpenRouter)
+    {
+        if (!viaOpenRouter)
+        {
+            return BuildRequestJson(LatestModelId, new JsonObject
+            {
+                ["assistant_name"] = wakeWord,
+                ["active_app"] = frontmostApp,
+                ["heard_speech"] = utterance
+            }, AddresseeQuestions());
+        }
+
+        return new JsonObject
+        {
+            ["model"] = OpenRouterModelId,
+            ["state"] = $"Assistant name: {wakeWord}\nActive {HostPlatform.OsName} app: {frontmostApp}\nTranscript: {utterance}",
+            ["questions"] = AddresseeQuestions(),
+            ["provider"] = new JsonObject { ["data_collection"] = "deny", ["zdr"] = true }
+        }.ToJsonString(LlmNetworking.JsonOptions);
     }
 
     /// <summary>
@@ -150,7 +202,7 @@ public sealed class JevClient
             return null;
 
         string json = BuildVisionBoxRequestJson(targetDescription, jpegData);
-        var resp = await SendRawJsonAsync(json, includeVisionHeader: true, apiKey, ct).ConfigureAwait(false);
+        var resp = await SendRawJsonAsync(json, includeVisionHeader: true, JevAccess.TypeSafe(apiKey), ct).ConfigureAwait(false);
         if (resp is null)
             return null;
 
@@ -263,9 +315,10 @@ public sealed class JevClient
     }
 
     /// <summary>
-    /// Parses a System One JSON response into a detached <c>answers</c> element and input token count.
+    /// Parses a System One JSON response into a detached <c>answers</c> element, the input token count, and what
+    /// OpenRouter says the answer cost (null when <paramref name="endpoint"/> is not OpenRouter).
     /// </summary>
-    public static (JsonElement Answers, int InputTokens)? ParseSystemOneJson(string json)
+    public static (JsonElement Answers, int InputTokens, double? CostUsd)? ParseSystemOneJson(string json, Uri? endpoint = null)
     {
         if (string.IsNullOrWhiteSpace(json))
             return null;
@@ -282,16 +335,20 @@ public sealed class JevClient
             }
 
             int inputTokens = 0;
+            double? costUsd = null;
             if (root.TryGetProperty("usage", out var usage) &&
-                usage.ValueKind == JsonValueKind.Object &&
-                usage.TryGetProperty("input_tokens", out var tokEl) &&
-                tokEl.ValueKind == JsonValueKind.Number &&
-                tokEl.TryGetInt32(out int parsed))
+                usage.ValueKind == JsonValueKind.Object)
             {
-                inputTokens = parsed;
+                if (usage.TryGetProperty("input_tokens", out var tokEl) &&
+                    tokEl.ValueKind == JsonValueKind.Number &&
+                    tokEl.TryGetInt32(out int parsed))
+                {
+                    inputTokens = parsed;
+                }
+                costUsd = OpenRouterCatalog.ReportedCostUsd(usage, endpoint);
             }
 
-            return (answers.Clone(), inputTokens);
+            return (answers.Clone(), inputTokens, costUsd);
         }
         catch (JsonException)
         {
@@ -396,7 +453,7 @@ public sealed class JevClient
         return new JevBoxResult(box.Value.Rect, box.Value.Confidence, parsed.Value.InputTokens, latencyMs);
     }
 
-    private Task<(JsonElement Answers, int InputTokens, int LatencyMs)?> CallSystemOneAsync(
+    private Task<(JsonElement Answers, int InputTokens, int LatencyMs, double? CostUsd)?> CallSystemOneAsync(
         string model,
         JsonNode state,
         JsonObject? assets,
@@ -405,23 +462,28 @@ public sealed class JevClient
         CancellationToken ct)
     {
         string json = BuildRequestJson(model, state, questions, assets);
-        return SendRawJsonAsync(json, includeVisionHeader: assets is not null, apiKey, ct);
+        return SendRawJsonAsync(json, includeVisionHeader: assets is not null, JevAccess.TypeSafe(apiKey), ct);
     }
 
-    private async Task<(JsonElement Answers, int InputTokens, int LatencyMs)?> SendRawJsonAsync(
+    private async Task<(JsonElement Answers, int InputTokens, int LatencyMs, double? CostUsd)?> SendRawJsonAsync(
         string json,
         bool includeVisionHeader,
-        string apiKey,
+        JevAccess access,
         CancellationToken ct)
     {
         long start = Stopwatch.GetTimestamp();
-        using var req = new HttpRequestMessage(HttpMethod.Post, EndpointUri)
+        using var req = new HttpRequestMessage(HttpMethod.Post, access.Endpoint)
         {
             Version = HttpVersion.Version20,
             VersionPolicy = HttpVersionPolicy.RequestVersionOrLower,
             Content = LlmNetworking.CreateJsonContent(json)
         };
-        req.Headers.TryAddWithoutValidation("Authorization", $"Bearer {apiKey}");
+        req.Headers.TryAddWithoutValidation("Authorization", $"Bearer {access.Key}");
+        if (access.ViaOpenRouter)
+        {
+            req.Headers.TryAddWithoutValidation("X-Title", OpenRouterCatalog.AppTitle);
+            req.Headers.TryAddWithoutValidation("HTTP-Referer", OpenRouterCatalog.AppReferer);
+        }
         if (includeVisionHeader)
             req.Headers.TryAddWithoutValidation(VisionHeaderName, "true");
 
@@ -433,11 +495,11 @@ public sealed class JevClient
                 return null;
 
             string body = await LlmNetworking.ReadLimitedStringAsync(resp.Content, MaxResponseBytes, ct).ConfigureAwait(false);
-            var parsed = ParseSystemOneJson(body);
+            var parsed = ParseSystemOneJson(body, access.Endpoint);
             if (parsed is null)
                 return null;
 
-            return (parsed.Value.Answers, parsed.Value.InputTokens, LlmNetworking.ElapsedMs(start));
+            return (parsed.Value.Answers, parsed.Value.InputTokens, LlmNetworking.ElapsedMs(start), parsed.Value.CostUsd);
         }
         catch
         {

@@ -2,6 +2,7 @@ using System.Diagnostics;
 using Benson.Core.Abstractions;
 using Benson.Core.Models;
 using Benson.Core.State;
+using Benson.Linux.Platform.Tools;
 
 namespace Benson.Linux.Platform.Audio;
 
@@ -136,6 +137,7 @@ internal sealed class LinuxTtsPlayer : ITtsPlayer
         _ = Task.Run(async () =>
         {
             var psi = new ProcessStartInfo { UseShellExecute = false, RedirectStandardError = true, RedirectStandardOutput = true };
+            ProcessRunner.ScrubEnvironment(psi);
             if (SpdSay is not null)
             {
                 psi.FileName = SpdSay;
@@ -196,7 +198,9 @@ internal sealed class LinuxTtsPlayer : ITtsPlayer
             try { if (!p.HasExited) p.Kill(entireProcessTree: true); } catch { }
             if (SpdSay is not null)
             {
-                try { using var cancel = Process.Start(new ProcessStartInfo(SpdSay, "-C") { UseShellExecute = false }); } catch { }
+                var psi = new ProcessStartInfo(SpdSay, "-C") { UseShellExecute = false };
+                ProcessRunner.ScrubEnvironment(psi);
+                try { using var cancel = Process.Start(psi); } catch { }
             }
             unmute?.Invoke(false);
         }

@@ -234,7 +234,7 @@ public static class StatusPillPolicy
                 return live;
             }
             case JarvisPhase.Confirming:
-                return "Confirm action";
+                return "Waiting for you";
             case JarvisPhase.Error:
                 return "Error";
             case JarvisPhase.Paused:
@@ -401,7 +401,8 @@ public static class StatusPillPolicy
 
     /// <summary>
     /// Resolves the single authoritative visual mode for the unified morphing top bar:
-    /// 1. Pending confirmation (SafetyGate) always wins so approval UI is never occluded
+    /// 1. Pending confirmation (SafetyGate) always wins so approval UI is never occluded. Only the question about a
+    ///    message can be answered by typing: its card stays below the text bar
     /// 2. Inline typing / mid-task steering when the user opened the text bar
     /// 3. Compact Undo chip (only when sleeping and no error/pause/confirm/recording/guide)
     /// 4. Working bar (active phases, error, pause, recording, or guide)
@@ -422,9 +423,10 @@ public static class StatusPillPolicy
         bool canUndoLastTask,
         string? errorPillLabel,
         bool pausedByUserTakeover,
-        bool isGuideActive)
+        bool isGuideActive,
+        bool isMessageQuestion = false)
     {
-        if (hasPendingConfirmation)
+        if (hasPendingConfirmation && !(isMessageQuestion && isTypingMode))
             return UnifiedBarDisplayMode.Working;
 
         if (isTypingMode)

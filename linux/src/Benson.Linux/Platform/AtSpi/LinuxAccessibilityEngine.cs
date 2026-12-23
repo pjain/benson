@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Text;
 using Benson.Core.Abstractions;
 using Benson.Core.Models;
 using Benson.Core.Security;
@@ -522,12 +523,12 @@ internal sealed class LinuxAccessibilityEngine : IAccessibilityEngine, IDisposab
 
     // ---------------- focus, hit testing and selection ----------------
 
-    private (AtspiRef? Ref, string Role, RectD? Rect, bool Password) FocusedElement()
+    private (AtspiRef? Ref, string Role, RectD? Rect, bool Password) FocusedElement(bool isFresh = false)
     {
         long now = Environment.TickCount64;
         lock (_lock)
         {
-            if (_focusCache is { } fc && now - fc.At < 300) return (fc.Ref, fc.Role, fc.Rect, fc.Password);
+            if (!isFresh && _focusCache is { } fc && now - fc.At < 300) return (fc.Ref, fc.Role, fc.Rect, fc.Password);
         }
         var client = GetClient();
         if (client is null) return (null, string.Empty, null, false);
@@ -612,6 +613,59 @@ internal sealed class LinuxAccessibilityEngine : IAccessibilityEngine, IDisposab
         return cleaned.Length <= 4000 ? cleaned : cleaned[..4000];
     }
 
+    public FocusedField? ReadFocusedField()
+    {
+        // The field may have changed a moment ago: Tab, then Enter.
+        var f = FocusedElement(isFresh: true);
+        if (f.Ref is not { } node || f.Password) return null;
+        var (app, title, _) = ResolveFront();
+        if (IsBlocked(app, title)) return null;
+        var client = GetClient();
+        if (client is null) return null;
+        return Run(async () =>
+        {
+            if (!AtspiState.Has(await client.GetStatesAsync(node).ConfigureAwait(false), AtspiState.Editable)) return null;
+            var value = new StringBuilder();
+            int calls = MaxFieldParts;
+            await AppendTextAsync(node).ConfigureAwait(false);
+            string label = await client.GetNameAsync(node).ConfigureAwait(false);
+            var attributes = await client.GetAttributesAsync(node).ConfigureAwait(false);
+            if (string.IsNullOrWhiteSpace(label)) label = attributes.GetValueOrDefault("placeholder-text", string.Empty);
+            if (string.IsNullOrWhiteSpace(label)) label = await client.GetDescriptionAsync(node).ConfigureAwait(false);
+            bool isSearch = attributes.GetValueOrDefault("xml-roles", string.Empty).Contains("searchbox", StringComparison.Ordinal) ||
+                            attributes.GetValueOrDefault("text-input-type", string.Empty) == "search";
+            return new FocusedField(value.ToString(), label ?? string.Empty, isSearch);
+
+            // In a rich text field each paragraph is an element of its own, and the text has a placeholder for it.
+            async Task AppendTextAsync(AtspiRef at)
+            {
+                if (calls-- <= 0) return;
+                int count = await client.GetCharacterCountAsync(at).ConfigureAwait(false);
+                string text = count > 0 ? await client.GetTextAsync(at, 0, Math.Min(count, MaxFieldChars)).ConfigureAwait(false) : string.Empty;
+                if (!text.Contains(EmbeddedElement))
+                {
+                    value.Append(text);
+                    return;
+                }
+                var children = await client.GetChildrenAsync(at).ConfigureAwait(false);
+                int next = 0;
+                foreach (char c in text)
+                {
+                    if (c != EmbeddedElement) value.Append(c);
+                    else if (next < children.Count)
+                    {
+                        if (value.Length > 0 && value[^1] != '\n') value.Append('\n');
+                        await AppendTextAsync(children[next++]).ConfigureAwait(false);
+                    }
+                }
+            }
+        }, TimeSpan.FromMilliseconds(600));
+    }
+
+    private const char EmbeddedElement = '\uFFFC';
+    private const int MaxFieldChars = 20_000;
+    private const int MaxFieldParts = 60;
+
     public HitTestResult? HitTestElement(PointD globalPoint)
     {
         var client = GetClient();
@@ -620,17 +674,7 @@ internal sealed class LinuxAccessibilityEngine : IAccessibilityEngine, IDisposab
         if (app.Pid <= 0) return null;
         return Run(async () =>
         {
-            var frame = await FindFrontFrameAsync(client, app, title).ConfigureAwait(false);
-            if (frame is not { } root) return null;
-            AtspiRef current = root;
-            // Descend: GetAccessibleAtPoint answers one level at a time in most toolkits.
-            for (int i = 0; i < 24; i++)
-            {
-                var hit = await client.GetAccessibleAtPointAsync(current, (int)Math.Round(globalPoint.X), (int)Math.Round(globalPoint.Y), 0).ConfigureAwait(false);
-                if (hit is not { } h || h == current) break;
-                current = h;
-            }
-            if (current == root) return null;
+            if (await FindAtPointAsync(client, app, title, globalPoint).ConfigureAwait(false) is not { } current) return null;
             string role = await client.GetRoleNameAsync(current).ConfigureAwait(false);
             string name = await client.GetNameAsync(current).ConfigureAwait(false);
             var rect = await client.GetExtentsAsync(current, 0).ConfigureAwait(false);
@@ -640,7 +684,114 @@ internal sealed class LinuxAccessibilityEngine : IAccessibilityEngine, IDisposab
         }, TimeSpan.FromSeconds(1.5));
     }
 
+    private async Task<AtspiRef?> FindAtPointAsync(AtspiClient client, RunningAppInfo app, string title, PointD point)
+    {
+        if (await FindFrontFrameAsync(client, app, title).ConfigureAwait(false) is not { } root) return null;
+        AtspiRef current = root;
+        // Descend: GetAccessibleAtPoint answers one level at a time in most toolkits.
+        for (int i = 0; i < 24; i++)
+        {
+            var hit = await client.GetAccessibleAtPointAsync(current, (int)Math.Round(point.X), (int)Math.Round(point.Y), 0).ConfigureAwait(false);
+            if (hit is not { } h || h == current) break;
+            current = h;
+        }
+        return current == root ? null : current;
+    }
+
+    // ---------------- dialogs ----------------
+
+    private sealed class DialogNode(AtspiRef at)
+    {
+        public AtspiRef At { get; } = at;
+        public (DialogPart Part, string Text)? Description;
+        public bool IsDefault;
+    }
+
+    public DialogFacts? DialogAt(PointD globalPoint)
+    {
+        var client = GetClient();
+        if (client is null || _session.IsWayland) return null;
+        var (app, title, _) = ResolveFront();
+        if (app.Pid <= 0 || IsBlocked(app, title)) return null;
+        if (Run(() => FindAtPointAsync(client, app, title, globalPoint), TimeSpan.FromSeconds(1)) is not { } hit) return null;
+        var reader = LiveDialogReader(client);
+        return reader.DialogAround(new DialogNode(hit)) is { } dialog ? reader.Read(dialog) : null;
+    }
+
+    public DialogFacts? DialogWithKeyboard(bool bySpace = false)
+    {
+        var client = GetClient();
+        if (client is null) return null;
+        var (app, title, _) = ResolveFront();
+        if (app.Pid <= 0 || IsBlocked(app, title)) return null;
+        var focus = FocusedElement();
+        return focus is { Ref: { } node, Password: false } ? LiveDialogReader(client).ReadFocused(new DialogNode(node), bySpace) : null;
+    }
+
+    /// <summary>Reads live dialogs. A slow app gets 600 ms in all.</summary>
+    private static DialogReader<DialogNode> LiveDialogReader(AtspiClient client)
+    {
+        var clock = Stopwatch.StartNew();
+        var call = TimeSpan.FromMilliseconds(300);
+        var buttons = new List<DialogNode>();
+
+        (DialogPart, string) Describe(DialogNode node)
+        {
+            if (node.Description is { } known) return known;
+            var (role, states, name) = Run(async () =>
+            {
+                var r = client.GetRoleNameAsync(node.At);
+                var st = client.GetStatesAsync(node.At);
+                var n = client.GetNameAsync(node.At);
+                return (await r.ConfigureAwait(false), await st.ConfigureAwait(false), await n.ConfigureAwait(false));
+            }, call);
+            var part = AtspiRoles.DialogPartOf(role ?? string.Empty, AtspiState.Has(states, AtspiState.Editable), AtspiState.Has(states, AtspiState.MultiLine));
+            node.IsDefault = AtspiState.Has(states, AtspiState.IsDefault);
+            if (part == DialogPart.Button) buttons.Add(node);
+            string text = AtspiRoles.IsPasswordRole(role ?? string.Empty) ? string.Empty : name ?? string.Empty;
+            // The words of a paragraph in a web page are its text, not its name, and it may have no parts to walk.
+            if (part == DialogPart.Group && role is "paragraph" or "section" && Run(() => client.GetChildCountAsync(node.At), call) == 0)
+                part = DialogPart.Text;
+            if (part == DialogPart.Text && text.Length == 0)
+                text = Run(() => client.GetTextAsync(node.At, 0, 400), call) ?? string.Empty;
+            node.Description = (part, text.Replace("\uFFFC", " "));
+            return node.Description.Value;
+        }
+
+        return new DialogReader<DialogNode>(
+            Describe,
+            node => Run(() => client.GetParentAsync(node.At), call) is { } up ? new DialogNode(up) : null,
+            node => (Run(() => client.GetChildrenAsync(node.At), call) ?? []).Take(MaxChildrenPerNode).Select(c => new DialogNode(c)).ToList(),
+            // Known once the dialog has been read.
+            _ => buttons.FirstOrDefault(b => b.IsDefault),
+            () => clock.ElapsedMilliseconds > 600);
+    }
+
     // ---------------- actions ----------------
+
+    /// <summary>
+    /// Presses once. When the app does not confirm it, looks for a sign that it worked. Runs on the calling thread,
+    /// so that a wait which runs out can never be taken for "not pressed".
+    /// </summary>
+    private PressOutcome PressOnce(AtspiClient client, AtspiRef r, int action)
+    {
+        var app = Run(() => client.GetApplicationAsync(r), TimeSpan.FromSeconds(1));
+        return PressCheck.Attempt(
+            // Null when the whole call ran out of time after it was sent.
+            () => Run<PressOutcome?>(async () => await client.DoActionAsync(r, action).ConfigureAwait(false), TimeSpan.FromSeconds(3)) ?? PressOutcome.Uncertain,
+            () => Run(() => client.PressFactsAsync(r, app), TimeSpan.FromSeconds(3)) ?? []);
+    }
+
+    /// <summary>The control's press action, or null when it has none.</summary>
+    private static async Task<int?> PressActionAsync(AtspiClient client, AtspiRef r)
+    {
+        int n = await client.GetActionCountAsync(r).ConfigureAwait(false);
+        if (n <= 0) return null;
+        var names = new List<string>();
+        for (int i = 0; i < Math.Min(n, 8); i++) names.Add(await client.GetActionNameAsync(r, i).ConfigureAwait(false));
+        int idx = AtspiRoles.PickPressAction(names);
+        return idx >= 0 ? idx : null;
+    }
 
     public ToolExecResult Press(int id, bool backgroundOnly = false)
     {
@@ -656,22 +807,18 @@ internal sealed class LinuxAccessibilityEngine : IAccessibilityEngine, IDisposab
         var (app, title, _) = ResolveFront();
         if (IsBlocked(app, title)) return new ToolExecResult(false, "Blocked by Privacy Shield");
 
-        bool ok = Run(async () =>
+        var what = $"Pressed {snap.Role} \"{snap.Title}\"";
+        if (Run(() => PressActionAsync(client, r), TimeSpan.FromSeconds(3)) is { } action)
         {
-            int n = await client.GetActionCountAsync(r).ConfigureAwait(false);
-            if (n > 0)
+            switch (PressOnce(client, r, action))
             {
-                var names = new List<string>();
-                for (int i = 0; i < Math.Min(n, 8); i++) names.Add(await client.GetActionNameAsync(r, i).ConfigureAwait(false));
-                int idx = AtspiRoles.PickPressAction(names);
-                if (idx >= 0 && await client.DoActionAsync(r, idx).ConfigureAwait(false)) return true;
+                case PressOutcome.Pressed: return new ToolExecResult(true, what);
+                case PressOutcome.Uncertain: return PressCheck.Uncertain(what);
             }
-            if (snap.Role is "Edit" or "ComboBox" or "Document")
-                return await client.GrabFocusAsync(r).ConfigureAwait(false);
-            return false;
-        }, TimeSpan.FromSeconds(3));
+        }
+        bool ok = snap.Role is "Edit" or "ComboBox" or "Document" && Run(() => client.GrabFocusAsync(r), TimeSpan.FromSeconds(3));
         return ok
-            ? new ToolExecResult(true, $"Pressed {snap.Role} \"{snap.Title}\"")
+            ? new ToolExecResult(true, what)
             : new ToolExecResult(false, $"{snap.Role} \"{snap.Title}\" has no press action");
     }
 
@@ -704,16 +851,16 @@ internal sealed class LinuxAccessibilityEngine : IAccessibilityEngine, IDisposab
             : new ToolExecResult(false, $"{snap.Role} \"{snap.Title}\" does not accept a value");
     }
 
-    public bool BackgroundPress(PointD globalPoint)
+    public PressOutcome BackgroundPress(PointD globalPoint)
     {
         var client = GetClient();
-        if (client is null || _session.IsWayland) return false;
+        if (client is null || _session.IsWayland) return PressOutcome.NotPressed;
         var (app, title, _) = ResolveFront();
-        if (app.Pid <= 0 || IsBlocked(app, title)) return false;
-        return Run(async () =>
+        if (app.Pid <= 0 || IsBlocked(app, title)) return PressOutcome.NotPressed;
+        var found = Run<(AtspiRef Ref, int Action)?>(async () =>
         {
             var frame = await FindFrontFrameAsync(client, app, title).ConfigureAwait(false);
-            if (frame is not { } root) return false;
+            if (frame is not { } root) return null;
             AtspiRef current = root;
             for (int i = 0; i < 24; i++)
             {
@@ -721,16 +868,12 @@ internal sealed class LinuxAccessibilityEngine : IAccessibilityEngine, IDisposab
                 if (hit is not { } h || h == current) break;
                 current = h;
             }
-            if (current == root) return false;
+            if (current == root) return null;
             string role = await client.GetRoleNameAsync(current).ConfigureAwait(false);
-            if (AtspiRoles.IsPasswordRole(role)) return false;
-            int n = await client.GetActionCountAsync(current).ConfigureAwait(false);
-            if (n <= 0) return false;
-            var names = new List<string>();
-            for (int i = 0; i < Math.Min(n, 8); i++) names.Add(await client.GetActionNameAsync(current, i).ConfigureAwait(false));
-            int idx = AtspiRoles.PickPressAction(names);
-            return idx >= 0 && await client.DoActionAsync(current, idx).ConfigureAwait(false);
+            if (AtspiRoles.IsPasswordRole(role)) return null;
+            return await PressActionAsync(client, current).ConfigureAwait(false) is { } action ? (current, action) : null;
         }, TimeSpan.FromSeconds(2));
+        return found is { } target ? PressOnce(client, target.Ref, target.Action) : PressOutcome.NotPressed;
     }
 
     public AXNodeSnapshot? FindBestMatch(string query, AccessibilitySnapshot? snapshot = null)
@@ -812,22 +955,21 @@ internal sealed class LinuxAccessibilityEngine : IAccessibilityEngine, IDisposab
         if (client is null) return new ToolExecResult(false, "Accessibility bus unavailable");
 
         var parts = q.Split(['>', '/', '\u203a'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
-        bool ok = Run(async () =>
+        // Opens the menus on the way to the item; the item itself is chosen below, once.
+        var item = Run<AtspiRef?>(async () =>
         {
             var top = await ListMenuBarAsync(app, title).ConfigureAwait(false);
-            if (top.Count == 0) return false;
-            AtspiRef? current = null;
+            if (top.Count == 0) return null;
             IEnumerable<(string Name, AtspiRef Ref)> level = top;
             for (int i = 0; i < parts.Length; i++)
             {
                 var match = level.FirstOrDefault(m => string.Equals(m.Name, parts[i], StringComparison.OrdinalIgnoreCase));
                 if (match.Ref.Bus is null)
                     match = level.FirstOrDefault(m => m.Name.StartsWith(parts[i], StringComparison.OrdinalIgnoreCase));
-                if (match.Ref.Bus is null) return false;
-                current = match.Ref;
+                if (match.Ref.Bus is null) return null;
                 int n = await client.GetActionCountAsync(match.Ref).ConfigureAwait(false);
+                if (i == parts.Length - 1) return n > 0 ? match.Ref : null;
                 if (n > 0) await client.DoActionAsync(match.Ref, 0).ConfigureAwait(false);
-                if (i == parts.Length - 1) return n > 0;
                 await Task.Delay(120).ConfigureAwait(false);
                 var kids = new List<(string, AtspiRef)>();
                 foreach (var child in await client.GetChildrenAsync(match.Ref).ConfigureAwait(false))
@@ -837,9 +979,15 @@ internal sealed class LinuxAccessibilityEngine : IAccessibilityEngine, IDisposab
                 }
                 level = kids;
             }
-            return current is not null;
+            return null;
         }, TimeSpan.FromSeconds(4));
-        return ok ? new ToolExecResult(true, $"Chose menu item {q}") : new ToolExecResult(false, $"Menu item not found: {q}");
+        if (item is not { } chosen) return new ToolExecResult(false, $"Menu item not found: {q}");
+        return PressOnce(client, chosen, 0) switch
+        {
+            PressOutcome.Pressed => new ToolExecResult(true, $"Chose menu item {q}"),
+            PressOutcome.Uncertain => PressCheck.Uncertain($"Chose menu item {q}"),
+            _ => new ToolExecResult(false, $"Menu item {q} could not be chosen")
+        };
     }
 
     // ---------------- windows ----------------
@@ -958,6 +1106,58 @@ internal sealed class LinuxAccessibilityEngine : IAccessibilityEngine, IDisposab
         }
         lock (_lock) _windowsCache = (Environment.TickCount64, list);
         return list;
+    }
+
+    /// <summary>
+    /// The address of the page in the front window of browser <paramref name="app"/>, for
+    /// <see cref="SensitiveSiteGuard"/>: the "DocURL" (Firefox) or "URI" (Chromium) attribute of the window's web
+    /// document over AT-SPI. Reads only the address, never the page. Unknown when AT-SPI cannot tell.
+    /// </summary>
+    public BrowserTabAddress ReadFrontTabAddress(RunningAppInfo app)
+    {
+        var client = GetClient();
+        if (client is null || app.Pid <= 0) return BrowserTabAddress.Unknown;
+        return Run(() => ReadFrontTabAddressAsync(client, app), TimeSpan.FromMilliseconds(1500));
+    }
+
+    private async Task<BrowserTabAddress> ReadFrontTabAddressAsync(AtspiClient client, RunningAppInfo app)
+    {
+        var front = ResolveFront();
+        string title = front.App.Pid == app.Pid ? front.Title : string.Empty;
+        var frame = await FindFrontFrameAsync(client, app, title).ConfigureAwait(false);
+        if (frame is not { } root) return BrowserTabAddress.Unknown;
+
+        var sw = Stopwatch.StartNew();
+        var queue = new Queue<(AtspiRef Node, int Depth)>();
+        queue.Enqueue((root, 0));
+        int visited = 0;
+        while (queue.Count > 0 && visited < 400 && sw.ElapsedMilliseconds < 1000)
+        {
+            var (node, depth) = queue.Dequeue();
+            visited++;
+            string role = await client.GetRoleNameAsync(node).ConfigureAwait(false);
+            if (role is "document web" or "document frame")
+            {
+                if (depth > 0)
+                {
+                    ulong st = await client.GetStatesAsync(node).ConfigureAwait(false);
+                    if (!AtspiState.Has(st, AtspiState.Showing)) continue;
+                }
+                foreach (var name in new[] { "DocURL", "URI" })
+                {
+                    string url = (await client.GetDocumentAttributeAsync(node, name).ConfigureAwait(false)).Trim();
+                    if (url.Length > 0) return new BrowserTabAddress(url, Known: true);
+                }
+                // The browser shows the page but not its address: keep looking (a frame may be first).
+                continue;
+            }
+            if (depth < 14)
+            {
+                foreach (var child in (await client.GetChildrenAsync(node).ConfigureAwait(false)).Take(40))
+                    queue.Enqueue((child, depth + 1));
+            }
+        }
+        return BrowserTabAddress.Unknown;
     }
 
     /// <summary>Text of the frontmost window's document or focused text area, for read_text.</summary>

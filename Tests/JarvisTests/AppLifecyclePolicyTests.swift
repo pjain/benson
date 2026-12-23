@@ -1,5 +1,6 @@
 import Carbon
 import Foundation
+import ServiceManagement
 import XCTest
 @testable import JarvisCore
 import FluidAudio
@@ -136,16 +137,16 @@ final class AppLifecyclePolicyTests: XCTestCase {
 
     // MARK: - Updates
 
-    func testUpdateCheckRunsDailyNotOncePerLaunch() {
+    func testUpdateCheckRunsHourlyNotOncePerLaunch() {
         let now = Date(timeIntervalSince1970: 1_800_000_000)
         XCTAssertTrue(UpdateChecker.shouldCheck(now: now, lastCheckedAt: nil))
-        XCTAssertFalse(UpdateChecker.shouldCheck(now: now, lastCheckedAt: now.addingTimeInterval(-3_600)))
-        XCTAssertFalse(UpdateChecker.shouldCheck(now: now, lastCheckedAt: now.addingTimeInterval(-23 * 3_600)))
-        XCTAssertTrue(UpdateChecker.shouldCheck(now: now, lastCheckedAt: now.addingTimeInterval(-24 * 3_600)))
+        XCTAssertFalse(UpdateChecker.shouldCheck(now: now, lastCheckedAt: now.addingTimeInterval(-60)))
+        XCTAssertFalse(UpdateChecker.shouldCheck(now: now, lastCheckedAt: now.addingTimeInterval(-59 * 60)))
+        XCTAssertTrue(UpdateChecker.shouldCheck(now: now, lastCheckedAt: now.addingTimeInterval(-3_600)))
         XCTAssertTrue(UpdateChecker.shouldCheck(now: now, lastCheckedAt: now.addingTimeInterval(-72 * 3_600)))
         // A timestamp from the future (clock change) must not suppress checks.
         XCTAssertTrue(UpdateChecker.shouldCheck(now: now, lastCheckedAt: now.addingTimeInterval(3_600)))
-        XCTAssertEqual(UpdateChecker.checkInterval, 86_400)
+        XCTAssertEqual(UpdateChecker.checkInterval, 3_600)
     }
 
     func testMenuBarTooltipSurfacesWhatUsedToBeInvisible() {
@@ -254,7 +255,27 @@ final class AppLifecyclePolicyTests: XCTestCase {
         XCTAssertFalse(ThingsToTry.placeholder(forIndex: -1).isEmpty)
     }
 
+    func testDiagnosticsRedactWatcherLabelsAndFollowUps() {
+        for (line, expected) in [
+            ("Local watcher armed ($0): private notes", "Local watcher armed ($0): [2 words]"),
+            ("Watcher triggered: private notes", "Watcher triggered: [2 words]"),
+            ("Watcher triggered -> running 'open private: notes'", "Watcher triggered -> running: [3 words]"),
+            ("Watcher expired after 30 minutes (private notes).", "Watcher expired after 30 minutes: [2 words]")
+        ] {
+            XCTAssertEqual(DiagnosticsReport.redactLogLine("[12:00:00] \(line)"), "[12:00:00] \(expected)")
+        }
+    }
+
     func testDiagnosticsNeverIncludeWhatWasSaid() {
+        for label in [
+            "Ignored side conversation", "Reminder", "Scheduled in 5 minutes", "Scheduled command due",
+            "Skipped scheduled command while screen is locked", "Deferred scheduled command because another task is active",
+            "Completion check"
+        ] {
+            let line = "[12:00:00] \(label): \"private message\""
+            XCTAssertEqual(DiagnosticsReport.redactLogLine(line), "[12:00:00] \(label): [2 words]")
+        }
+        XCTAssertFalse(DiagnosticsReport.redactLogLine("Local click model: pressed return for \"private message\"").contains("private"))
         XCTAssertEqual(DiagnosticsReport.redactLogLine("[12:00:01] User: open my bank statement"), "[12:00:01] User: [4 words]")
         XCTAssertEqual(
             DiagnosticsReport.redactLogLine("[12:00:01] STT (Earlybird 97% -> Parakeet 95ms): email Sarah about the offer"),
@@ -374,93 +395,70 @@ final class AppLifecyclePolicyTests: XCTestCase {
 
 final class OnboardingVoiceStepTests: XCTestCase {
 
-    /// First-run offline setup requires downloading the missing voice-pack models for the active
-    /// STT/VAD configuration before finishing, while Apple Speech and cloud modes exempt Parakeet
-    /// and disabling Smart Speech Detection exempts Silero VAD.
-    func testVoiceStepRequiresMissingPackBeforeFinishing() {
-        XCTAssertEqual(
-            OnboardingWindowController.voiceStepPrimaryTitle(
-                sttMode: .earlybird,
-                isParakeetInstalled: false,
-                isSileroVADInstalled: false,
-                isDownloading: false
-            ),
-            "Download Voice Pack"
+    /// A first setup offers to open Benson with the Mac, switched on; it never overrules a choice already made.
+    func testSetupOffersLaunchAtLoginOnlyTheFirstTime() {
+        for fresh in [SMAppService.Status.notRegistered, .notFound] {
+            XCTAssertTrue(OnboardingWindowController.launchAtLoginStartsOn(status: fresh, setupDone: false))
+            XCTAssertFalse(OnboardingWindowController.launchAtLoginStartsOn(status: fresh, setupDone: true))
+        }
+        XCTAssertTrue(OnboardingWindowController.launchAtLoginStartsOn(status: .enabled, setupDone: true))
+        // Turned off in System Settings > Login Items.
+        XCTAssertFalse(OnboardingWindowController.launchAtLoginStartsOn(status: .requiresApproval, setupDone: false))
+    }
+
+    /// Setup never waits for the ~630 MB voice pack: the main button always finishes setup and the
+    /// download continues in the background, while voice uses the built-in engine meanwhile.
+    func testVoiceStepNeverWaitsForTheVoicePack() {
+        XCTAssertEqual(OnboardingWindowController.voiceStepPrimaryTitle, "Finish Setup")
+
+        let missing = OnboardingWindowController.voicePackDetail(
+            isInstalled: false, isDownloading: false, progress: nil, statusNote: "", packName: "Parakeet v2"
         )
-        XCTAssertEqual(
-            OnboardingWindowController.voiceStepPrimaryTitle(
-                sttMode: .earlybird,
-                isParakeetInstalled: false,
-                isSileroVADInstalled: true,
-                isDownloading: true
-            ),
-            "Downloading Voice Pack…"
+        XCTAssertTrue(missing.contains("in the background"), missing)
+        XCTAssertTrue(missing.contains("Voice works right away"), missing)
+
+        let downloading = OnboardingWindowController.voicePackDetail(
+            isInstalled: false, isDownloading: true, progress: 0.42,
+            statusNote: "Downloading Parakeet v2: 42% (1 of 4 files)", packName: "Parakeet v2"
         )
+        XCTAssertEqual(downloading, "Downloading Parakeet v2: 42% (1 of 4 files). You can finish setup now.")
         XCTAssertEqual(
-            OnboardingWindowController.voiceStepPrimaryTitle(
-                sttMode: .earlybird,
-                isParakeetInstalled: false,
-                isSileroVADInstalled: true,
-                isDownloading: false,
-                hasDownloadError: true
+            OnboardingWindowController.voicePackDetail(
+                isInstalled: false, isDownloading: true, progress: 0.1,
+                statusNote: "Downloading Parakeet v2 (~630 MB)…", packName: "Parakeet v2"
             ),
-            "Retry Voice Pack Download"
+            "Downloading Parakeet v2 (~630 MB). You can finish setup now."
         )
+        let failed = OnboardingWindowController.voicePackDetail(
+            isInstalled: false, isDownloading: false, progress: nil,
+            statusNote: "Download failed: The network connection was lost.", packName: "Parakeet v2"
+        )
+        XCTAssertTrue(failed.hasSuffix("Finish Setup tries again in the background."), failed)
+        XCTAssertTrue(OnboardingWindowController.voicePackDetail(
+            isInstalled: true, isDownloading: false, progress: nil, statusNote: "", packName: "Parakeet v2"
+        ).hasPrefix("Installed."))
+
+        for text in [missing, downloading, failed] {
+            XCTAssertFalse(text.contains("\u{2014}"), "no em dashes in UI text")
+        }
+    }
+
+    func testDoneStepSaysTheVoicePackIsStillOnItsWay() {
+        XCTAssertNil(OnboardingWindowController.voicePackPendingNote(isInstalled: true, isDownloading: false, progress: nil))
+        let downloading = OnboardingWindowController.voicePackPendingNote(isInstalled: false, isDownloading: true, progress: 0.42)
         XCTAssertEqual(
-            OnboardingWindowController.voiceStepPrimaryTitle(
-                sttMode: .earlybird,
-                isParakeetInstalled: true,
-                isSileroVADInstalled: true,
-                isDownloading: false
-            ),
-            "Finish Setup"
+            downloading,
+            "The voice pack is downloading (42%). Voice and typed commands work now; voice gets more accurate when it finishes. Progress is in the menu bar and Settings > Voice."
         )
-        XCTAssertEqual(
-            OnboardingWindowController.voiceStepPrimaryTitle(
-                sttMode: .earlybird,
-                isParakeetInstalled: true,
-                isSileroVADInstalled: false,
-                useSileroVAD: false,
-                isDownloading: false
-            ),
-            "Finish Setup"
-        )
-        XCTAssertEqual(
-            OnboardingWindowController.voiceStepPrimaryTitle(
-                sttMode: .appleLocal,
-                isParakeetInstalled: false,
-                isSileroVADInstalled: true,
-                isDownloading: false
-            ),
-            "Finish Setup"
-        )
-        XCTAssertEqual(
-            OnboardingWindowController.voiceStepPrimaryTitle(
-                sttMode: .openAI,
-                isParakeetInstalled: false,
-                isSileroVADInstalled: false,
-                isDownloading: false
-            ),
-            "Download Voice Pack"
-        )
-        XCTAssertEqual(
-            OnboardingWindowController.voiceStepPrimaryTitle(
-                sttMode: .openAI,
-                isParakeetInstalled: false,
-                isSileroVADInstalled: true,
-                isDownloading: false
-            ),
-            "Finish Setup"
-        )
-        XCTAssertEqual(
-            OnboardingWindowController.voiceStepPrimaryTitle(
-                sttMode: .openAI,
-                isParakeetInstalled: false,
-                isSileroVADInstalled: false,
-                useSileroVAD: false,
-                isDownloading: false
-            ),
-            "Finish Setup"
-        )
+        let queued = OnboardingWindowController.voicePackPendingNote(isInstalled: false, isDownloading: false, progress: nil)
+        XCTAssertEqual(queued?.hasPrefix("The voice pack will download in the background."), true)
+    }
+
+    /// The models the speech language needs are the ones still missing: Apple's speech recognition needs no
+    /// Parakeet, and speech detection is always needed.
+    func testMissingVoicePackFollowsSpeechSettings() {
+        XCTAssertTrue(OnboardingWindowController.needsVoicePack(sttMode: .earlybird, isParakeetInstalled: false, isSileroVADInstalled: true, usesVoicePack: true))
+        XCTAssertFalse(OnboardingWindowController.needsVoicePack(sttMode: .appleLocal, isParakeetInstalled: false, isSileroVADInstalled: true, usesVoicePack: true))
+        XCTAssertTrue(OnboardingWindowController.needsVoicePack(sttMode: .appleLocal, isParakeetInstalled: true, isSileroVADInstalled: false, usesVoicePack: true))
     }
 }

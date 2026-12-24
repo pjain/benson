@@ -82,9 +82,9 @@ enum SettingsActions {
         appState.isSileroVADInstalled = SileroVADController.isModelCachedOnDisk()
         appState.isSpeakerModelInstalled = SpeakerVerifierController.isModelCachedOnDisk()
         appState.isSpeakerEnrolled = SpeakerVerifierController.shared.isEnrolled
-        appState.speakerEnrollProgress = SpeakerVerifierController.shared.isEnrolled
-            ? SpeakerVerifierController.requiredEnrollmentPhrases
-            : SpeakerVerifierController.shared.pendingEnrollmentCount(deviceID: SpeakerVerifierController.currentDefaultInputDeviceUID())
+        appState.voiceIDRecordings = SpeakerVerifierController.shared.recordingCount(
+            deviceID: SpeakerVerifierController.currentDefaultInputDeviceUID()
+        )
         appState.isEnhancerModelInstalled = SpeechEnhancerController.isModelCachedOnDisk()
         ParakeetLocalSTT.shared.refreshInstallState()
         appState.refreshMemoryUsage()
@@ -161,20 +161,23 @@ enum SettingsActions {
     }
 
     static func requestAccessibility(_ appState: AppState) {
-        _ = AccessibilityEngine.shared.isTrusted(prompt: true)
-        openSystemSettings(.accessibility)
+        PermissionQuestion.ask(orOpen: PrivacyPane.accessibility.url) {
+            _ = AccessibilityEngine.shared.isTrusted(prompt: true)
+        }
         refreshPermissions(appState)
     }
 
     static func requestScreenRecording(_ appState: AppState) {
-        _ = ScreenVisionEngine.shared.requestScreenRecordingPermission()
-        openSystemSettings(.screenRecording)
+        PermissionQuestion.ask(orOpen: PrivacyPane.screenRecording.url) {
+            _ = ScreenVisionEngine.shared.requestScreenRecordingPermission()
+        }
         refreshPermissions(appState)
     }
 
     static func requestInputMonitoring(_ appState: AppState) {
-        InputInjector.requestInputMonitoringAccess()
-        openSystemSettings(.inputMonitoring)
+        PermissionQuestion.ask(orOpen: PrivacyPane.inputMonitoring.url) {
+            InputInjector.requestInputMonitoringAccess()
+        }
         InputInjector.shared.startHardwareMonitor()
         refreshPermissions(appState)
     }
@@ -182,14 +185,13 @@ enum SettingsActions {
     /// Resets Benson's stale TCC entry, asks again and opens the list. Returns the note to show.
     static func repairPermission(_ kind: PermissionRepair.Kind, appState: AppState) -> String {
         let cleared = PermissionRepair.resetOwnEntry(kind: kind)
-        switch kind {
-        case .accessibility:
-            _ = AccessibilityEngine.shared.isTrusted(prompt: true)
-        case .screenRecording:
-            _ = ScreenVisionEngine.shared.requestScreenRecordingPermission()
-        }
-        if let url = URL(string: kind.settingsURL) {
-            NSWorkspace.shared.open(url)
+        PermissionQuestion.ask(orOpen: URL(string: kind.settingsURL)) {
+            switch kind {
+            case .accessibility:
+                _ = AccessibilityEngine.shared.isTrusted(prompt: true)
+            case .screenRecording:
+                _ = ScreenVisionEngine.shared.requestScreenRecordingPermission()
+            }
         }
         refreshPermissions(appState)
         return cleared
@@ -260,31 +262,32 @@ enum SettingsActions {
         }
     }
 
-    static func recordSpeakerEnrollmentPhrase(_ appState: AppState) {
-        Task { @MainActor in
-            guard WakeAndSTTManager.shared.isRunning else {
-                appState.speakerStatusNote = "Enable wake listening and Microphone access to record."
-                return
-            }
-            let previousCount = appState.speakerEnrollProgress
-            appState.isSpeakerEnrollingPhrase = true
-            appState.speakerStatusNote = ""
-            let result = await WakeAndSTTManager.shared.captureSpeakerEnrollmentSample()
-            appState.isSpeakerEnrollingPhrase = false
-            appState.speakerEnrollProgress = result.enrolledCount
-            appState.isSpeakerEnrolled = SpeakerVerifierController.shared.isEnrolled || result.completed
-            if result.completed {
-                appState.speakerStatusNote = ""
-            } else if result.enrolledCount == previousCount {
-                appState.speakerStatusNote = "Could not capture phrase · speak clearly and try again."
-            }
-        }
+    /// `adding`: one more recording for a voice that is already set up.
+    static func voiceIDSetup(_ appState: AppState, adding: Bool) -> VoiceIDSetup {
+        let microphone = SpeakerVerifierController.currentDefaultInputDeviceUID()
+        let verifier = SpeakerVerifierController.shared, listener = WakeAndSTTManager.shared
+        appState.speakerStatusNote = ""
+        return VoiceIDSetup(
+            wakePhrase: WakePhraseChoice.displayName(forPreset: appState.wakeWord),
+            adding: adding,
+            tools: VoiceIDSetup.Tools(
+                begin: listener.beginVoiceIDRecording,
+                end: listener.endVoiceIDRecording,
+                cursor: listener.recordingCursor,
+                audio: listener.recordedAudio,
+                startOver: { verifier.startOver(deviceID: microphone) },
+                forgetUnfinished: { verifier.forgetUnfinishedSetup(deviceID: microphone) },
+                count: { verifier.recordingCount(deviceID: microphone) },
+                keep: { await verifier.addRecording(pcm16k: $0, deviceID: microphone) },
+                finished: { appState.useSpeakerVerification = true }
+            )
+        )
     }
 
     static func clearSpeakerProfile(_ appState: AppState) {
         SpeakerVerifierController.shared.clearProfile()
         appState.isSpeakerEnrolled = false
-        appState.speakerEnrollProgress = 0
+        appState.voiceIDRecordings = 0
         appState.speakerStatusNote = ""
     }
 

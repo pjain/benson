@@ -45,6 +45,11 @@ https://github.com/user-attachments/assets/a097c641-787c-4eeb-92fe-eb5b4cdb278a
 
 <sub>The video shows an earlier version.</sub>
 
+<p align="center">
+  <strong>"I just had Benson post 68 videos with descriptions, titles, and thumbnails to both tiktok AND instagram. It cost me $0.07"</strong><br/>
+  <sub><a href="https://x.com/TideTrends/status/2136005078721110095">@TideTrends</a> on X</sub>
+</p>
+
 ## What it can do
 
 - **Starts before you finish:** say "open Calendar and..." and it can open while you're still talking
@@ -68,9 +73,9 @@ https://github.com/user-attachments/assets/a097c641-787c-4eeb-92fe-eb5b4cdb278a
 4. **"Tell me when this build finishes"**
 5. **"When I say good morning, open Mail then open Calendar"** (Mac)
 
-Say "Benson" once, then keep talking: it listens for about a minute after each command.
+Say "Benson" once, then keep talking: it listens until you have not used it for five minutes (1 minute to 1 hour, your choice in Settings), or until you say "sleep".
 
-Prefer typing? Press **Option + Space** (Mac), **Alt + Space** (Windows) or **Ctrl + Shift + Space** (Linux).
+To talk without saying "Benson", press **Option + Space** (Mac), **Alt + Space** (Windows) or **Ctrl + Shift + Space** (Linux), and again to stop. Prefer typing? Press it twice.
 
 ## How it differs from OpenAI's Skydive
 

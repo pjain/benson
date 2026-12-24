@@ -291,6 +291,7 @@ struct OnboardingRootView: View {
     @State private var goingForward: Bool = true
     /// The question about automatic updates is a step only while it is still open.
     private let asksAboutUpdates: Bool
+    private let control: ControlPermission
 
     // Step 0 preview
     @State private var previewStage: OnboardingPreviewStage = .idle
@@ -321,9 +322,11 @@ struct OnboardingRootView: View {
         initialStep: Int,
         openingStep: Int? = nil,
         asksAboutUpdates: Bool = UpdateQuestion.isOpen,
+        control: ControlPermission = .thisMac,
         onClose: @escaping () -> Void
     ) {
         self.appState = appState
+        self.control = control
         self.asksAboutUpdates = asksAboutUpdates
         self.initialStep = initialStep
         self.onClose = onClose
@@ -947,8 +950,9 @@ struct OnboardingRootView: View {
                 )
                 permissionRow(
                     icon: "hand.point.up.left.fill",
-                    title: "Accessibility",
-                    detail: "Click, type, scroll, and read UI labels for you",
+                    title: control.title,
+                    detail: control.detail(usual: "Click, type, scroll, and read UI labels for you"),
+                    detailLines: control.isOverride ? 5 : 2,
                     granted: appState.permissions.accessibility,
                     onAllow: { requestAccessibilityPermission() }
                 )
@@ -1000,17 +1004,15 @@ struct OnboardingRootView: View {
     }
 
     private func requestAccessibilityPermission() {
-        _ = AccessibilityEngine.shared.isTrusted(prompt: true)
-        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
-            NSWorkspace.shared.open(url)
+        PermissionQuestion.ask(orOpen: SettingsActions.PrivacyPane.accessibility.url) {
+            _ = AccessibilityEngine.shared.isTrusted(prompt: true)
         }
         refreshPermissions()
     }
 
     private func requestScreenPermission() {
-        _ = ScreenVisionEngine.shared.requestScreenRecordingPermission()
-        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") {
-            NSWorkspace.shared.open(url)
+        PermissionQuestion.ask(orOpen: SettingsActions.PrivacyPane.screenRecording.url) {
+            _ = ScreenVisionEngine.shared.requestScreenRecordingPermission()
         }
         refreshPermissions()
     }
@@ -1070,6 +1072,8 @@ struct OnboardingRootView: View {
                     }
 
                     wakePhraseRow
+
+                    callMeRow
 
                     if initialStep == 0 {
                         launchAtLoginRow
@@ -1238,6 +1242,40 @@ struct OnboardingRootView: View {
         )
     }
 
+    /// Left empty, Benson uses no name. Also in Settings.
+    private var callMeRow: some View {
+        HStack(spacing: 10) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("What should I call you?")
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(p.textPrimary)
+                Text("Your name, \"sir\", \"boss\", or leave it empty")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(p.textSecondary)
+            }
+            Spacer(minLength: 8)
+            TextField("Optional", text: $appState.callMe)
+                .textFieldStyle(.plain)
+                .font(.system(size: 12.5))
+                .foregroundStyle(p.textPrimary)
+                .padding(.horizontal, 11)
+                .frame(width: 128, height: 28)
+                .background(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(p.fieldBg)
+                        .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(p.border, lineWidth: 0.8))
+                )
+                .accessibilityLabel("What should I call you? Optional")
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .background(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .fill(p.surface)
+                .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(p.border, lineWidth: 0.8))
+        )
+    }
+
     /// Voice ID is Beta and stays off unless chosen here or in Settings. Echo cancellation is under Show advanced
     /// on the Voice page.
     private var optionalVoiceSafetySection: some View {
@@ -1339,6 +1377,8 @@ struct OnboardingRootView: View {
         OnboardingWindowController.startMissingVoicePackDownloads(appState)
         if initialStep == 0 { applyLaunchAtLogin() }
         appState.hasCompletedOnboarding = true
+        // "Continue anyway" passed it by, and voice is what Benson is for.
+        if AVCaptureDevice.authorizationStatus(for: .audio) == .notDetermined { requestMicPermission() }
         go(to: OnboardingStep.done)
     }
 
@@ -1414,8 +1454,8 @@ struct OnboardingRootView: View {
                 )
                 tipRow(
                     icon: "command",
-                    headline: appState.commandShortcut.name ?? "Open the command bar from Benson’s menu",
-                    detail: "Type silently from the notch anytime"
+                    headline: appState.commandShortcut.name ?? "Type to Benson from its menu",
+                    detail: appState.commandShortcut.name == nil ? "When you would rather not talk" : "Press to talk without its name, twice to type"
                 )
                 tipRow(
                     icon: "stop.circle",
@@ -1480,7 +1520,7 @@ struct OnboardingRootView: View {
         }
     }
 
-    private func permissionRow(icon: String, title: String, detail: String, granted: Bool, onAllow: @escaping () -> Void) -> some View {
+    private func permissionRow(icon: String, title: String, detail: String, detailLines: Int = 2, granted: Bool, onAllow: @escaping () -> Void) -> some View {
         HStack(spacing: 13) {
             ZStack {
                 RoundedRectangle(cornerRadius: 9, style: .continuous)
@@ -1497,7 +1537,8 @@ struct OnboardingRootView: View {
                 Text(detail)
                     .font(.system(size: 11.5))
                     .foregroundStyle(p.textSecondary)
-                    .lineLimit(2)
+                    .lineLimit(detailLines)
+                    .fixedSize(horizontal: false, vertical: true)
             }
             Spacer(minLength: 8)
             if granted {

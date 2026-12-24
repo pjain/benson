@@ -143,6 +143,16 @@ final class SettingsSnapshotTests: XCTestCase {
             hosting.sizingOptions = []
             try render(hosting, size: NSSize(width: 460, height: 536), appearance: appearance,
                        to: folder.appendingPathComponent("update-question-setup-\(mode).png"))
+            for (name, major, minor) in [("26", 26, 0), ("27.3", 27, 3)] {
+                let version = OperatingSystemVersion(majorVersion: major, minorVersion: minor, patchVersion: 0)
+                let permissions = NSHostingView(rootView: OnboardingRootView(
+                    appState: AppState.shared, initialStep: 0, openingStep: 2, asksAboutUpdates: false,
+                    control: ControlPermission(version: version), onClose: {}
+                ))
+                permissions.sizingOptions = []
+                try render(permissions, size: NSSize(width: 460, height: 536), appearance: appearance,
+                           to: folder.appendingPathComponent("setup-permissions-macos-\(name)-\(mode).png"))
+            }
             let voice = NSHostingView(rootView: OnboardingRootView(
                 appState: AppState.shared, initialStep: 0, openingStep: OnboardingStep.voicePack, asksAboutUpdates: false, onClose: {}
             ))
@@ -157,6 +167,32 @@ final class SettingsSnapshotTests: XCTestCase {
                        to: folder.appendingPathComponent("setup-done-\(mode).png"))
             try render(UpdateQuestionWindowController.contentView { _ in }, size: UpdateQuestionWindowController.size, appearance: appearance,
                        to: folder.appendingPathComponent("update-question-panel-\(mode).png"))
+        }
+    }
+
+    /// The Voice ID setup: reading, a recording that did not work, and done.
+    func testRenderVoiceIDSetupSnapshots() async throws {
+        guard let outDir = ProcessInfo.processInfo.environment["BENSON_SETTINGS_SNAPSHOT_DIR"], !outDir.isEmpty else {
+            throw XCTSkip("Set BENSON_SETTINGS_SNAPSHOT_DIR to render Settings snapshots.")
+        }
+        let folder = URL(fileURLWithPath: outDir, isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        _ = NSApplication.shared
+        NSApp.setActivationPolicy(.accessory)
+        for appearance in [NSAppearance.Name.aqua, .darkAqua] {
+            let mode = appearance == .aqua ? "light" : "dark"
+            for (name, kept, voiced) in [("reading", 0, true), ("problem", 1, false), ("done", 2, true), ("extra", 4, true)] {
+                let microphone = FakeVoiceIDMicrophone(count: kept, hearsVoice: voiced)
+                let setup = VoiceIDSetup(wakePhrase: "Hey Benson", adding: true, tools: microphone.tools)
+                setup.record()
+                try await Task.sleep(for: .milliseconds(2_100))
+                if name == "problem" || name == "done" { await setup.said() }
+                let hosting = NSHostingView(rootView: VoiceIDSetupView(setup: setup, onClose: {}))
+                let size = hosting.fittingSize
+                hosting.sizingOptions = []
+                try render(hosting, size: size, appearance: appearance, to: folder.appendingPathComponent("voice-id-\(name)-\(mode).png"))
+                setup.close()
+            }
         }
     }
 

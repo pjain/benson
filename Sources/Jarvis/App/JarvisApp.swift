@@ -1,4 +1,5 @@
 import AppKit
+import AVFoundation
 import Combine
 import SwiftUI
 
@@ -133,6 +134,7 @@ public final class JarvisAppDelegate: NSObject, NSApplicationDelegate, NSPopover
             let appState = AppState.shared
             appState.isSpeakerModelInstalled = verifier.isModelInstalled
             appState.isSpeakerEnrolled = verifier.isEnrolled
+            appState.voiceIDRecordings = verifier.recordingCount(deviceID: SpeakerVerifierController.currentDefaultInputDeviceUID())
             appState.isSpeakerDownloading = verifier.isDownloading
             appState.speakerStatusNote = verifier.statusNote
         }
@@ -154,9 +156,6 @@ public final class JarvisAppDelegate: NSObject, NSApplicationDelegate, NSPopover
         SensitiveSiteGuard.shared.startMonitoring()
 
         Task {
-            // Skips Speech Recognition prompt when Earlybird is on disk (.earlybird/.parakeet)
-            // and starts listening once required audio permissions are granted.
-            _ = await WakeAndSTTManager.shared.requestPermissions()
             state.permissions.accessibility = AccessibilityEngine.shared.isTrusted(prompt: false)
             state.permissions.screenRecording = ScreenVisionEngine.shared.hasScreenRecordingPermission()
             state.refreshMemoryUsage()
@@ -177,11 +176,18 @@ public final class JarvisAppDelegate: NSObject, NSApplicationDelegate, NSPopover
                 isParakeetInstalled: state.isParakeetInstalled,
                 isSileroVADInstalled: state.isSileroVADInstalled
             )
-            if let startStep = OnboardingWindowController.autoPresentStep(
+            let startStep = OnboardingWindowController.autoPresentStep(
                 hasCompletedOnboarding: state.hasCompletedOnboarding,
                 needsSetup: needsSetup,
                 needsVoicePack: needsVoicePack
-            ) {
+            )
+            // Setup from its first page explains the microphone and asks for it there, not over its first window.
+            if startStep != 0 || AVCaptureDevice.authorizationStatus(for: .audio) != .notDetermined {
+                // Skips Speech Recognition prompt when Earlybird is on disk (.earlybird/.parakeet)
+                // and starts listening once required audio permissions are granted.
+                _ = await WakeAndSTTManager.shared.requestPermissions()
+            }
+            if let startStep {
                 try? await Task.sleep(nanoseconds: 250_000_000)
                 OnboardingWindowController.shared.show(startStep: startStep)
             } else {
@@ -342,18 +348,21 @@ public final class JarvisAppDelegate: NSObject, NSApplicationDelegate, NSPopover
 
         // Auto-clear HUD annotations when the user switches away from or quits the annotated app.
         let wsCenter = NSWorkspace.shared.notificationCenter
+        PreviousApp.shared.cameToFront(NSWorkspace.shared.frontmostApplication)
         wsCenter.publisher(for: NSWorkspace.didActivateApplicationNotification)
             .receive(on: RunLoop.main)
             .sink { note in
-                let pid = (note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication)?.processIdentifier
-                AppState.shared.handleWorkspaceAppChanged(activePID: pid)
+                let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+                PreviousApp.shared.cameToFront(app)
+                AppState.shared.handleWorkspaceAppChanged(activePID: app?.processIdentifier)
             }
             .store(in: &cancellables)
         wsCenter.publisher(for: NSWorkspace.didTerminateApplicationNotification)
             .receive(on: RunLoop.main)
             .sink { note in
-                let pid = (note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication)?.processIdentifier
-                AppState.shared.handleWorkspaceAppChanged(terminatedPID: pid)
+                let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+                PreviousApp.shared.quit(app)
+                AppState.shared.handleWorkspaceAppChanged(terminatedPID: app?.processIdentifier)
             }
             .store(in: &cancellables)
 
@@ -596,7 +605,7 @@ public final class JarvisAppDelegate: NSObject, NSApplicationDelegate, NSPopover
         }
         InputInjector.shared.onManualWakeHotkey = {
             Task { @MainActor in
-                NotchCommandBarController.shared.toggle()
+                StatusPillController.shared.talkShortcutPressed()
             }
         }
         InputInjector.shared.onHumanMouseOverride = {

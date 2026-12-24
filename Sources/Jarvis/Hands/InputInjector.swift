@@ -523,7 +523,8 @@ public final class InputInjector: @unchecked Sendable {
     private func triggerNotchBarDebounced() {
         let now = CFAbsoluteTimeGetCurrent()
         let allowed: Bool = tapState.withLock { state in
-            if now - state.lastNotchTriggerAt < 0.18 {
+            // One press can arrive twice, within milliseconds. A quick second press is meant.
+            if now - state.lastNotchTriggerAt < 0.06 {
                 return false
             }
             state.lastNotchTriggerAt = now
@@ -576,6 +577,9 @@ public final class InputInjector: @unchecked Sendable {
         let currentNotch = tapState.withLock { $0.notchHotkey }
         registerCarbonNotchHotKey(currentNotch)
         registerCarbonAbortHotKey()
+        // Without either permission macOS would ask about "keystrokes from any application" here, before setup has said
+        // a word. Setup, Settings and every command call this again once one of them is given.
+        guard Self.hasInputMonitoringAccess() || AXIsProcessTrusted() else { return }
 
         lifecycleLock.lock()
         if eventTap != nil || isStartingTap {
@@ -768,7 +772,7 @@ public final class InputInjector: @unchecked Sendable {
 
             // Configurable Notch Command Bar toggle (fallback when Carbon hotkey isn't registered)
             let carbonActive = tapState.withLock { $0.carbonNotchHotkeyActive }
-            if !carbonActive {
+            if !carbonActive, event.getIntegerValueField(.keyboardEventAutorepeat) == 0 {
                 let notchTriggered: Bool
                 switch notchHot {
                 case .optionSpace:

@@ -105,16 +105,16 @@ public final class HUDOverlayController {
         // so text-only replies never wake a full-screen 5K backing store or block clicks elsewhere.
         appState.$drawings
             .combineLatest(appState.$replyText, appState.$replyAnchorPoint, appState.$pendingConfirmation)
-            .combineLatest(appState.$replyAvoidRect)
+            .combineLatest(appState.$replyAvoidRect, appState.$isReplyOnlySpoken)
             .combineLatest(GuideModeController.shared.$activeSteps, GuideModeController.shared.$currentStepIndex)
             .sink { [weak self] combinedReply, steps, stepIdx in
-                let (replyState, replyAvoidRect) = combinedReply
+                let (replyState, replyAvoidRect, isReplyOnlySpoken) = combinedReply
                 let (drawings, replyText, replyAnchor, pendingConfirm) = replyState
                 let guideActive = !steps.isEmpty && stepIdx >= 0 && stepIdx < steps.count
                 self?.syncReplyPanel(
                     appState: appState,
                     drawings: drawings,
-                    replyText: replyText,
+                    replyText: isReplyOnlySpoken ? nil : replyText,
                     replyAnchor: replyAnchor,
                     replyAvoidRect: replyAvoidRect,
                     pendingConfirm: pendingConfirm,
@@ -181,7 +181,7 @@ public final class HUDOverlayController {
                     let selfBundle = Bundle.main.bundleIdentifier ?? ""
                     guard !activatedBundle.isEmpty, activatedBundle != selfBundle else { return }
                     if !self.lastActiveBundleID.isEmpty && activatedBundle != self.lastActiveBundleID {
-                        if !appState.drawings.isEmpty {
+                        if !appState.drawings.isEmpty, !DrawingsOnScreen.isPicture(appState.drawings) {
                             appState.clearEphemeralDrawings()
                         }
                         if appState.pendingConfirmation == nil && appState.replyAnchorPoint != nil {
@@ -199,7 +199,7 @@ public final class HUDOverlayController {
                 queue: .main
             ) { _ in
                 Task { @MainActor in
-                    if !appState.drawings.isEmpty {
+                    if !appState.drawings.isEmpty, !DrawingsOnScreen.isPicture(appState.drawings) {
                         appState.clearEphemeralDrawings()
                     }
                     if appState.pendingConfirmation == nil && appState.replyAnchorPoint != nil {
@@ -418,7 +418,7 @@ public final class HUDOverlayController {
                currentPanel.isVisible,
                let state = self.boundAppState,
                state.pendingConfirmation == nil,
-               !(state.replyText?.isEmpty ?? true) {
+               !(state.replyCardText?.isEmpty ?? true) {
                 currentPanel.ignoresMouseEvents = false
             }
         }
@@ -512,7 +512,7 @@ public final class HUDOverlayController {
         syncReplyPanel(
             appState: appState,
             drawings: appState.drawings,
-            replyText: appState.replyText,
+            replyText: appState.replyCardText,
             replyAnchor: appState.replyAnchorPoint,
             replyAvoidRect: appState.replyAvoidRect,
             pendingConfirm: appState.pendingConfirmation,
@@ -609,7 +609,7 @@ public final class HUDOverlayController {
                     try? await Task.sleep(nanoseconds: 280_000_000)
                     guard !Task.isCancelled, let self, let state = self.boundAppState else { return }
                     self.replyHideTask = nil
-                    let stillHasReply = (state.pendingConfirmation == nil) && !(state.replyText?.isEmpty ?? true)
+                    let stillHasReply = (state.pendingConfirmation == nil) && !(state.replyCardText?.isEmpty ?? true)
                     if !stillHasReply {
                         self.replyPanel?.orderOut(nil)
                         self.measuredReplyCardSize = .zero
@@ -1351,7 +1351,8 @@ public struct HUDCanvasView: View {
             rect = CGRect(x: min(sx, ex), y: min(sy, ey), width: max(12, abs(ex - sx)), height: max(12, abs(ey - sy)))
             expandsUpwardForLabel = (item.kind == .arrow)
         case .label:
-            rect = CGRect(x: sx - 80, y: sy - 18, width: 160, height: 36)
+            let z = item.fillsItsSize ? CGSize(width: item.width, height: item.height) : CGSize(width: 160, height: 36)
+            rect = CGRect(x: sx - z.width / 2, y: sy - z.height / 2, width: z.width, height: z.height)
             expandsUpwardForLabel = false
         case .underline:
             let rawMinX: CGFloat = CGFloat(item.endX.map { min(item.x, $0) } ?? item.x)
@@ -1546,7 +1547,7 @@ private struct HUDReplyPanelView: View {
 
     var body: some View {
         ZStack {
-            if appState.pendingConfirmation == nil, let reply = appState.replyText, !reply.isEmpty {
+            if appState.pendingConfirmation == nil, let reply = appState.replyCardText, !reply.isEmpty {
                 let state = appState
                 let actionHandler = makeActionHandler()
                 TypewriterReplyCardView(
@@ -1573,7 +1574,7 @@ private struct HUDReplyPanelView: View {
         }
         .frame(maxWidth: maxCardWidth, alignment: .center)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
-        .animation(.spring(response: 0.28, dampingFraction: 0.86), value: appState.replyText != nil)
+        .animation(.spring(response: 0.28, dampingFraction: 0.86), value: appState.replyCardText != nil)
     }
 }
 
@@ -1653,8 +1654,10 @@ final class ReplyTextRenderCache {
 /// Adaptive Skydive rounded reply card with smooth ~200 chars/sec typewriter reveal:
 /// - Light backgrounds: pure-black card with crisp plain white text
 /// - Dark backgrounds / dark mode apps: crisp inverted white card with plain jet-black text
-private struct TypewriterReplyCardView: View {
+struct TypewriterReplyCardView: View {
     private static let maxBodyHeight: CGFloat = 280
+    /// The last lines fade out over this height, so a text ends this far above the edge.
+    private static let fadeHeight: CGFloat = 28
 
     let fullText: String
     let useLightSurface: Bool
@@ -1663,12 +1666,19 @@ private struct TypewriterReplyCardView: View {
     var onAction: (@MainActor @Sendable () -> Void)? = nil
     var onDismiss: (@MainActor @Sendable () -> Void)? = nil
     var onHoverChanged: (@MainActor @Sendable (Bool) -> Void)? = nil
+    /// Tests read faster.
+    var timeToRead: (String) -> Double = { ReadingTime.seconds(for: $0) }
 
     @State private var revealedCount: Int = 0
     @State private var lastFullText: String = ""
     @State private var isHovered: Bool = false
     @State private var didCopy: Bool = false
     @State private var copyResetTask: Task<Void, Never>?
+    /// Counts replies, so each one starts at its beginning.
+    @State private var replyNumber = 0
+    @State private var secondsToRead: Double = 0
+    /// The long text in its window. A plain object, so the card is not drawn again for every step it scrolls.
+    @State private var longText = LongTextPlace()
 
     private var accentColor: Color {
         useLightSurface
@@ -1749,6 +1759,34 @@ private struct TypewriterReplyCardView: View {
         }
     }
 
+    /// A long reply starts at its beginning and moves on at the pace of a reader, who may have no hand on the mouse. It
+    /// waits while the mouse is on it, and is left alone once the reader has scrolled it.
+    private func scrollWhileRead(_ proxy: ScrollViewProxy) async {
+        var elapsed = 0.0, before = 0.0, setTo = 0.0
+        var lastStep = ProcessInfo.processInfo.systemUptime
+        proxy.scrollTo("long-reply-text", anchor: .top)
+        while !Task.isCancelled {
+            try? await Task.sleep(nanoseconds: 50_000_000)
+            // The time that really went by: a busy Mac takes longer for a step, and the reader does not wait for it.
+            let now = ProcessInfo.processInfo.systemUptime
+            let step = now - lastStep
+            lastStep = now
+            if isHovered { continue }
+            let room = longText.frame.height - Self.maxBodyHeight
+            guard room > 0 else { continue }
+            // Between the last two places it is only on its way to the newer one.
+            let place = -longText.frame.minY
+            if elapsed > 1, place < before - 6 || place > setTo + 6 { return }
+            elapsed += step
+            let down = ReadingTime.scrolled(
+                after: elapsed, of: secondsToRead, height: longText.frame.height, window: Self.maxBodyHeight)
+            guard abs(down * room - setTo) >= 0.5 else { continue }
+            before = setTo
+            setTo = down * room
+            proxy.scrollTo("long-reply-text", anchor: UnitPoint(x: 0, y: down))
+        }
+    }
+
     var body: some View {
         let renderCache = ReplyTextRenderCache.shared
         let fullAttr = !isStreaming
@@ -1775,28 +1813,25 @@ private struct TypewriterReplyCardView: View {
                                 totalDisplayChars: totalDisplayChars
                             )
                             .frame(maxWidth: .infinity, alignment: .leading)
-                            Color.clear
-                                .frame(height: 1)
-                                .id("reply-bottom-anchor")
                         }
-                        .padding(.bottom, 12)
+                        .padding(.bottom, Self.fadeHeight)
+                        .onGeometryChange(for: CGRect.self) { $0.frame(in: .named("long-reply")) } action: { longText.frame = $0 }
+                        .id("long-reply-text")
                     }
+                    .coordinateSpace(name: "long-reply")
                     .frame(height: Self.maxBodyHeight)
                     .mask(
                         LinearGradient(
                             stops: [
                                 .init(color: .black, location: 0.0),
-                                .init(color: .black, location: 0.90),
+                                .init(color: .black, location: 1 - Self.fadeHeight / Self.maxBodyHeight),
                                 .init(color: .clear, location: 1.0)
                             ],
                             startPoint: .top,
                             endPoint: .bottom
                         )
                     )
-                    .onChange(of: revealedCount) { _, _ in
-                        guard !isHovered else { return }
-                        proxy.scrollTo("reply-bottom-anchor", anchor: .bottom)
-                    }
+                    .task(id: replyNumber) { await scrollWhileRead(proxy) }
                 }
             } else {
                 HStack(alignment: .bottom, spacing: 6) {
@@ -1923,8 +1958,10 @@ private struct TypewriterReplyCardView: View {
             let isContinuation = !lastFullText.isEmpty
                 && (fullText.hasPrefix(lastFullText) || lastFullText.hasPrefix(fullText))
             lastFullText = fullText
+            secondsToRead = timeToRead(fullText)
             if !isContinuation {
                 didCopy = false
+                replyNumber += 1
             }
             // Reduce Motion: show the whole reply at once instead of the typewriter reveal.
             if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
@@ -1932,19 +1969,27 @@ private struct TypewriterReplyCardView: View {
                 return
             }
             // New reply starts with first 2 chars; streaming updates and finalization smoothly
-            // continue from the current reveal point at ~200 chars/sec (2 chars / 10ms) with zero jump.
+            // continue from the current reveal point at ~200 chars/sec with zero jump, also on a busy Mac
+            // whose steps take longer.
             if !isContinuation {
                 revealedCount = min(total, 2)
             } else {
                 revealedCount = min(max(revealedCount, min(total, 2)), total)
             }
+            let first = revealedCount, start = ProcessInfo.processInfo.systemUptime
             while revealedCount < total {
                 try? await Task.sleep(nanoseconds: 10_000_000)
                 if Task.isCancelled { return }
-                revealedCount = min(total, revealedCount + 2)
+                revealedCount = min(total, first + Int(200 * (ProcessInfo.processInfo.systemUptime - start)))
             }
         }
     }
+}
+
+/// Where a long text is in its window: its height, and how far it is scrolled down.
+@MainActor
+private final class LongTextPlace {
+    var frame = CGRect.zero
 }
 
 // MARK: - Zero-Lag Lockstep Custom Jarvis Cursor

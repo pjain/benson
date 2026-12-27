@@ -58,10 +58,10 @@ Benson asks during setup whether it may update itself after this. On Wayland it 
 - **Reading and pressing app controls:** through AT-SPI, the accessibility interface GTK, Qt, LibreOffice, Firefox, Chromium and Electron apps publish. Benson turns on the desktop's accessibility flag and asks each window for its details, which makes browsers and Electron apps publish their pages without starting a screen reader. In a spreadsheet it reads the visible cells, and a cell can be pressed by its address.
 - **Clicking and typing:** XTest on X11, with every character typed through your keyboard layout (and characters it lacks typed anyway). In chat apps newlines become Shift + Enter. Typing is blocked in password fields.
 - **The floating top bar:** "Ask Benson", inline typing and steering, the working status with Stop, Pause and Resume, the Undo chip, guide steps and the confirmation card, with reply cards below it. On-screen drawings and the agent cursor need a compositor (every major desktop has one).
-- **Instant local commands:** opening and closing apps (from your installed `.desktop` files, including Flatpak and Snap), websites, tabs, window tiling (X11), dark mode (GNOME, KDE), media keys, reminders, screen recording and undo.
-- **Private by default:** password managers and keyring apps are left out of screenshots and the accessibility tree, password fields are masked, and apps or commands Benson starts never inherit its keys. Shell commands run in a clean environment.
+- **Instant local commands:** opening and closing apps (from your installed `.desktop` files, including Flatpak and Snap), websites, tabs, window tiling (X11), dark mode (GNOME, KDE), media keys, screen recording and undo. Reminders run on this computer too, but the AI model sets them up.
+- **Private by default:** password managers and keyring apps are left out of the accessibility tree and, on X11, of screenshots. Password fields are masked, and so are keys and card numbers once `tesseract-ocr` is installed. Apps or commands Benson starts never inherit its keys, and shell commands run in a clean environment. **On Wayland**, Benson cannot tell where windows are: a password manager, a hidden app or a bank page can be in a screenshot while it is visible, and password fields can be missed. Close or minimize them first, or use an X11 session.
 - **Listening pauses** while the screen is locked or the computer sleeps.
-- **MCP server:** `benson --mcp` gives Claude Code, Cursor or Codex Benson's privacy-shielded eyes and hands over stdio (`benson-linux`, `benson_*` tools).
+- **MCP server:** `benson --mcp` gives Claude Code, Codex or Grok Build (formerly Cursor) Benson's privacy-shielded eyes and hands over stdio (`benson-linux`, `benson_*` tools).
 
 ## Shortcuts
 

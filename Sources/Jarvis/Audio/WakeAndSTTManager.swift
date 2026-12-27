@@ -1479,7 +1479,9 @@ public final class WakeAndSTTManager {
     private var hasOpenedMicrophone = false
     private var routeChangeTask: Task<Void, Never>?
 
-    public private(set) var isRunning = false
+    public private(set) var isRunning = false {
+        didSet { if isRunning != oldValue { SpeechEnhancerController.shared.microphone(isOn: isRunning) } }
+    }
     private var preferOnDevice = true
     private var onDeviceCooldownUntil: Date = .distantPast
     private var consecutiveOnDeviceErrors = 0

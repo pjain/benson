@@ -59,6 +59,10 @@ public final class SpeechEnhancerController {
 
     private var activeDownloadTask: Task<Bool, Never>?
     private var loadTask: Task<Void, Never>?
+    private var isMicrophoneOn = false
+    private var isTapOn = false
+    /// Starting and stopping the tap waits for Core Audio, and one must not overtake the other.
+    private nonisolated let tapQueue = DispatchQueue(label: "com.kenveroworks.benson.systemaudio.switch", qos: .userInitiated)
 
     public private(set) var isModelInstalled: Bool = false
     public private(set) var isDownloading: Bool = false
@@ -142,7 +146,7 @@ public final class SpeechEnhancerController {
 
     // MARK: - Lifecycle & Download
 
-    /// Starts/stops `SystemAudioLoopback` and loads/unloads `LocalVqeManager` lazily (never silently downloads).
+    /// Loads or unloads `LocalVqeManager` (never silently downloads). `updateTap` says when `SystemAudioLoopback` runs.
     public func setEnabled(_ enabled: Bool) {
         let effective = enabled && SystemAudioLoopback.isSupported
         audioState.withLock { $0.enabled = effective }
@@ -178,23 +182,56 @@ public final class SpeechEnhancerController {
                 await self.activateRuntimePipeline()
             }
         } else {
-            routeMonitor.stop()
-            loopback.stop()
-            let prevCont: AsyncStream<SpeechEnhanceJob>.Continuation? = audioState.withLock { s in
-                let old = s.continuation
-                s.continuation = nil
-                s.isReady = false
-                s.lastActiveTime = 0
-                s.pendingReset = false
-                return old
-            }
-            prevCont?.finish()
-            let w = worker
-            Task.detached(priority: .utility) {
-                await w.unload()
-            }
-            onStateChanged?()
+            takeDown()
         }
+    }
+
+    private func takeDown() {
+        routeMonitor.stop()
+        let prevCont: AsyncStream<SpeechEnhanceJob>.Continuation? = audioState.withLock { s in
+            let old = s.continuation
+            s.continuation = nil
+            s.isReady = false
+            s.lastActiveTime = 0
+            s.pendingReset = false
+            return old
+        }
+        prevCont?.finish()
+        updateTap()
+        let w = worker
+        Task.detached(priority: .utility) {
+            await w.unload()
+        }
+        onStateChanged?()
+    }
+
+    // MARK: - What the Mac plays
+
+    /// Told whenever Benson's microphone goes on or off.
+    func microphone(isOn: Bool) {
+        isMicrophoneOn = isOn
+        updateTap()
+    }
+
+    /// Listening to what the Mac plays costs about a tenth of a core and keeps the Mac from sleeping. So it is on only while
+    /// there can be an echo: with the microphone on, and speakers rather than headphones.
+    private func updateTap() {
+        let shouldBeOn = isMicrophoneOn && isActiveForAudioPath
+        guard shouldBeOn != isTapOn else { return }
+        isTapOn = shouldBeOn
+        if shouldBeOn { audioState.withLock { $0.pendingReset = true } }
+        let loopback = loopback
+        tapQueue.async { [weak self] in
+            guard shouldBeOn else { return loopback.stop() }
+            loopback.start { [weak self] why in Task { @MainActor in self?.tapFailed(why) } }
+        }
+    }
+
+    private func tapFailed(_ why: String) {
+        guard isTapOn else { return }
+        takeDown()
+        statusNote = why
+        onStateChanged?()
     }
 
     /// Deletes the downloaded LocalVQE model (from Settings > Local Models); the on/off preference is kept.
@@ -217,20 +254,7 @@ public final class SpeechEnhancerController {
         audioState.withLock { $0.headphonesActive = headphones }
         routeMonitor.start { [weak self] in
             self?.resetDelayAndState()
-        }
-
-        let started = loopback.start { [weak self] message in
-            Task { @MainActor in
-                self?.statusNote = message
-                self?.onStateChanged?()
-            }
-        }
-        guard started else {
-            routeMonitor.stop()
-            await worker.unload()
-            audioState.withLock { $0.isReady = false }
-            onStateChanged?()
-            return
+            Task { @MainActor in self?.updateTap() }
         }
 
         let (stream, cont) = AsyncStream<SpeechEnhanceJob>.makeStream(bufferingPolicy: .bufferingNewest(16))
@@ -247,8 +271,8 @@ public final class SpeechEnhancerController {
 
         if audioState.withLock({ !$0.enabled }) {
             cont.finish()
-            loopback.stop()
             routeMonitor.stop()
+            updateTap()
             await worker.unload()
             onStateChanged?()
             return
@@ -256,6 +280,7 @@ public final class SpeechEnhancerController {
 
         await worker.startConsuming(stream: stream)
         statusNote = ""
+        updateTap()
         onStateChanged?()
     }
 

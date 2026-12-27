@@ -29,6 +29,11 @@ let package = Package(
             name: "BrowserBridgeKit",
             path: "Sources/BrowserBridgeKit"
         ),
+        // C: the inner loops of the wake-word recognizer (Audio/EarlybirdEngine.swift).
+        .target(
+            name: "EarlybirdKernels",
+            path: "Sources/EarlybirdKernels"
+        ),
         .executableTarget(
             name: "BensonBrowserHost",
             dependencies: ["BrowserBridgeKit"],
@@ -39,7 +44,8 @@ let package = Package(
             dependencies: [
                 .product(name: "FluidAudio", package: "FluidAudio"),
                 .product(name: "Sparkle", package: "Sparkle"),
-                "BrowserBridgeKit"
+                "BrowserBridgeKit",
+                "EarlybirdKernels"
             ],
             path: "Sources/Jarvis",
             linkerSettings: [
@@ -78,7 +84,7 @@ let package = Package(
         ),
         .testTarget(
             name: "JarvisTests",
-            dependencies: ["JarvisCore", "BrowserBridgeKit", "BensonBrowserHost"],
+            dependencies: ["JarvisCore", "BrowserBridgeKit", "BensonBrowserHost", "EarlybirdKernels"],
             path: "Tests/JarvisTests"
         )
     ]

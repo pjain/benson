@@ -67,7 +67,7 @@ https://github.com/user-attachments/assets/741c644b-6151-4a25-bf29-160ae0257f5a
 - **Watches the cost:** it asks before paid models go over your daily limit
 - **Uses the AI you choose:** Claude, GPT or a model from OpenRouter, with your own key
 - **DeepSeek with zero data retention:** the DeepSeek quick pick (through OpenRouter) runs only at American companies that store nothing you send, never at DeepSeek itself
-- **Works with coding agents:** Claude Code, Cursor and Codex can use it to control your computer (MCP)
+- **Works with coding agents:** Claude Code, Codex and Grok Build (formerly Cursor) can use it to control your computer (MCP)
 
 ## Five things to try
 
@@ -94,7 +94,7 @@ To talk without saying "Benson", press **Option + Space** (Mac), **Alt + Space**
 
 ## Privacy in one line
 
-Speech is recognized on your computer unless you choose cloud transcription, and screenshots go only to the AI providers whose keys you add, with passwords, keys and card numbers masked first.
+Speech is recognized on your computer unless you choose cloud transcription, and screenshots go only to the AI providers whose keys you add, with passwords, keys and card numbers masked first. The [guide](docs/guide.md#privacy) has the details and the exceptions.
 
 ## How to stop it
 

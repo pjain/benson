@@ -41,13 +41,16 @@
   <sub><a href="https://github.com/kenveroworks/benson/issues/1">@ribeck18</a> on GitHub</sub>
 </p>
 
-https://github.com/user-attachments/assets/a097c641-787c-4eeb-92fe-eb5b4cdb278a
-
-<sub>The video shows an earlier version.</sub>
+https://github.com/user-attachments/assets/741c644b-6151-4a25-bf29-160ae0257f5a
 
 <p align="center">
-  <strong>"I just had Benson post 68 videos with descriptions, titles, and thumbnails to both tiktok AND instagram. It cost me $0.07"</strong><br/>
-  <sub><a href="https://x.com/TideTrends/status/2136005078721110095">@TideTrends</a> on X</sub>
+  <strong>"I've been experimenting with a lot of the Skydive alternatives today, this is the best I've tried so far"</strong><br/>
+  <sub><a href="https://x.com/AarohMankad/status/2136672365576913294">@AarohMankad</a> on X</sub>
+</p>
+
+<p align="center">
+  <strong>"i've pretty much stopped using SkyDive"</strong><br/>
+  <sub><a href="https://x.com/freddxcode">@freddxcode</a></sub>
 </p>
 
 ## What it can do
@@ -112,9 +115,9 @@ On Linux with Wayland, use the Stop button or `benson --stop`.
 | **Windows** | Windows 10 (2004+) or 11 | Unzip and run `Benson.exe`. If SmartScreen appears, click **More info**, then **Run anyway** |
 | **Linux** | Ubuntu 22.04+, Debian 12, Fedora 40+ or similar | Unpack and run `./install.sh`. X11 works fully, Wayland is experimental |
 
-Benson walks you through the rest. You need an API key from [Anthropic](https://console.anthropic.com/settings/keys) (recommended), [OpenRouter](https://openrouter.ai/settings/keys) or OpenAI.
+Benson walks you through the rest. You need an API key from [OpenRouter](https://openrouter.ai/settings/keys) (recommended: **DeepSeek V4.1 Flash** is the best model for Benson overall), [Anthropic](https://console.anthropic.com/settings/keys) (Claude Haiku 5.5, the second best) or OpenAI.
 
-Benson asks once whether it may keep itself up to date. If you say yes, new versions install when you quit or when Benson is idle. Every update has to be signed by us.
+On the Mac, setup has a switch for automatic updates. It is on, and you can turn it off there or later in Settings. On Windows and Linux, Benson asks once. New versions then install when you quit or when Benson is idle. Every update has to be signed by us.
 
 ## Learn more
 
@@ -123,7 +126,7 @@ Benson asks once whether it may keep itself up to date. If you say yes, new vers
 - [Build from source](docs/building.md), and the [Windows](windows/README.md) and [Linux](linux/README.md) apps
 - Optional local click model: [Swooplet-Omni-2B](https://huggingface.co/kareemgameel/Swooplet-Omni-2B) by [Kareem Gameel](https://github.com/kareem-g)
 
-[Bug reports](https://github.com/kenveroworks/benson/issues) and pull requests are welcome.
+[Report a bug](https://github.com/kenveroworks/benson/issues/new?template=bug.yml) or [send feedback](https://github.com/kenveroworks/benson/issues/new?template=feedback.yml). Pull requests are welcome too.
 
 ## Sponsors
 

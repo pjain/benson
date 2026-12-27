@@ -55,11 +55,12 @@ On X11 there is nothing to grant. On Wayland your desktop asks once to share the
 
 Benson uses your own key, so you pay the model provider directly for what you use and nothing to Benson.
 
-- Get an Anthropic key at [console.anthropic.com/settings/keys](https://console.anthropic.com/settings/keys). Claude Haiku 5.5 is the recommended model.
-- Rough cost: about a tenth of a cent per step on Haiku 5.5, so most tasks cost less than a cent. That is an estimate from Anthropic's published prices; Benson shows the real running cost.
+- **Recommended: DeepSeek V4.1 Flash through OpenRouter.** It is the fastest. Get a key at [openrouter.ai/settings/keys](https://openrouter.ai/settings/keys), then choose DeepSeek V4.1 Flash next to "Quick pick" in Settings.
+- With it, what you send has zero data retention: Benson lets OpenRouter pass it only to American companies that store nothing and do not train on it (Fireworks, Baseten, Inference.net, Modal, Morph and Together), never to DeepSeek itself. OpenRouter does not store it either, unless you switch on logging in your OpenRouter account. This goes for the quick pick, not for another DeepSeek model you search for.
+- Rough cost: about half a cent per command, measured over a night of normal use. Benson shows the real running cost.
 - Opening apps and sites, scrolling, tab and window commands, dictation and your own shortcuts run on your computer and cost nothing.
 - Benson asks before paid models cost more than your daily limit ($5 unless you change it in Settings), and once within a single command that gets expensive.
-- **OpenAI** (`GPT-6 Luna`) and **OpenRouter** also work. For OpenRouter, save your [OpenRouter API key](https://openrouter.ai/settings/keys) and search the live model picker, which lists models with image input and tool calling and shows their prices (it defaults to `anthropic/claude-haiku-5.5`). **DeepSeek V4.1 Flash**, next to "Quick pick", is the fastest. With it, what you send has zero data retention: Benson lets OpenRouter pass it only to American companies that store nothing and do not train on it (Fireworks, Baseten, Inference.net, Modal, Morph and Together), never to DeepSeek itself. OpenRouter does not store it either, unless you switch on logging in your OpenRouter account. This goes for the quick pick, not for another DeepSeek model you search for. Local and custom models are experimental.
+- **Anthropic** (`Claude Haiku 5.5`, key at [console.anthropic.com/settings/keys](https://console.anthropic.com/settings/keys)) is the second best choice, and **OpenAI** (`GPT-6 Luna`) works too. OpenRouter has a live model picker too, which lists models with image input and tool calling and shows their prices. Local and custom models are experimental.
 
 ## Talking to Benson
 
@@ -104,7 +105,7 @@ Benson saves a skill only when you ask, and it still asks before anything risky.
 | Stop Benson right now | Press **Esc twice**, press **Option + Esc** (Mac), **Alt + Esc** (Windows) or **Ctrl + Esc** (Linux), or say **"stop"**. On Linux under Wayland, use the Stop button or `benson --stop` |
 | Interrupt a spoken reply | Just talk: say **"stop"**, a correction or your next command while Benson is speaking |
 | Pause and take over yourself | Move your mouse (on Linux, X11 only). Benson pauses with a Resume button; click it or say "continue" to carry on |
-| Approve or refuse a risky action | Click the card or say "allow" or "deny". On a Mac you can also press **Control + Option + Return** or **Control + Option + Esc** |
+| Approve or refuse a risky action | Click the card or say "allow" or "deny". A no leaves out only that step, and "stop" ends the whole task. On a Mac you can also press **Control + Option + Return** or **Control + Option + Esc** |
 | Undo what it just did | Say **"undo that"** or click the Undo chip |
 | End open mic early | Say **"sleep"** or click the microphone on the bar |
 | Stop listening | Turn off **Listening** in the Benson menu (Mac) or the tray menu (Linux), or the wake word in Settings (Windows) |
@@ -117,11 +118,13 @@ Your speech is recognized on your computer, and the recording stays there unless
 
 When you use OpenRouter and say Benson's name, Benson checks whether you were talking to it or only about it. That sentence, with up to 12 words you said just before the name, goes to a small model on OpenRouter that is not allowed to keep it. With your own Jev key, it goes to TypeSafe instead. Without either, nothing is checked and nothing extra is sent.
 
+On the Mac, your last 200 requests and Benson's answers are kept in a file on your computer, so that a restart does not lose them. Screenshots are never in it, and keys and card numbers are masked first. **New Session** in the menu deletes it, and **Settings > Privacy & Safety** turns it off.
+
 API keys are stored only in the macOS Keychain, Windows Credential Manager or the Linux desktop keyring (Secret Service: GNOME Keyring or KWallet). Password managers and any apps you block are never captured.
 
 ## Updates
 
-Benson asks once whether it may keep itself up to date. If you say yes, it looks for a new release on GitHub every hour, downloads it in the background and installs it when you quit, or when Benson has been idle for ten minutes. It installs only what carries Benson's signature. Change your answer with **Update automatically** in Settings.
+Benson asks once whether it may keep itself up to date. If you say yes, it looks for a new release on GitHub every hour, downloads it in the background and installs it when you quit, or when you're not using Benson. Settings shows when it is downloading and when it is ready, and **Restart to update** installs it right away. It installs only what carries Benson's signature. Change your answer with **Update automatically** in Settings.
 
 If you say no, Benson only tells you when a new version is out. Download the new archive and replace the app (on Linux, run `./install.sh` from the new folder). v0.5.12 and earlier always work that way.
 

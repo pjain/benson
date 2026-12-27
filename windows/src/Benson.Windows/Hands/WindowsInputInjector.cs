@@ -60,7 +60,8 @@ public sealed class WindowsInputInjector : IInputInjector
     private readonly object _lifecycleLock = new();
     private volatile Func<bool> _secureInputProvider = static () => false;
 
-    private bool _isAgentActing;
+    /// <summary>Changed only under the lock. Every movement of the mouse, in any app, waits for the hook that reads it.</summary>
+    private volatile bool _isAgentActing;
     private ulong _actingGeneration;
     private PointD? _lastSyntheticPoint;
     private long _lastSyntheticTickMs;
@@ -91,6 +92,9 @@ public sealed class WindowsInputInjector : IInputInjector
     public event Action? PushToTalkDown;
     public event Action? PushToTalkUp;
     public event Action<PointD>? UserClickObserved;
+
+    private long _lastHumanInputAt;
+    public long LastHumanInputAt => Volatile.Read(ref _lastHumanInputAt);
 
     public WindowsInputInjector()
     {
@@ -266,6 +270,7 @@ public sealed class WindowsInputInjector : IInputInjector
             await GlideMouseInternalAsync(start, maxDurationMs: 80, ct).ConfigureAwait(false);
             await Task.Delay(18, ct).ConfigureAwait(false);
         }
+        LetGoOfHeldKeys();
 
         PointD lastPoint = start;
         bool leftDown = false;
@@ -439,6 +444,7 @@ public sealed class WindowsInputInjector : IInputInjector
     {
         if (string.IsNullOrEmpty(text)) return;
         if (IsSecureInputActive()) return;
+        LetGoOfHeldKeys();
 
         bool hasNewline = text.IndexOfAny(['\n', '\r']) >= 0;
         bool remapNewlines = hasNewline && IsForegroundChatContext();
@@ -456,10 +462,18 @@ public sealed class WindowsInputInjector : IInputInjector
         await TypeUnicodeTextAsync(text, remapNewlines, ct).ConfigureAwait(false);
     }
 
+    public async Task TypeByKeysAsync(string text, CancellationToken ct = default)
+    {
+        if (string.IsNullOrEmpty(text) || IsSecureInputActive()) return;
+        LetGoOfHeldKeys();
+        await TypeUnicodeTextAsync(text, remapNewlinesToShiftEnter: false, ct).ConfigureAwait(false);
+    }
+
     public async Task PasteReplacingSelectionAsync(string text, CancellationToken ct = default)
     {
         if (string.IsNullOrEmpty(text) || text.Contains('\0')) return;
         if (IsSecureInputActive()) return;
+        LetGoOfHeldKeys();
 
         bool hasNewline = text.IndexOfAny(['\n', '\r']) >= 0;
         bool remapNewlines = hasNewline && IsForegroundChatContext();
@@ -485,6 +499,7 @@ public sealed class WindowsInputInjector : IInputInjector
             return;
         }
 
+        LetGoOfHeldKeys();
         if (TryMapVirtualKey(token, out ushort vk, out bool extended))
         {
             SendVirtualKey(vk, extended, keyUp: false);
@@ -535,6 +550,7 @@ public sealed class WindowsInputInjector : IInputInjector
             }
         }
 
+        LetGoOfHeldKeys();
         foreach (var (vk, ext) in mods)
         {
             SendVirtualKey(vk, ext, keyUp: false);
@@ -583,6 +599,12 @@ public sealed class WindowsInputInjector : IInputInjector
             SendVirtualKey(vk, extended: true, keyUp: true);
             if (i < count - 1) Thread.Sleep(18);
         }
+    }
+
+    /// <summary>A Ctrl or Windows key that is still down would turn typed letters into shortcuts and clicks into other clicks.</summary>
+    private void LetGoOfHeldKeys()
+    {
+        if (AllModifierVks.Any(vk => Win32.IsKeyDown(vk))) ReleaseAllModifiers();
     }
 
     public void ReleaseAllModifiers()
@@ -654,6 +676,8 @@ public sealed class WindowsInputInjector : IInputInjector
                 uint msg = unchecked((uint)wParam.ToInt64());
                 if (msg == Win32.WM_MOUSEMOVE)
                 {
+                    // Nothing to do while Benson leaves the mouse alone, which is nearly always.
+                    if (!_isAgentActing) return Win32.CallNextHookEx(IntPtr.Zero, nCode, wParam, lParam);
                     bool acting;
                     PointD? synthPt;
                     long synthAt;
@@ -682,13 +706,14 @@ public sealed class WindowsInputInjector : IInputInjector
                         }
                     }
                 }
-                else if (msg == Win32.WM_LBUTTONDOWN)
+                else if (msg is Win32.WM_LBUTTONDOWN or Win32.WM_RBUTTONDOWN or Win32.WM_MBUTTONDOWN or Win32.WM_XBUTTONDOWN)
                 {
                     var info = Marshal.PtrToStructure<Win32.MSLLHOOKSTRUCT>(lParam);
                     if (info.dwExtraInfo != SyntheticExtraInfo)
                     {
+                        Volatile.Write(ref _lastHumanInputAt, Environment.TickCount64);
                         var pt = new PointD(info.pt.X, info.pt.Y);
-                        var handler = UserClickObserved;
+                        var handler = msg == Win32.WM_LBUTTONDOWN ? UserClickObserved : null;
                         if (handler is not null)
                         {
                             ThreadPool.UnsafeQueueUserWorkItem(_ =>
@@ -723,6 +748,7 @@ public sealed class WindowsInputInjector : IInputInjector
                     var info = Marshal.PtrToStructure<Win32.KBDLLHOOKSTRUCT>(lParam);
                     if (info.dwExtraInfo != SyntheticExtraInfo)
                     {
+                        if (isDown) Volatile.Write(ref _lastHumanInputAt, Environment.TickCount64);
                         ushort vk = (ushort)info.vkCode;
                         bool altDown = (info.flags & Win32.LLKHF_ALTDOWN) != 0 || Win32.IsKeyDown(Win32.VK_LMENU) || Win32.IsKeyDown(Win32.VK_RMENU);
                         bool ctrlDown = Win32.IsKeyDown(Win32.VK_LCONTROL) || Win32.IsKeyDown(Win32.VK_RCONTROL);
@@ -874,13 +900,15 @@ public sealed class WindowsInputInjector : IInputInjector
         uint downFlag = rightClick ? Win32.MOUSEEVENTF_RIGHTDOWN : Win32.MOUSEEVENTF_LEFTDOWN;
         uint upFlag = rightClick ? Win32.MOUSEEVENTF_RIGHTUP : Win32.MOUSEEVENTF_LEFTUP;
         int clicks = doubleClick ? 2 : 1;
+        LetGoOfHeldKeys();
 
         for (int i = 0; i < clicks; i++)
         {
             ct.ThrowIfCancellationRequested();
             RecordSyntheticPoint(point);
             SendMouseButton(point, downFlag);
-            await Task.Delay(28, ct).ConfigureAwait(false);
+            // Not stopped in between: the button would stay down.
+            await Task.Delay(28, CancellationToken.None).ConfigureAwait(false);
             SendMouseButton(point, upFlag);
             if (i < clicks - 1) await Task.Delay(24, ct).ConfigureAwait(false);
         }

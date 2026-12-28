@@ -38,7 +38,7 @@ The Windows app is a native .NET port in [`windows/`](../windows/). Its [README]
 
 ### Linux
 
-Needs a 64-bit x86 or ARM PC with Ubuntu 22.04 or later, Debian 12, Fedora 40 or later, or a similar distribution. An **X11 session** (KDE Plasma X11, Xfce, Cinnamon, MATE and others, or GNOME on Xorg where your system still has it) gets everything. **Wayland** (GNOME, KDE Plasma) is experimental: Benson sees the screen and clicks and types through the desktop's screen-sharing portal, but cannot stop when you press Esc twice or move the mouse.
+Needs a 64-bit x86 or ARM PC with Ubuntu 22.04 or later, Debian 12, Fedora 40 or later, or a similar distribution. An **X11 session** (Xfce, Cinnamon, MATE and others, or KDE Plasma and GNOME where your system still has it) gets everything. **Wayland** (GNOME, KDE Plasma) is experimental: Benson sees the screen and clicks and types through the desktop's screen-sharing portal, but cannot stop when you press Esc twice or move the mouse.
 
 1. **Download** `Benson-…-linux-x64.tar.gz` from [Releases](https://github.com/kenveroworks/benson/releases/latest) (`linux-arm64` on an ARM PC).
 2. **Unpack and install** for your user, no root needed:
@@ -130,7 +130,7 @@ On the Mac, your last 200 requests and Benson's answers are kept in a file on yo
 
 API keys are stored only in the macOS Keychain, Windows Credential Manager or the Linux desktop keyring (Secret Service: GNOME Keyring or KWallet).
 
-Password managers, apps you block, and browser tabs on bank, payment and password manager sites are left out of what Benson sees. Two gaps remain until the next version:
+Password managers and apps you block are left out of what Benson sees, and so is the browser in front while its tab is on a bank, payment or password manager site. Two gaps remain until the next version:
 
 - **Linux with Wayland:** Benson cannot tell where windows are, so one of these can be in a screenshot while it is visible on the screen, and password fields can be missed. Close or minimize them first, or use an X11 session.
 - **Another AI using Benson on a Mac** (Claude Code, Codex and others, through the MCP server): password managers and blocked apps are left out, but tabs on bank, payment and password manager sites are not. Close them first.

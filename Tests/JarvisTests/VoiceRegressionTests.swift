@@ -41,7 +41,7 @@ final class VoiceRegressionTests: XCTestCase {
         XCTAssertEqual(report.lostRemainderIDs, [], "Words after an early cut must still reach Benson")
         XCTAssertEqual(report.endpointByKind["instant"]?.delayP50Ms, 300)
         XCTAssertEqual(report.endpointByKind["complete"]?.delayP50Ms, 460)
-        XCTAssertEqual(report.endpointByKind["thinkingPause"]?.earlyCuts, 0)
+        XCTAssertEqual(report.endpointByKind["thinkingPause"]?.earlyCuts, 0, "What follows a pause joins the command")
     }
 
     func testCorpusIsWellFormed() throws {
@@ -76,7 +76,7 @@ final class VoiceRegressionTests: XCTestCase {
         eager.endpoint.earlybird.fourPlusWordsMs = 300
         eager.endpoint.earlybird.threeWordsMs = 300
         eager.endpoint.earlybird.shortMs = 300
-        let eagerReport = VoiceRegressionHarness.run(corpus, lexicon: VoiceLexicon.Resolved(eager, preferredLanguages: ["en-US"]))
+        let eagerReport = VoiceRegressionHarness.run(corpus, lexicon: VoiceLexicon.Resolved(eager, preferredLanguages: ["en-US"]), joinsWithinMs: 0)
         XCTAssertGreaterThan(eagerReport.endpointByKind["midPause"]?.earlyCuts ?? 0, 1)
         XCTAssertFalse(VoiceRegressionHarness.violations(of: eagerReport).isEmpty)
 
@@ -95,10 +95,8 @@ final class VoiceRegressionTests: XCTestCase {
         XCTAssertFalse(naiveReport.falseWakeIDs.isEmpty)
         XCTAssertTrue(VoiceRegressionHarness.violations(of: naiveReport).contains { $0.contains("false wakes") })
 
-        // 4. Dropping the function words that mark an unfinished sentence: thinking pauses get cut.
-        var deaf = VoiceLexicon.builtIn
-        deaf.endpoint.trailingContinuationMs = 400
-        let deafReport = VoiceRegressionHarness.run(corpus, lexicon: VoiceLexicon.Resolved(deaf, preferredLanguages: ["en-US"]))
+        // 4. Without joining what follows to the command: thinking pauses get cut.
+        let deafReport = VoiceRegressionHarness.run(corpus, joinsWithinMs: 0)
         XCTAssertGreaterThan(deafReport.endpointByKind["thinkingPause"]?.earlyCuts ?? 0, 0)
         XCTAssertFalse(VoiceRegressionHarness.violations(of: deafReport).isEmpty)
     }
@@ -137,23 +135,19 @@ final class VoiceRegressionTests: XCTestCase {
         XCTAssertNil(held.remainderKept)
         XCTAssertEqual(held.finalDelayMs, 460)
 
-        // A long pause after a content word does end it, and the rest is still delivered.
+        // A long pause does end it. What comes soon after joins the command, what comes later is still delivered.
+        let joined = VoiceRegressionHarness.replayEndpoint(
+            utterance("send a message to sarah saying I am late", gaps: [4: 1000]), usingEarlybird: true, lexicon: english
+        )
+        XCTAssertNil(joined.cutAfterWord)
         let cut = VoiceRegressionHarness.replayEndpoint(
-            utterance("send a message to sarah saying I am late", gaps: [4: 1000]),
+            utterance("send a message to sarah saying I am late", gaps: [4: 2_400]),
             usingEarlybird: true,
             lexicon: english
         )
         XCTAssertEqual(cut.cutAfterWord, 4)
         XCTAssertFalse(cut.cutPrefixWasInstant)
         XCTAssertEqual(cut.remainderKept, true)
-
-        // A long pause after "to" is a thinking pause and is waited out.
-        let thinking = VoiceRegressionHarness.replayEndpoint(
-            utterance("send a message to sarah saying I am late", gaps: [3: 1100]),
-            usingEarlybird: true,
-            lexicon: english
-        )
-        XCTAssertNil(thinking.cutAfterWord)
     }
 
     /// The rest of a sentence that was cut at a pause is the same person still talking.

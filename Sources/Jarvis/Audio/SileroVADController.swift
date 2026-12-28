@@ -14,6 +14,10 @@ import os
 public final class SileroVADController: @unchecked Sendable {
     public static let shared = SileroVADController()
 
+    /// One verdict per block of 4,096 samples at 16 kHz.
+    public static let blockSeconds = 0.256
+    public static let speechThreshold: Float = 0.32
+
     public struct Snapshot: Sendable, Equatable {
         public let isReady: Bool
         public let isVoiceActive: Bool
@@ -403,7 +407,7 @@ private actor SileroVADWorker {
     private var streamState: VadStreamState = .initial()
     private var consumerTask: Task<Void, Never>?
 
-    private let vadConfig = VadConfig(defaultThreshold: 0.32, debugMode: false, computeUnits: .cpuOnly)
+    private let vadConfig = VadConfig(defaultThreshold: SileroVADController.speechThreshold, debugMode: false, computeUnits: .cpuOnly)
     private let segConfig = VadSegmentationConfig(
         minSpeechDuration: 0.08,
         minSilenceDuration: 0.0, // WakeAndSTTManager owns endpoint silence timing; avoid stacking 768–1,024 ms of Silero hangover.

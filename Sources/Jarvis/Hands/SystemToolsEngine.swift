@@ -1123,7 +1123,9 @@ public actor SystemToolsEngine {
     public func listBrowserTabs(allowAppleScript: Bool = true, cdpPort: Int? = nil) async -> ToolExecResult {
         let browser = Self.preferredBrowserName()
         guard let tabs = await tabsNow(browser: browser, allowAppleScript: allowAppleScript, cdpPort: cdpPort, again: true) else {
-            return Self.tabsUnread(browser)
+            // Its windows can be on another desktop. A list alone does not take the user there, going to a tab does.
+            let isOpen = Self.isBrowserRunning(named: browser)
+            return ToolExecResult(ok: false, output: Self.tabsUnread(browser).output + (isOpen ? " `switch_tab` with words of its title still goes to one." : ""))
         }
         listedTabs = tabs
         guard !tabs.isEmpty else { return ToolExecResult(ok: true, output: "No open tabs in \(browser).") }

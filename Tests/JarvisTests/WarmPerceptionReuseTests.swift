@@ -56,4 +56,11 @@ final class WarmPerceptionReuseTests: XCTestCase {
         ))
         XCTAssertTrue(JarvisOrchestrator.retinaCentersMatch(CGPoint(x: 10, y: 10), CGPoint(x: 15, y: 14)))
     }
+
+    /// A look that lists less than the next one makes what it left out look new, and the model is asked again.
+    func testALookWhileTheUserSpeaksListsAsMuchAsAnyOther() {
+        XCTAssertEqual(JarvisOrchestrator.lookLimit(), ControlList.lines)
+        XCTAssertGreaterThanOrEqual(JarvisOrchestrator.lookLimit(), AccessibilityEngine.namesRestFrom, "with the names of the rest")
+        XCTAssertEqual(JarvisOrchestrator.lookLimit(isAnswer: true), QuickAnswerPolicy.accessibilityElements)
+    }
 }

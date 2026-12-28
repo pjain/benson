@@ -430,6 +430,31 @@ final class ScreenWatchTests: XCTestCase {
         XCTAssertEqual(ms, 0)
     }
 
+    /// As with the tabs of a page: what was pressed is out of view, and the page answers at once.
+    func testAnAnswerAtOnceIsSeenAfterScrollingToTheControl() async {
+        func scrollsAndPresses(_ answers: Bool) async -> (rest: RestOutcome, ms: Int) {
+            app = ScriptedApp()
+            app.hasPage = true
+            app.set((1...6).map { App.button("Row \($0)", 10, $0 * 40) } + [App.button("Form", 10, -300)])
+            let w = app.watch(), form = node(w, "Form")!
+            _ = await w.waitUntilReady {
+                self.app.set((1...6).map { App.button("Row \($0)", 10, $0 * 40 + 340) } + [App.button("Form", 10, 40)])
+                self.app.scrolledAt = self.app.nowMs + 1
+                return .ready(form)
+            }
+            w.beforeInput(.change, pressed: node(w, "Form"), byPress: true)
+            if answers { app.set([App.button("Form", 10, 40), App.field("First name", 10, 100), App.field("Last name", 10, 140), App.button("Send", 10, 180)]) }
+            w.afterInput()
+            let start = app.nowMs, rest = await w.settle()
+            return (rest, app.nowMs - start)
+        }
+        let answered = await scrollsAndPresses(true), nothing = await scrollsAndPresses(false)
+        XCTAssertEqual(answered.rest.end, .still)
+        XCTAssertLessThan(answered.ms, 300)
+        XCTAssertEqual(nothing.rest.end, .nothingChanged, "scrolling alone is no answer")
+        XCTAssertGreaterThanOrEqual(nothing.ms, RestWatch.noChangeMs)
+    }
+
     func testWhatOnlyTheEyeCanSeeCountsOnceItIsAtRest() async {
         let w = app.watch()
         press(w)
@@ -521,6 +546,87 @@ final class ScreenWatchTests: XCTestCase {
         app.in(20) { self.app.change("Option 3", value: "on") }
         let ms = await took { await w.settle() }
         XCTAssertLessThan(ms, 300)
+    }
+
+    func testAMenuIsMoreThanWasThereAndAnotherPageIsNot() async {
+        app.add(App.button("Open menu", 10, 60), App.button("Search", 10, 90))
+        let w = app.watch()
+        press(w, "Open menu")
+        app.in(60) {
+            self.app.remove("Open menu")
+            self.app.add(App.button("Close menu", 10, 60), App.button("Rename", 10, 120), App.button("Delete", 10, 150))
+        }
+        _ = await w.settle()
+        XCTAssertTrue(w.broughtMore)
+        press(w, "Rename")
+        app.in(60) { self.app.remove("Rename"); self.app.remove("Delete") }
+        _ = await w.settle()
+        XCTAssertFalse(w.broughtMore, "it has closed")
+        press(w, "Search")
+        app.in(60) { self.app.set((0..<5).map { App.button("Result \($0)", 100, 100 + $0 * 40) }) }
+        _ = await w.settle()
+        XCTAssertFalse(w.broughtMore, "another page")
+        press(w, "Result 1")
+        app.in(60) { self.app.title = "Result 1"; self.app.add(App.button("Back", 10, 10)) }
+        _ = await w.settle()
+        XCTAssertFalse(w.broughtMore, "another window")
+    }
+
+    /// Straight from one open menu to the next one. The first closes with all it held, and the page is there as before.
+    func testTheNextMenuTakesThePlaceOfTheOneBeforeIt() async {
+        let first = ["Save", "Print", "Share", "Export"], second = ["Undo", "Copy", "Paste"]
+        for looksBetween in [false, true] {
+            app.set(App.button("File", 10, 60), App.button("Edit", 100, 60), App.button("Search", 10, 700), App.button("Help", 100, 700))
+            let w = app.watch()
+            press(w, "File")
+            app.in(60) { for (i, name) in first.enumerated() { self.app.add(App.button(name, 10, 90 + i * 30)) } }
+            _ = await w.settle()
+            XCTAssertTrue(w.broughtMore)
+            if looksBetween { w.show(app.snapshot(), limit: 120) }
+            press(w, "Edit")
+            app.in(60) {
+                for name in first { self.app.remove(name) }
+                for (i, name) in second.enumerated() { self.app.add(App.button(name, 100, 90 + i * 30)) }
+            }
+            _ = await w.settle()
+            XCTAssertTrue(w.broughtMore, "looks between: \(looksBetween)")
+            if looksBetween { w.show(app.snapshot(), limit: 120) }
+            press(w, "Copy")
+            app.in(60) { self.app.set((0..<5).map { App.button("Result \($0)", 100, 100 + $0 * 40) }) }
+            _ = await w.settle()
+            XCTAssertFalse(w.broughtMore, "another page, looks between: \(looksBetween)")
+        }
+    }
+
+    /// A day chosen in a calendar closes it, and what comes then does not need the pointer.
+    func testWhatWasChosenInAMenuIsNoOtherMenu() async {
+        app.set(App.button("Date", 10, 60), App.button("Search", 10, 700), App.button("Help", 100, 700))
+        let w = app.watch()
+        press(w, "Date")
+        app.in(60) { for day in 1...5 { self.app.add(App.button("\(day) June", 10, 90 + day * 30)) } }
+        _ = await w.settle()
+        XCTAssertTrue(w.broughtMore)
+        w.show(app.snapshot(), limit: 120)
+        press(w, "3 June")
+        app.in(60) {
+            for day in 1...5 { self.app.remove("\(day) June") }
+            self.app.add(App.button("Clear the date", 200, 60))
+        }
+        _ = await w.settle()
+        XCTAssertFalse(w.broughtMore)
+    }
+
+    func testWhatAnUnfinishedReadingLeavesOutIsNotTakenForGone() async {
+        app.set((0..<6).map { App.button("Row \($0)", 10, 60 + $0 * 40) })
+        let w = app.watch()
+        press(w, "Row 0")
+        app.in(60) {
+            for row in 2..<6 { self.app.remove("Row \(row)") }
+            self.app.add(App.button("Rename", 200, 60), App.button("Delete", 200, 90))
+            self.app.isPartial = true
+        }
+        _ = await w.settle()
+        XCTAssertTrue(w.broughtMore)
     }
 
     func testAMenuThatClosesIsHalfAnAnswer() async {
@@ -867,6 +973,30 @@ final class ScreenWatchTests: XCTestCase {
         XCTAssertTrue(told.contains("appeared: 'Later'") && told.contains("gone: 'New'"), told)
     }
 
+    func testWhatASlowAppSaysNothingOfIsNotCalledGone() {
+        app.add(App.button("Send", 10, 140))
+        let w = app.watch()
+        app.remove("New")
+        app.add(App.button("Later", 300, 300))
+        app.isPartial = true
+        XCTAssertEqual(w.receipt(app.snapshot()), ScreenReceipt.heading + "appeared: 'Later'")
+        XCTAssertTrue(app.snapshot().compactPromptSummary().contains(DesktopContextSnapshot.unfinishedLine))
+        app.isPartial = false
+        XCTAssertTrue(w.receipt(app.snapshot()).contains("gone: 'New'"))
+        XCTAssertFalse(app.snapshot().compactPromptSummary().contains(DesktopContextSnapshot.unfinishedLine))
+        app.set()
+        XCTAssertFalse(w.receipt(app.snapshot()).contains("gone"), "an app that does not answer at all")
+    }
+
+    func testATitleThatIsAllThatChangedIsTold() {
+        app.title = "\u{25CF} Notes"
+        let w = app.watch()
+        app.title = "Notes"
+        XCTAssertEqual(w.receipt(app.snapshot()), ScreenReceipt.heading + "only the window's title: it was \"\u{25CF} Notes\" and is \"Notes\" now")
+        app.add(App.button("Later", 300, 300))
+        XCTAssertEqual(w.receipt(app.snapshot()), ScreenReceipt.heading + "appeared: 'Later'", "the window line in the list says the rest")
+    }
+
     func testTheReceiptNamesWhatChangedInAFewWords() {
         app.add(App.box("Wrap lines", 10, 100), App.button("Send", 10, 140, enabled: false))
         let w = app.watch()
@@ -877,5 +1007,14 @@ final class ScreenWatchTests: XCTestCase {
         let told = w.receipt(app.snapshot())
         XCTAssertTrue(told.contains("'Line 5' and 2 more"), told)
         XCTAssertTrue(told.contains("changed: 'Wrap lines' is now on, 'Send' is now available"), told)
+    }
+
+    func testWhatWasNotReadForAnAnswerIsNotCalledNew() {
+        let w = app.watch(), few = JarvisOrchestrator.lookLimit(isAnswer: true)
+        w.show(app.snapshot().listing(atMost: 1), limit: few)
+        XCTAssertEqual(w.receipt(app.snapshot()), ScreenReceipt.heading + "nothing yet", "'Open' was there all the time")
+        w.show(app.snapshot(), limit: JarvisOrchestrator.lookLimit())
+        app.add(App.button("Later", 300, 300))
+        XCTAssertEqual(w.receipt(app.snapshot()), ScreenReceipt.heading + "appeared: 'Later'")
     }
 }

@@ -168,6 +168,15 @@ final class FindingAndTypingTests: XCTestCase {
         XCTAssertTrue(TargetResolver.isInteractive(role: "Row"))
     }
 
+    func testWhatAnAppHasNoKindForIsListedWhenItHasANameAndCanBeSelected() {
+        func isPicked(_ role: String, _ name: String, _ isSelected: Bool?) -> Bool { AccessibilityEngine.isPicked(role: role, name: name, isSelected: isSelected) }
+        XCTAssertTrue(isPicked("AXUnknown", "Second", false), "a slide beside the one that is open")
+        XCTAssertTrue(isPicked("AXUnknown", "Second", true))
+        XCTAssertFalse(isPicked("AXUnknown", "Second", nil), "the app does not say that it can be selected")
+        XCTAssertFalse(isPicked("AXUnknown", " ", false))
+        for role in ["AXImage", "AXHeading", "AXGroup", "AXScrollBar", "AXWindow"] { XCTAssertFalse(isPicked(role, "beach.jpg", false), "\(role): Finder and web pages say this of most things") }
+    }
+
     // MARK: Windows
 
     func testAWindowIsNamedByItsTitle() {

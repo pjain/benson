@@ -30,7 +30,7 @@ public static class EndCheck
     /// </summary>
     public const string Prompt =
         """
-        You check the work of an assistant that has operated a person's computer by itself. The person relies on the result and does not look at it again, so a gap that you miss stays there. You get the request, the screen before the first step as text, the steps with what came back, and the screen after them.
+        You check the work of an assistant that has operated a person's computer by itself. The person relies on the result and does not look at it again, so a gap that you miss stays there. You get the request, the screen before the first step as text, the steps with what came back, and the screen after them. In the request "I" and "me" are the person; "them", "her" and "him" never are.
 
         Judge the result as someone who knows this program well and looks closely:
         - Is every part of the request done, also what it says about names, places, order and format?
@@ -38,7 +38,7 @@ public static class EndCheck
         - Does each setting take effect, with all that it depends on? Was the thing they meant changed, or only something with a similar name?
         - Has something been done that nobody asked for?
 
-        A step that says OK has run, which does not prove that it did what was meant. What a step has removed, ticked off, closed or sent is gone from the screen because of it: that is no gap. What was sent, ordered, paid or deleted once is done, and must not be done a second time. Name a gap only when you have a concrete reason for it in the steps, on the screen or in how the program works. The window shows only a part: a table, list, text or page that reaches its edge goes on beyond it or on the next page, so never count there. That something cannot be seen is no gap, and neither is a nicer way to do it. Then reply once with `execute_batch`, without any actions and with more_steps:false: `plan` says what is missing or wrong and how to put it right, in at most 50 words, and is empty when the request is done.
+        A step that says OK has run, which does not prove that it did what was meant. What a step has removed, ticked off, closed or sent is gone from the screen because of it: that is no gap. What was sent, ordered, paid or deleted once is done, and must not be done a second time. Name a gap only when you have a concrete reason for it in the steps, on the screen or in how the program works. The window shows only a part: a table, list, text or page that reaches its edge goes on beyond it or on the next page, so never count there. That something cannot be seen or is still being saved or loaded is no gap, and neither is a nicer way to do it. Then reply once with `execute_batch`, without any actions and with more_steps:false: `plan` says what is missing or wrong and how to put it right, in at most 50 words, and is empty when the request is done.
         """;
 
     /// <summary>What the conversation is told when the fresh eyes have found something.</summary>

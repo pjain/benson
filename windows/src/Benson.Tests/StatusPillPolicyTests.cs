@@ -1,5 +1,6 @@
 using Benson.Core.Brain;
 using Benson.Core.Models;
+using Benson.Core.Security;
 using Benson.Core.State;
 using NUnit.Framework;
 
@@ -16,6 +17,10 @@ public sealed class StatusPillPolicyTests
             StatusPillPolicy.ResolvedStatusTitle(
                 JarvisPhase.Acting, "Opening", false, null, false, null, liveStatusTarget: "YouTube"),
             Is.EqualTo("Opening YouTube"));
+        Assert.That(
+            StatusPillPolicy.ResolvedStatusTitle(
+                JarvisPhase.Acting, "Clicking", false, null, false, null, liveStatusTarget: "YouTube"),
+            Is.EqualTo("Clicking"));
 
         // Arbitrary transcript text is never echoed in the pill.
         Assert.That(
@@ -43,6 +48,40 @@ public sealed class StatusPillPolicyTests
             StatusPillPolicy.ResolvedStatusTitle(
                 JarvisPhase.Sleeping, "", false, null, false, null, errorLabel: "API key rejected"),
             Is.EqualTo("API key rejected"));
+    }
+
+    /// <summary>The name the command gave goes with the first "Opening", and with nothing after it.</summary>
+    [Test]
+    public void OpeningSaysWhat_Once()
+    {
+        using var folder = new NameCheckTests.TempFolder();
+        var state = folder.NewState(new InMemorySecretStore());
+        string Title() => StatusPillPolicy.ResolvedStatusTitle(state.Phase, state.LiveStatusText, false, null, false, null, state.LiveStatusTarget);
+
+        state.NoteStatusTarget("open YouTube");
+        state.Phase = JarvisPhase.Thinking;
+        state.LiveStatusText = "Thinking";
+        Assert.That(state.LiveStatusTarget, Is.Empty);
+        state.Phase = JarvisPhase.Acting;
+        state.LiveStatusText = "Opening";
+        Assert.That(Title(), Is.EqualTo("Opening YouTube"));
+        state.LiveStatusText = "Clicking";
+        Assert.That(Title(), Is.EqualTo("Clicking"));
+        state.LiveStatusText = "Opening";
+        Assert.That(Title(), Is.EqualTo("Opening"));
+
+        state.NoteStatusTarget("open Slack");
+        state.LiveStatusText = "Clicking";
+        state.LiveStatusText = "Opening";
+        Assert.That(Title(), Is.EqualTo("Opening Slack"));
+        state.Phase = JarvisPhase.Sleeping;
+        Assert.That(state.LiveStatusTarget, Is.Empty);
+
+        state.NoteStatusTarget("open my secret project");
+        state.Phase = JarvisPhase.Acting;
+        state.LiveStatusText = "Clicking";
+        state.LiveStatusText = "Opening";
+        Assert.That(Title(), Is.EqualTo("Opening"), "only names from Benson's own table");
     }
 
     [Test]
@@ -127,6 +166,46 @@ public sealed class StatusPillPolicyTests
             StatusPillPolicy.ShowsOpenMicIndicator(
                 JarvisPhase.Sleeping, isSessionAwake: true, isListeningEnabled: true, isPausedForLock: true, hasOtherPillContent: false),
             Is.False);
+    }
+
+    [TestCase(true, true, false, UnifiedBarDisplayMode.Ready)]
+    [TestCase(true, true, true, UnifiedBarDisplayMode.ReadyOpenMic)]
+    [TestCase(false, true, false, UnifiedBarDisplayMode.Hidden)]
+    [TestCase(false, true, true, UnifiedBarDisplayMode.ReadyOpenMic)]
+    [TestCase(true, false, false, UnifiedBarDisplayMode.Hidden)]
+    [TestCase(true, false, true, UnifiedBarDisplayMode.Hidden)]
+    public void OffIsOff_TheIdleBarGoesToo(bool always, bool listening, bool awake, UnifiedBarDisplayMode expected) =>
+        Assert.That(IdleBar(always, listening, awake), Is.EqualTo(expected));
+
+    /// <summary>Off, you can still type or hold the talk key, and then the bar is there.</summary>
+    [Test]
+    public void WhileOffTheBarStillShowsWhatGoesOn()
+    {
+        Assert.That(IdleBar(listening: false, phase: JarvisPhase.Thinking), Is.EqualTo(UnifiedBarDisplayMode.Working));
+        Assert.That(IdleBar(listening: false, typing: true), Is.EqualTo(UnifiedBarDisplayMode.Typing));
+        Assert.That(IdleBar(listening: false, error: "Offline"), Is.EqualTo(UnifiedBarDisplayMode.Working));
+    }
+
+    private static UnifiedBarDisplayMode IdleBar(
+        bool always = true, bool listening = true, bool awake = false, JarvisPhase phase = JarvisPhase.Sleeping, bool typing = false, string? error = null,
+        bool muted = false, string? note = null) =>
+        StatusPillPolicy.ResolveUnifiedBarMode(
+            phase: phase, isTypingMode: typing, hasRunningTask: false, alwaysShowCommandBar: always, isSessionAwake: awake, isListeningEnabled: listening,
+            isPausedForLock: false, hasPendingConfirmation: false, isScreenRecording: false, recordingCountdown: null, canUndoLastTask: false,
+            errorPillLabel: error, pausedByUserTakeover: false, isGuideActive: false, isMuted: muted, note: note);
+
+    [Test]
+    public void MutedTheBarStays_AndOffSaysSoFirst()
+    {
+        Assert.That(IdleBar(listening: false, note: "Off"), Is.EqualTo(UnifiedBarDisplayMode.Ready), "it goes after it has said so");
+        Assert.That(IdleBar(always: false, awake: true, muted: true), Is.EqualTo(UnifiedBarDisplayMode.Ready));
+        Assert.That(IdleBar(awake: true, muted: true), Is.EqualTo(UnifiedBarDisplayMode.Ready), "the microphone is not open");
+        Assert.That(IdleBar(muted: true, phase: JarvisPhase.Acting), Is.EqualTo(UnifiedBarDisplayMode.Working));
+
+        Assert.That(StatusPillPolicy.ReadyText("Benson", isMuted: false, note: null), Is.EqualTo("Ask Benson\u2026"));
+        Assert.That(StatusPillPolicy.ReadyText("Nova", isMuted: true, note: null), Is.EqualTo("Muted. Click to type\u2026"));
+        Assert.That(StatusPillPolicy.ReadyText("Nova", isMuted: true, note: "Off"), Is.EqualTo("Off"));
+        Assert.That(StatusPillPolicy.MicrophoneHint(isOpenMic: false, isMuted: true, isListeningEnabled: true, isPausedForLock: false), Is.EqualTo("The microphone is muted. Click to turn it on."));
     }
 
     [Test]

@@ -11,7 +11,7 @@ namespace Benson.Core.Audio;
 /// and addressee logic the app runs, and evaluates both <c>voice-golden-vectors.json</c> and
 /// <c>voice-regression-corpus.json</c>.
 /// </summary>
-public static class VoiceRegressionHarness
+public static partial class VoiceRegressionHarness
 {
     public const string CorpusFileName = "voice-regression-corpus.json";
     public const string GoldenVectorsFileName = "voice-golden-vectors.json";
@@ -218,10 +218,19 @@ public static class VoiceRegressionHarness
         bool? RemainderKept,
         int FinalDelayMs);
 
+    /// <summary>Speech that goes on this soon after a commit joins the command.</summary>
+    public const int JoinsWithinMs = (int)(CommandJoining.WindowSeconds * 1000);
+
+    /// <summary>
+    /// Replays one utterance against the endpoint policy: after each word, would the pause that follows it have ended the
+    /// utterance? What follows within <paramref name="joinsWithinMs"/> joins the command, so nothing is cut there. Not after
+    /// an instant command, which has run by then.
+    /// </summary>
     public static EndpointOutcome ReplayEndpoint(
         Corpus.Utterance utterance,
         bool usingEarlybird,
         VoiceLexicon.Resolved lexicon,
+        int joinsWithinMs = JoinsWithinMs,
         double remainderDelaySeconds = 2.5)
     {
         var words = (utterance.Text ?? string.Empty).Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
@@ -239,9 +248,10 @@ public static class VoiceRegressionHarness
                 int target = VoiceEndpointPolicy.TargetSilenceMs(partial, context, lexicon);
                 if (gap < target) continue;
 
+                cutPrefixWasInstant = VoiceEndpointPolicy.IsCompleteInstantCommand(partial, lexicon);
+                if (!cutPrefixWasInstant && gap - target <= joinsWithinMs) continue;
                 cutAfter = idx;
                 var remainder = string.Join(' ', words[(idx + 1)..]);
-                cutPrefixWasInstant = VoiceEndpointPolicy.IsCompleteInstantCommand(partial, lexicon);
                 if (cutPrefixWasInstant)
                 {
                     remainderKept = !VoiceTurnPolicy.ShouldDropOpenMicCommand(
@@ -331,8 +341,9 @@ public static class VoiceRegressionHarness
         public int MaxWrongCommands { get; set; } = 0;
         public int MinSideConversationDropped { get; set; } = 12;
         public int MaxCommandsWronglyDropped { get; set; } = 0;
-        public IReadOnlyList<string> KindsWithNoEarlyCuts { get; set; } = ["complete", "deictic", "instant", "thinkingPause"];
-        public int MaxMidPauseEarlyCuts { get; set; } = 1;
+        public IReadOnlyList<string> KindsWithNoEarlyCuts { get; set; } = ["complete", "deictic", "instant"];
+        public int MaxThinkingPauseEarlyCuts { get; set; } = 0;
+        public int MaxMidPauseEarlyCuts { get; set; } = 0;
         public int MaxMidPauseInstantSplits { get; set; } = 2;
         public int MaxLostRemainders { get; set; } = 0;
         public Dictionary<string, int> MaxDelayP50Ms { get; set; } = new(StringComparer.Ordinal)
@@ -356,7 +367,8 @@ public static class VoiceRegressionHarness
     public static Report Run(
         Corpus corpus,
         bool usingEarlybird = true,
-        VoiceLexicon.Resolved? lexicon = null)
+        VoiceLexicon.Resolved? lexicon = null,
+        int joinsWithinMs = JoinsWithinMs)
     {
         ArgumentNullException.ThrowIfNull(corpus);
         var lex = lexicon ?? new VoiceLexicon.Resolved(VoiceLexicon.BuiltIn, ["en-US"]);
@@ -402,7 +414,7 @@ public static class VoiceRegressionHarness
         var lostIds = new List<string>();
         foreach (var utterance in corpus.Utterances)
         {
-            var outcome = ReplayEndpoint(utterance, usingEarlybird, lex);
+            var outcome = ReplayEndpoint(utterance, usingEarlybird, lex, joinsWithinMs);
             if (!byKind.TryGetValue(outcome.Kind, out var list))
             {
                 list = [];
@@ -471,6 +483,11 @@ public static class VoiceRegressionHarness
             {
                 problems.Add($"{kind} utterances cut early: {s.EarlyCuts + s.InstantSplits}");
             }
+        }
+        if (report.EndpointByKind.TryGetValue("thinkingPause", out var thinking) &&
+            (thinking.EarlyCuts > lim.MaxThinkingPauseEarlyCuts || thinking.InstantSplits > 0))
+        {
+            problems.Add($"thinkingPause utterances cut early: {thinking.EarlyCuts + thinking.InstantSplits} (limit {lim.MaxThinkingPauseEarlyCuts})");
         }
         if (report.EndpointByKind.TryGetValue("midPause", out var mid))
         {

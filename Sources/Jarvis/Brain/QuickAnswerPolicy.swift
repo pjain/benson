@@ -33,7 +33,7 @@ public enum QuickAnswerPolicy {
     public static func needsALook(_ op: String) -> Bool {
         switch op {
         case "click", "double_click", "right_click", "ocr_click", "press", "drag", "hover", "scroll",
-             "type_text", "replace_selection", "hotkey", "key", "ax_press", "ax_set_value", "ax_menu":
+             "type_text", "replace_selection", "hotkey", "key", "ax_press", "ax_set_value", "ax_menu", "watch_screen":
             return true
         default:
             return false

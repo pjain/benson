@@ -95,6 +95,20 @@ final class SecurityUpgradeTests: XCTestCase {
             XCTAssertEqual(risk?.hardBlocked, true, "Expected hard block for app \(appName)")
         }
 
+        // Neither is ever done. Only Benson's own window lets the task go on: the wrong app was in front.
+        for (name, bundle, isOwn) in [
+            ("Benson", "com.kenveroworks.benson", true), ("Benson", "", true), ("Jarvis", "com.jarvis.desktop.agent", true),
+            ("SecurityAgent", "com.apple.SecurityAgent", false), ("Benson", "com.apple.SecurityAgent", false),
+            ("Keychain Access", "com.apple.keychainaccess", false), ("Keychain Access", "", false)
+        ] {
+            for op in ["click", "type_text", "key", "press"] {
+                let risk = SafetyGate.evaluateRisk(for: makeStep(op: op), targetAppName: name, targetBundleID: bundle, excludedAppNames: [])
+                XCTAssertEqual(risk?.hardBlocked, true, "\(op) in \(name) \(bundle)")
+                XCTAssertEqual(risk?.isOwnWindow, isOwn, "\(op) in \(name) \(bundle)")
+                XCTAssertEqual(risk?.withTargetRect(.zero).isOwnWindow, isOwn)
+            }
+        }
+
         // open_app blocks built-in privacy apps and system security/self targets.
         for target in [
             "1Password",

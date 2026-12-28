@@ -32,8 +32,7 @@ struct ConfirmCopy: Equatable {
         if isMessage {
             let isPost = summary.lowercased().hasPrefix("post")
             // Where it goes. The usual reason says nothing the question does not.
-            let place = summary.range(of: " in ").map { String(summary[$0.upperBound...]) }
-                ?? summary.range(of: " to ").map { String(summary[$0.upperBound...]) } ?? ""
+            let place = [" in ", " to "].compactMap { summary.range(of: $0) }.min { $0.lowerBound < $1.lowerBound }.map { String(summary[$0.upperBound...]) } ?? ""
             detail = preview
             spoken = Self.messageQuestion
             isLight = !isSensitive
@@ -88,8 +87,8 @@ struct ConfirmCopy: Equatable {
             let words = lead + first
             return Question(text: words.prefix(1).uppercased() + words.dropFirst() + "?", said: first)
         }
-        if low == "run applescript action" { return doing("Let Benson do this on your Mac?") }
-        if low == "run browser script" { return doing("Let Benson work on this page?") }
+        if low == "run applescript action" { return doing("Let \(AssistantName.current) do this on your Mac?") }
+        if low == "run browser script" { return doing("Let \(AssistantName.current) work on this page?") }
         if low == "watch screen" { return Question(text: "Keep watching your screen?", showsDetail: true) }
         if low == "schedule a reminder" { return Question(text: "Set this reminder?", showsDetail: true) }
         if low == "search contacts" { return Question(text: "Search your contacts?") }
@@ -97,16 +96,16 @@ struct ConfirmCopy: Equatable {
         if hasPreview, low.hasPrefix("run "), !low.hasPrefix("run shortcut"), let colon = summary.firstIndex(of: ":") {
             // "Run Terminal input", "Run in python", or a command that no window shows.
             let place = summary[..<colon].dropFirst("run ".count)
-            if let app = place.range(of: " input").map({ place[..<$0.lowerBound] }) { return doing("Run what Benson types in \(app)?") }
-            if place.lowercased().hasPrefix("in ") { return Question(text: "Run what Benson types in \(place.dropFirst(3))?") }
-            return doing("Let Benson do this on your Mac?")
+            if let app = place.range(of: " input").map({ place[..<$0.lowerBound] }) { return doing("Run what \(AssistantName.current) types in \(app)?") }
+            if place.lowercased().hasPrefix("in ") { return Question(text: "Run what \(AssistantName.current) types in \(place.dropFirst(3))?") }
+            return doing("Let \(AssistantName.current) do this on your Mac?")
         }
         if hasPreview, let tail = rest("open "), let end = tail.range(of: " and run:") {
             return doing("Open \(tail[..<end.lowerBound]) and start something there?", before: "open \(tail[..<end.lowerBound]) and ")
         }
         if hasPreview, rest("schedule:") != nil { return Question(text: "Do this later, by itself?", showsDetail: true) }
         if hasPreview, let tail = rest("type into "), let colon = tail.firstIndex(of: ":") {
-            return Question(text: "Let Benson type into \(tail[..<colon])?")
+            return Question(text: "Let \(AssistantName.current) type into \(tail[..<colon])?")
         }
         if hasPreview, let tail = rest("send to "), let colon = tail.firstIndex(of: ":") {
             return Question(text: "Send this to \(tail[..<colon])?", showsDetail: true)
@@ -144,33 +143,99 @@ struct ConfirmCopy: Equatable {
     }
 
     /// The more serious a warning, the earlier it is matched.
-    private static let explanations: [(match: [String], text: String)] = [
+    private static var explanations: [(match: [String], text: String)] { [
         (["submits a form"], "This sends the form. You may not be able to take it back."),
         (["agrees to a dialog"], "That is what the window says. You may not be able to take it back."),
         (["url data exfiltration"], "This link may carry your information to another site."),
         (["encoded-looking subdomain"], "This link looks suspicious, and you didn’t ask for it."),
-        (["unrequested", "did not ask for"], "You didn’t ask for this site. It came up while Benson was reading a page."),
+        (["unrequested", "did not ask for"], "You didn’t ask for this site. It came up while \(AssistantName.current) was reading a page."),
         (["cookies/storage"], "It can read or send information from this page."),
-        (["private-network"], "This address may be on your own network. It came up while Benson was reading a page."),
+        (["private-network"], "This address may be on your own network. It came up while \(AssistantName.current) was reading a page."),
         (["after web", "web-tainted", "after viewing", "after reading web", "web or message content"],
-         "Benson was just reading a page or message, so it’s checking that this is really what you want."),
+         "\(AssistantName.current) was just reading a page or message, so it’s checking that this is really what you want."),
         (["irreversible delete"], "This can’t be undone."),
         (["to trash"], "You can still get it back from the Trash."),
         (["moving or renaming"], "This moves or renames a file on your computer."),
         (["apple shortcut"], "A shortcut can do anything it was built to do."),
-        (["mcp tool"], "This uses a tool outside Benson."),
-        (["run later by itself"], "Benson will run it later without asking again."),
-        (["follow-up command"], "When it sees what you described, Benson will act on it."),
+        (["mcp tool"], "This uses a tool outside \(AssistantName.current)."),
+        (["run later by itself"], "\(AssistantName.current) will run it later without asking again."),
+        (["follow-up command"], "When it sees what you described, \(AssistantName.current) will act on it."),
         (["ui action", "menu item"], "This might send, delete or pay for something."),
         (["data-exfiltrating"], "This could delete something, change your computer or send your information elsewhere."),
         (["destructive", "applescript"], "This could delete or change something on your computer."),
         (["metacharacters", "non-read-only", "buffered command"], "This could change something on your computer.")
-    ]
+    ] }
 
     private static func explanation(_ reason: String) -> String {
         let low = reason.lowercased()
         return explanations.first { $0.match.contains(where: low.contains) }?.text
             ?? reason.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+}
+
+/// Small bars that move with the voice: whoever sees them move knows that Benson hears them.
+struct VoiceWave: View {
+    @ObservedObject private var meter = VoiceMeterState.shared
+    @Environment(\.accessibilityReduceMotion) private var isStill
+
+    static let height: CGFloat = 14
+    /// How far each bar is behind the voice, and how much of it it shows: the middle one moves first and most.
+    private static let bars: [(behind: Int, share: CGFloat)] = [(2, 0.55), (1, 0.8), (0, 1), (1, 0.75), (2, 0.5)]
+
+    var body: some View {
+        HStack(spacing: 2) {
+            ForEach(Self.bars.indices, id: \.self) { index in
+                Capsule()
+                    .fill(Color(red: 0.23, green: 0.61, blue: 1.0).opacity(meter.level > 0 ? 1 : 0.6))
+                    .frame(width: 2.4, height: Self.barHeight(Self.bars[index].share, level: isStill ? 0 : meter.recent[Self.bars[index].behind]))
+            }
+        }
+        .frame(height: Self.height)
+        .animation(isStill ? nil : .easeOut(duration: 0.1), value: meter.level)
+        .accessibilityHidden(true)
+    }
+
+    /// Speech at a desk is a quiet signal, so its square root is drawn.
+    static func barHeight(_ share: CGFloat, level: Float) -> CGFloat {
+        3 + (height - 3) * min(1, CGFloat(level).squareRoot() * 1.35) * share
+    }
+}
+
+/// The line on a card that shows it is listening: the wave, and beside it what was said so far. While nobody speaks it
+/// says something else. It is one line high either way, so the card never moves under the words.
+private struct HeardLine: View {
+    let otherwise: String
+    var size: CGFloat = 12
+    @ObservedObject private var caption = LiveCaptionState.shared
+
+    var body: some View {
+        HStack(spacing: 7) {
+            VoiceWave()
+            if caption.hasText {
+                Self.words(caption.confirmedText, caption.uncertainText, size: size)
+            } else if !otherwise.isEmpty {
+                Self.quiet(otherwise, size: size)
+            }
+        }
+    }
+
+    static func quiet(_ text: String, size: CGFloat) -> some View {
+        Text(text)
+            .font(.system(size: size))
+            .foregroundStyle(.white.opacity(0.55))
+            .lineLimit(1)
+            .truncationMode(.middle)
+    }
+
+    /// The newest words are the ones to see.
+    private static func words(_ sure: String, _ unsure: String, size: CGFloat) -> some View {
+        (Text(sure).foregroundStyle(.white.opacity(0.92))
+            + Text(sure.isEmpty || unsure.isEmpty ? "" : " ")
+            + Text(unsure).foregroundStyle(.white.opacity(0.5)))
+            .font(.system(size: size, weight: .medium))
+            .lineLimit(1)
+            .truncationMode(.head)
+            .accessibilityLabel("Hearing: \(sure) \(unsure)")
     }
 }
 
@@ -189,6 +254,7 @@ struct ConfirmCard: View {
     let copy: ConfirmCopy
     /// False for the first moment, so a click meant for something else cannot approve it.
     let isReady: Bool
+    /// The microphone is on, so an answer can be said. Then the card shows that it is heard, too.
     let canSay: Bool
     var answer: QuestionAnswer = .none
     /// Benson's answer to what the user asked about the card.
@@ -199,9 +265,10 @@ struct ConfirmCard: View {
     let onAlwaysAllow: (() -> Void)?
 
     /// Benson's blue, a step deeper than the icon so white text on it is easy to read.
-    private static let blue = Color(red: 0.04, green: 0.43, blue: 0.93)
+    static let blue = Color(red: 0.04, green: 0.43, blue: 0.93)
     static let green = Color(red: 0.13, green: 0.70, blue: 0.36)
-    private static let quiet = Color.white.opacity(0.14)
+    static let red = Color(red: 0.87, green: 0.24, blue: 0.22)
+    static let quiet = Color.white.opacity(0.14)
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     private static let shape = RoundedRectangle(cornerRadius: 26, style: .continuous)
     private static let lightShape = RoundedRectangle(cornerRadius: 18, style: .continuous)
@@ -222,7 +289,7 @@ struct ConfirmCard: View {
         .opacity(answer.isLeaving ? 0 : 1)
         .scaleEffect(answer.isLeaving && !reduceMotion ? 0.96 : 1, anchor: .top)
         .animation(answer.isLeaving ? .easeIn(duration: QuestionAnswer.leaveSeconds) : nil, value: answer.isLeaving)
-        .allowsHitTesting(!answer.isYes)
+        .allowsHitTesting(!answer.isGiven)
     }
 
     private func below(_ reply: String) -> some View {
@@ -238,12 +305,16 @@ struct ConfirmCard: View {
             .frame(width: copy.isLight ? Self.lightWidth : Self.width)
             .background(Self.lightShape.fill(.black).overlay(Self.lightShape.strokeBorder(.white.opacity(0.08), lineWidth: 0.85)))
             .clipShape(Self.lightShape)
-            .accessibilityLabel("Benson: \(reply)")
+            .accessibilityLabel("\(AssistantName.current): \(reply)")
     }
 
     private func yesButton(isSmall: Bool = false) -> ConfirmCardButton {
         ConfirmCardButton(fill: answer.isYesOnce ? Self.green : Self.blue, isSmall: isSmall, isHeard: answer == .heard,
-                          isTicked: answer.isYesOnce, isStill: reduceMotion)
+                          mark: answer.isYesOnce ? .tick : nil, isStill: reduceMotion)
+    }
+
+    private func noButton(isSmall: Bool = false) -> ConfirmCardButton {
+        ConfirmCardButton(fill: answer.isNo ? Self.red : Self.quiet, isSmall: isSmall, mark: answer.isNo ? .cross : nil, isStill: reduceMotion)
     }
 
     private var card: some View {
@@ -266,10 +337,7 @@ struct ConfirmCard: View {
             buttons.padding(.top, 18)
             if canSay {
                 // "Allow" is what the button says; on its own it is easily heard as "hello", so there is a second way.
-                Text(copy.isMessage ? "Say “yes”, or tell me what to change." : "Say “allow” or “go ahead”, or ask me about it.")
-                    .font(.system(size: 12))
-                    .foregroundStyle(.white.opacity(0.55))
-                    .frame(maxWidth: .infinity)
+                HeardLine(otherwise: copy.isMessage ? "Say “yes”, or tell me what to change." : "Say “allow” or “go ahead”, or ask me about it.")
                     .padding(.top, 13)
             }
         }
@@ -290,17 +358,14 @@ struct ConfirmCard: View {
                 .fixedSize(horizontal: false, vertical: true)
             if !copy.detail.isEmpty { detail(maxHeight: 168).padding(.top, 9) }
             HStack(spacing: 6) {
-                if !copy.message.isEmpty {
-                    Text(copy.message)
-                        .font(.system(size: 11))
-                        .foregroundStyle(.white.opacity(0.5))
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                        .help(copy.message)
+                if canSay {
+                    HeardLine(otherwise: copy.message, size: 11).help(copy.message)
+                } else if !copy.message.isEmpty {
+                    HeardLine.quiet(copy.message, size: 11).help(copy.message)
                 }
                 Spacer(minLength: 4)
                 Button(copy.deny, action: onDeny)
-                    .buttonStyle(ConfirmCardButton(fill: Self.quiet, isSmall: true))
+                    .buttonStyle(noButton(isSmall: true))
                     .help("Control Option Escape")
                 Button(copy.allow, action: onAllow)
                     .buttonStyle(yesButton(isSmall: true))
@@ -321,7 +386,7 @@ struct ConfirmCard: View {
         VStack(spacing: 8) {
             HStack(spacing: 8) {
                 Button(copy.deny, action: onDeny)
-                    .buttonStyle(ConfirmCardButton(fill: Self.quiet))
+                    .buttonStyle(noButton())
                     .help("Control Option Escape")
                     .accessibilityLabel(copy.deny)
                 Button(copy.allow, action: onAllow)
@@ -333,11 +398,11 @@ struct ConfirmCard: View {
             if let onAlwaysAllow {
                 Button("Always allow", action: onAlwaysAllow)
                     .buttonStyle(ConfirmCardButton(
-                        fill: answer.isYesAlways ? Self.green : Self.quiet, isTicked: answer.isYesAlways, isStill: reduceMotion
+                        fill: answer.isYesAlways ? Self.green : Self.quiet, mark: answer.isYesAlways ? .tick : nil, isStill: reduceMotion
                     ))
                     .opacity(isReady ? 1 : 0.6)
-                    .help("Benson won’t ask about this again. Change it in Settings, under Privacy & Safety.")
-                    .accessibilityLabel("Always allow. Benson will not ask about this again.")
+                    .help("\(AssistantName.current) won’t ask about this again. Change it in Settings, under Privacy & Safety.")
+                    .accessibilityLabel("Always allow. \(AssistantName.current) will not ask about this again.")
             }
         }
         .animation(.easeOut(duration: 0.12), value: isReady)
@@ -365,29 +430,28 @@ struct ConfirmCard: View {
     }
 }
 
-private struct ConfirmCardButton: ButtonStyle {
+struct ConfirmCardButton: ButtonStyle {
+    enum Mark { case tick, cross }
+
     let fill: Color
     var isSmall = false
     /// Pressed in: a yes was heard and is being checked.
     var isHeard = false
-    var isTicked = false
+    /// Drawn in place of the words once this button is the answer.
+    var mark: Mark?
     /// Nothing moves, for people who set macOS to that.
     var isStill = false
+
+    private var isMarked: Bool { mark != nil }
 
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
             .font(.system(size: isSmall ? 12 : 14, weight: .semibold))
             .foregroundStyle(.white)
             .lineLimit(1)
-            .opacity(isTicked ? 0 : 1)
-            .overlay {
-                Tick()
-                    .trim(from: 0, to: isTicked ? 1 : 0)
-                    .stroke(.white, style: StrokeStyle(lineWidth: isSmall ? 2.2 : 2.8, lineCap: .round, lineJoin: .round))
-                    .frame(width: isSmall ? 12 : 16, height: isSmall ? 9 : 12)
-                    .opacity(isTicked ? 1 : 0)
-                    .animation(isTicked && !isStill ? .easeOut(duration: 0.18).delay(0.03) : nil, value: isTicked)
-            }
+            .opacity(isMarked ? 0 : 1)
+            .overlay { drawing(.tick) }
+            .overlay { drawing(.cross) }
             .padding(.horizontal, isSmall ? 11 : 0)
             .frame(maxWidth: isSmall ? nil : .infinity)
             .frame(height: isSmall ? 26 : 38)
@@ -395,10 +459,20 @@ private struct ConfirmCardButton: ButtonStyle {
             .contentShape(Capsule())
             .fixedSize(horizontal: isSmall, vertical: false)
             .brightness(configuration.isPressed ? -0.12 : isHeard ? 0.1 : 0)
-            .animation(isTicked || isHeard ? .easeOut(duration: 0.1) : nil, value: isTicked)
-            .scaleEffect((isHeard || configuration.isPressed) && !isTicked && !isStill ? 0.95 : 1)
+            .animation(isMarked || isHeard ? .easeOut(duration: 0.06) : nil, value: isMarked)
+            .scaleEffect((isHeard || configuration.isPressed) && !isMarked && !isStill ? 0.95 : 1)
             // Let go again with a small bounce.
-            .animation(isTicked ? .spring(response: 0.22, dampingFraction: 0.5) : .easeOut(duration: 0.08), value: isHeard || isTicked || configuration.isPressed)
+            .animation(isMarked ? .spring(response: 0.22, dampingFraction: 0.5) : .easeOut(duration: 0.08), value: isHeard || isMarked || configuration.isPressed)
+    }
+
+    private func drawing(_ drawn: Mark) -> some View {
+        let isShown = mark == drawn
+        return (drawn == .tick ? AnyShape(Tick()) : AnyShape(Cross()))
+            .trim(from: 0, to: isShown ? 1 : 0)
+            .stroke(.white, style: StrokeStyle(lineWidth: isSmall ? 2.2 : 2.8, lineCap: .round, lineJoin: .round))
+            .frame(width: isSmall ? (drawn == .tick ? 12 : 9) : drawn == .tick ? 16 : 12, height: isSmall ? 9 : 12)
+            .opacity(isShown ? 1 : 0)
+            .animation(isShown && !isStill ? .easeOut(duration: 0.16) : nil, value: isShown)
     }
 }
 
@@ -429,6 +503,18 @@ private struct Tick: Shape {
             p.move(to: CGPoint(x: rect.minX, y: rect.minY + rect.height * 0.55))
             p.addLine(to: CGPoint(x: rect.minX + rect.width * 0.36, y: rect.maxY))
             p.addLine(to: CGPoint(x: rect.maxX, y: rect.minY))
+        }
+    }
+}
+
+/// One stroke after the other.
+private struct Cross: Shape {
+    func path(in rect: CGRect) -> Path {
+        Path { p in
+            p.move(to: CGPoint(x: rect.minX, y: rect.minY))
+            p.addLine(to: CGPoint(x: rect.maxX, y: rect.maxY))
+            p.move(to: CGPoint(x: rect.maxX, y: rect.minY))
+            p.addLine(to: CGPoint(x: rect.minX, y: rect.maxY))
         }
     }
 }

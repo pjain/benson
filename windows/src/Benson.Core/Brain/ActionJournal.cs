@@ -38,10 +38,20 @@ public sealed record TaskSnapshot(string Command, IReadOnlyList<ReversibleEntry>
 public sealed class ActionJournal
 {
     public const string CompactionHeader = "COMPACTED EARLIER SESSION MEMORY (historical log only):";
-    /// <summary>Every user command survives compaction (newest kept up to this cap).</summary>
-    public const int CompactionMaxCommandLines = 10;
-    /// <summary>Most recent <c>Ran:</c> / <c>Replied:</c> notes kept alongside commands.</summary>
-    public const int CompactionMaxOtherLines = 14;
+    /// <summary>
+    /// What the user said and what Benson answered: the conversation of a whole session, word for word. It costs next to
+    /// nothing beside a screenshot, and without it Benson forgets what they talked about a few minutes ago.
+    /// </summary>
+    public const int CompactionMaxCommandLines = 200;
+    public const int CompactionMaxReplyLines = 200;
+    /// <summary>
+    /// How far those two may run over before the oldest go. Each time they go the provider reads the whole record anew, so
+    /// they go many at once and rarely.
+    /// </summary>
+    public const int CompactionOverrun = 40;
+    /// <summary>Most recent <c>Ran:</c> notes kept next to the conversation.</summary>
+    public const int CompactionMaxOtherLines = 30;
+    private const int CompactionWordsLimit = 700, CompactionNoteLimit = 260;
 
     private readonly object _lock = new();
     private string? _currentCommand;
@@ -162,78 +172,85 @@ public sealed class ActionJournal
         return $"USER GOAL: {capped}";
     }
 
+    private enum LineKind { Command, Reply, Note }
+
     /// <summary>
-    /// Builds the session compaction digest for compacted turns. Preserves <see cref="CompactionHeader"/>,
-    /// carries earlier digests forward line by line, keeps up to <see cref="CompactionMaxCommandLines"/> newest
-    /// <c>USER COMMAND:</c> lines and <see cref="CompactionMaxOtherLines"/> newest <c>Ran:</c>/<c>Replied:</c> lines
-    /// (with the plan at their end). Only inspects line 0 of each message so forged headers inside
-    /// untrusted payloads can never leak into the digest.
+    /// Builds the digest that replaces compacted turns. The header, every <c>USER COMMAND</c> line and every <c>Replied:</c>
+    /// line are kept, an earlier digest is carried forward line by line, and the model's own <c>Ran:</c> notes (with the plan
+    /// at their end) fill the rest. Of a message from the user only what stands before the first untrusted block is read,
+    /// and a command only on line 0, so forged lines from a page can never leak into the digest. An earlier digest is known by
+    /// its exact header on line 0, which only this method writes.
     /// </summary>
     public static string CompactedSummaryText(IReadOnlyList<ConversationMessage> head)
     {
-        var entries = new List<(string Line, bool IsCommand)>();
-        if (head is not null)
+        var entries = new List<(string Line, LineKind Kind)>();
+        foreach (var m in head ?? [])
         {
-            foreach (var m in head)
+            var text = m.Text ?? string.Empty;
+            var firstLine = text.Split(LineEnds, 2)[0];
+
+            if (m.Role == ConversationRole.User && firstLine == CompactionHeader)
             {
-                var text = m.Text ?? string.Empty;
-                int nl = text.IndexOfAny(['\r', '\n']);
-                var firstLine = nl >= 0 ? text[..nl] : text;
-
-                if (m.Role == ConversationRole.User && string.Equals(firstLine, CompactionHeader, StringComparison.Ordinal))
+                foreach (var line in LinesOf(text).Skip(1).Where(l => l.StartsWith("- [", StringComparison.Ordinal)))
                 {
-                    foreach (var rawLine in text.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries).Skip(1))
-                    {
-                        if (!rawLine.StartsWith("- [", StringComparison.Ordinal))
-                            continue;
-                        entries.Add((rawLine, rawLine.StartsWith("- [user] USER COMMAND:", StringComparison.Ordinal)));
-                    }
-                    continue;
+                    bool isCommand = line.StartsWith("- [user] USER COMMAND:", StringComparison.Ordinal) || line.StartsWith($"- [user] {Steering}", StringComparison.Ordinal);
+                    entries.Add((line, isCommand ? LineKind.Command : line.StartsWith($"- [assistant] {Reply}", StringComparison.Ordinal) ? LineKind.Reply : LineKind.Note));
                 }
-
-                if (m.Role == ConversationRole.User && firstLine.StartsWith("USER COMMAND:", StringComparison.Ordinal))
+            }
+            else if (m.Role == ConversationRole.User)
+            {
+                if (firstLine.StartsWith("USER COMMAND:", StringComparison.Ordinal))
+                    entries.Add(($"- [user] {Start(firstLine, CompactionWordsLimit)}", LineKind.Command));
+                int untrusted = text.IndexOf("<untrusted_screen_data_", StringComparison.OrdinalIgnoreCase);
+                var trusted = LinesOf(untrusted < 0 ? text : text[..untrusted]);
+                for (int i = 0; i + 1 < trusted.Length; i++)
                 {
-                    var clipped = firstLine.Length <= 200 ? firstLine : firstLine[..200];
-                    entries.Add(($"- [user] {clipped}", true));
+                    // The words stand below the heading: see OrchestratorHelpers.SteeringNote.
+                    if (trusted[i].StartsWith(Steering, StringComparison.Ordinal) && trusted[i + 1].StartsWith("user_said: ", StringComparison.Ordinal))
+                        entries.Add(($"- [user] {Steering}: {Start(trusted[i + 1]["user_said: ".Length..], CompactionWordsLimit)}", LineKind.Command));
                 }
-                else if (m.Role == ConversationRole.Assistant &&
-                         (firstLine.StartsWith("Replied:", StringComparison.Ordinal) ||
-                          firstLine.StartsWith("Ran:", StringComparison.Ordinal)))
+            }
+            else if (firstLine.StartsWith(Reply, StringComparison.Ordinal) || firstLine.StartsWith("Ran:", StringComparison.Ordinal))
+            {
+                // One message may hold several notes, and a reply may have several lines. Of a step only the first line
+                // counts: what follows it can come from the screen.
+                var notes = new List<string>();
+                foreach (var line in LinesOf(text))
                 {
-                    // Of a long line the plan stays: it says where the task stood, and what it was about.
-                    int plan = firstLine.LastIndexOf(TurnBudgetPolicy.PlanMark, StringComparison.Ordinal);
-                    var steps = plan < 0 ? firstLine : firstLine[..plan];
-                    if (steps.Length > (plan < 0 ? 240 : 140)) steps = steps[..(plan < 0 ? 240 : 140)];
-                    entries.Add(($"- [assistant] {steps}{(plan < 0 ? string.Empty : firstLine[plan..])}", false));
+                    if (notes.Count == 0 || line.StartsWith(Reply, StringComparison.Ordinal) || line.StartsWith("Ran:", StringComparison.Ordinal)) notes.Add(line);
+                    else if (notes[^1].StartsWith(Reply, StringComparison.Ordinal)) notes[^1] += " " + line;
                 }
-                else if (m.Role == ConversationRole.Assistant)
+                foreach (var note in notes)
                 {
-                    entries.Add(("- [assistant] Turn observation.", false));
+                    bool isReply = note.StartsWith(Reply, StringComparison.Ordinal);
+                    // Of a long note the plan stays: it says where the task stood, and what it was about.
+                    int plan = isReply ? -1 : note.LastIndexOf(TurnBudgetPolicy.PlanMark, StringComparison.Ordinal);
+                    var words = plan < 0 ? Start(note, isReply ? CompactionWordsLimit : CompactionNoteLimit) : Start(note[..plan], 140) + note[plan..];
+                    entries.Add(($"- [assistant] {words}", isReply ? LineKind.Reply : LineKind.Note));
                 }
+            }
+            else if (m.Role == ConversationRole.Assistant)
+            {
+                entries.Add(("- [assistant] Turn observation.", LineKind.Note));
             }
         }
 
-        int commandCount = entries.Count(e => e.IsCommand);
-        int otherCount = entries.Count - commandCount;
-        int commandsToDrop = Math.Max(0, commandCount - CompactionMaxCommandLines);
-        int othersToDrop = Math.Max(0, otherCount - CompactionMaxOtherLines);
-
+        var toDrop = new Dictionary<LineKind, int>();
+        foreach (var (kind, most) in new[] { (LineKind.Command, CompactionMaxCommandLines), (LineKind.Reply, CompactionMaxReplyLines), (LineKind.Note, CompactionMaxOtherLines) })
+        {
+            int over = entries.Count(e => e.Kind == kind) - most;
+            toDrop[kind] = kind == LineKind.Note || over > CompactionOverrun ? over : 0;
+        }
         var lines = new List<string> { CompactionHeader };
-        foreach (var entry in entries)
-        {
-            if (entry.IsCommand)
-            {
-                if (commandsToDrop > 0) { commandsToDrop--; continue; }
-            }
-            else
-            {
-                if (othersToDrop > 0) { othersToDrop--; continue; }
-            }
-            lines.Add(entry.Line);
-        }
-
+        // The oldest go first.
+        lines.AddRange(entries.Where(e => toDrop[e.Kind]-- <= 0).Select(e => e.Line));
         return string.Join("\n", lines);
     }
+
+    private const string Reply = "Replied:", Steering = "LIVE USER STEERING";
+    private static readonly char[] LineEnds = ['\r', '\n'];
+    private static string[] LinesOf(string text) => text.Split(LineEnds, StringSplitOptions.RemoveEmptyEntries);
+    private static string Start(string text, int length) => text.Length <= length ? text : text[..length];
 
     private const int PicturesToGoAtOnce = 3;
 
@@ -271,6 +288,14 @@ public sealed class ActionJournal
         }
 
         return msgs;
+    }
+
+    /// <summary>Pictures of earlier commands show a screen that is gone, and a new command gets its own. The text stays.</summary>
+    public static ConversationMessage WithoutPictures(ConversationMessage message)
+    {
+        var copy = message.Clone();
+        copy.ClearImage();
+        return copy;
     }
 
     public static string Summarize(IReadOnlyList<ReversibleEntry> entries)
@@ -319,8 +344,7 @@ public sealed class ActionJournal
         return steps;
     }
 
-    public async Task<string> RewindLastTaskAsync(
-        AppState appState,
+    public async Task<Rewound> RewindLastTaskAsync(
         ISystemToolsEngine tools,
         IInputInjector input,
         IAccessibilityEngine accessibility,
@@ -333,8 +357,7 @@ public sealed class ActionJournal
             snap = LastCompletedTask;
             LastCompletedTask = null;
         }
-        if (snap is null) return "Nothing recent to undo.";
-        appState.CanUndoLastTask = false;
+        if (snap is null) return new("Nothing recent to undo.", TookBack: false);
 
         var undone = new List<string>();
         ReversibleEntry? priorApp = null;
@@ -406,7 +429,8 @@ public sealed class ActionJournal
             undone.Add($"restored {label}");
         }
 
-        if (undone.Count == 0) return "Rewound previous step.";
-        return "Undid: " + string.Join(", ", undone.Distinct(StringComparer.Ordinal)) + ".";
+        return undone.Count == 0
+            ? new("There was nothing to take back.", TookBack: false)
+            : new("Undid: " + string.Join(", ", undone.Distinct(StringComparer.Ordinal)) + ".", TookBack: true);
     }
 }

@@ -56,7 +56,8 @@ public final class HUDOverlayController {
     /// The reply card is always the top bar's width: it no longer hugs short replies or widens as text
     /// streams in.
     private static let replyMaxCardWidth: CGFloat = StatusPillController.compactBarWidth
-    private static let replyMaxCardHeight: CGFloat = 360
+    /// A long text in its window, with a tip and a button under it.
+    private static let replyMaxCardHeight: CGFloat = 420
 
     private init() {}
 
@@ -353,11 +354,12 @@ public final class HUDOverlayController {
         for text: String,
         maxCardWidth: CGFloat = StatusPillController.compactBarWidth,
         maxBodyHeight: CGFloat = 280,
-        hasAction: Bool = false
+        hasAction: Bool = false,
+        tip: String? = nil
     ) -> CGSize {
         let measuredText = plainTextForMeasurement(text)
         guard !measuredText.isEmpty else { return CGSize(width: maxCardWidth, height: 40) }
-        let isCompactSingleLine = measuredText.count <= 44 && !measuredText.contains("\n") && !hasAction
+        let isCompactSingleLine = measuredText.count <= 44 && !measuredText.contains("\n") && !hasAction && tip == nil
         let hPad: CGFloat = isCompactSingleLine ? 28 : 32
         let vPad: CGFloat = isCompactSingleLine ? 17 : 24
         let innerWidth = max(1, maxCardWidth - hPad)
@@ -373,8 +375,13 @@ public final class HUDOverlayController {
         )
         let bodyH = min(maxBodyHeight, ceil(rect.height))
         let extraActionH: CGFloat = hasAction ? 28 : 0
+        // The line above it and the space around both.
+        let tipH = tip.map { tip in
+            17 + ceil(NSAttributedString(string: tip, attributes: [.font: NSFont.systemFont(ofSize: TypewriterReplyCardView.tipSize), .paragraphStyle: style])
+                .boundingRect(with: CGSize(width: innerWidth, height: .greatestFiniteMagnitude), options: [.usesLineFragmentOrigin, .usesFontLeading], context: nil).height)
+        } ?? 0
         let w = maxCardWidth
-        let h = min(replyMaxCardHeight, max(34, bodyH + vPad + extraActionH))
+        let h = min(replyMaxCardHeight, max(34, bodyH + vPad + extraActionH + tipH))
         return CGSize(width: w, height: h)
     }
 
@@ -647,7 +654,7 @@ public final class HUDOverlayController {
         let hasAction = (appState.replyActionLabel?.isEmpty == false) && appState.replyAction != nil
         let cardSize = (measuredReplyCardSize.width > 1 && measuredReplyCardSize.height > 1)
             ? measuredReplyCardSize
-            : Self.estimatedReplyCardSize(for: currentReply, maxCardWidth: Self.replyMaxCardWidth, hasAction: hasAction)
+            : Self.estimatedReplyCardSize(for: currentReply, maxCardWidth: Self.replyMaxCardWidth, hasAction: hasAction, tip: appState.replyTip)
 
         let localCenter: CGPoint
         if isAnchoredOnTarget, let anchor = replyAnchor {
@@ -1555,6 +1562,7 @@ private struct HUDReplyPanelView: View {
                     fullText: reply,
                     useLightSurface: state.replyUseLightSurface,
                     isStreaming: state.isReplyStreaming,
+                    tip: state.replyTip,
                     actionLabel: state.replyActionLabel,
                     onAction: actionHandler,
                     onDismiss: { @MainActor in state.dismissReply() },
@@ -1660,10 +1668,13 @@ struct TypewriterReplyCardView: View {
     private static let maxBodyHeight: CGFloat = 280
     /// The last lines fade out over this height, so a text ends this far above the edge.
     private static let fadeHeight: CGFloat = 28
+    static let tipSize: CGFloat = 12
 
     let fullText: String
     let useLightSurface: Bool
     var isStreaming: Bool = false
+    /// Stands small under the text, once that is there.
+    var tip: String? = nil
     var actionLabel: String? = nil
     var onAction: (@MainActor @Sendable () -> Void)? = nil
     var onDismiss: (@MainActor @Sendable () -> Void)? = nil
@@ -1807,8 +1818,8 @@ struct TypewriterReplyCardView: View {
         let totalDisplayChars: Int = isStreaming ? fullText.count : fullAttr.characters.count
         let plainForCompact = isStreaming ? fullText : renderCache.plainText(fullText)
         let hasAction = (actionLabel?.isEmpty == false) && onAction != nil
-        let isCompactSingleLine = plainForCompact.count <= 44 && !plainForCompact.contains("\n")
-        let cornerRadius: CGFloat = (isCompactSingleLine && !hasAction) ? 20 : 18
+        let isCompactSingleLine = plainForCompact.count <= 44 && !plainForCompact.contains("\n") && !hasAction && tip == nil
+        let cornerRadius: CGFloat = isCompactSingleLine ? 20 : 18
         let needsScroll = renderCache.needsScroll(
             fullText,
             maxCardWidth: StatusPillController.compactBarWidth,
@@ -1859,6 +1870,19 @@ struct TypewriterReplyCardView: View {
                 }
             }
 
+            if let tip {
+                VStack(alignment: .leading, spacing: 8) {
+                    Rectangle().fill(bodyColor.opacity(0.14)).frame(height: 0.8)
+                    Text(tip)
+                        .font(.system(size: Self.tipSize))
+                        .lineSpacing(2.5)
+                        .foregroundStyle(bodyColor.opacity(0.62))
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .opacity(revealedCount >= totalDisplayChars ? 1 : 0)
+                .animation(.easeOut(duration: 0.25), value: revealedCount >= totalDisplayChars)
+            }
+
             if (isStreaming && needsScroll) || hasAction {
                 HStack(spacing: 8) {
                     if let actionLabel, !actionLabel.isEmpty, let onAction {
@@ -1879,8 +1903,8 @@ struct TypewriterReplyCardView: View {
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.horizontal, (isCompactSingleLine && !hasAction) ? 14 : 16)
-        .padding(.vertical, (isCompactSingleLine && !hasAction) ? 8.5 : 12)
+        .padding(.horizontal, isCompactSingleLine ? 14 : 16)
+        .padding(.vertical, isCompactSingleLine ? 8.5 : 12)
         .background(
             RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
                 .fill(cardFill)
@@ -1944,7 +1968,7 @@ struct TypewriterReplyCardView: View {
                 .transition(.opacity.combined(with: .scale(scale: 0.92)))
             }
         }
-        .frame(width: Self.width(for: plainForCompact, notchWidth: notchWidth, isMore: isStreaming || hasAction))
+        .frame(width: Self.width(for: plainForCompact, notchWidth: notchWidth, isMore: isStreaming || hasAction || tip != nil))
         // Soft shadow that follows the card's rounded shape and fades out well inside the reply
         // window's 36 pt margin, so it is never cut off into a straight edge.
         .shadow(color: Color.black.opacity(useLightSurface ? 0.42 : 0.32), radius: 10, y: 4)

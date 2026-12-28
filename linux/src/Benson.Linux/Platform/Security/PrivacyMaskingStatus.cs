@@ -3,8 +3,9 @@ namespace Benson.Linux.Platform.Security;
 /// <summary>
 /// Whether Privacy Shield can mask everything it should in this session. Two things can stop it on Linux:
 /// without tesseract it cannot find keys and card numbers shown on screen, and on Wayland apps do not learn
-/// where windows are, so password-field masks can land in the wrong place. When either applies, one plain
-/// line says what is missing and how to fix it: shown in Setup and Privacy, and logged once per session.
+/// where windows are, so password-field masks can land in the wrong place, and no screenshot is taken while a hidden
+/// app has a window open. When either applies, one plain line says what is missing and how to fix it: shown in Setup
+/// and Privacy, and logged once per session.
 /// </summary>
 internal sealed class PrivacyMaskingStatus
 {
@@ -35,11 +36,11 @@ internal sealed class PrivacyMaskingStatus
     {
         if (!privacyShieldEnabled) return null;
         if (!tesseractInstalled && isWayland)
-            return $"Privacy Shield can't find keys or card numbers on screen, and on Wayland it may miss password fields. To fix both, install tesseract ({installCommand}) and pick an X11 session when you sign in.";
+            return $"Privacy Shield can't find keys or card numbers on screen. On Wayland it may miss password fields, and there are no screenshots while a hidden app has a window open. To fix both, install tesseract ({installCommand}) and pick an X11 session when you sign in.";
         if (!tesseractInstalled)
             return $"Privacy Shield can't find keys or card numbers on screen until tesseract is installed. To fix it, run: {installCommand}";
         if (isWayland)
-            return "On Wayland, Privacy Shield may miss password fields in screenshots. For full masking, pick an X11 session (such as GNOME on Xorg) when you sign in.";
+            return "On Wayland there are no screenshots while a hidden app has a window open, and Privacy Shield may miss password fields. For full masking, pick an X11 session (such as GNOME on Xorg) when you sign in.";
         return null;
     }
 

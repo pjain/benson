@@ -123,7 +123,18 @@ public enum OutboundSendPolicy {
         let ws = words(command)
         let sends = ws.indices.filter { ["send", "sends", "sending"].contains(ws[$0]) }
         if sends.contains(where: { i in ws[max(0, i - 5)..<i].contains { holdWords.contains($0) } }) { return false }
-        return !sends.isEmpty || UnfinishedSentence.carriesWords(command) && !ws.contains("type") && !ws.contains("write")
+        return !sends.isEmpty || passesWordsOn(ws) && !ws.contains("type") && !ws.contains("write")
+    }
+
+    /// "Tell Claude ...", "reply that ...", "let the chat know ...". It only decides what the card about a terminal says.
+    private static func passesWordsOn(_ ws: [String]) -> Bool {
+        let verbs: Set<String> = [
+            "say", "saying", "tell", "telling", "ask", "asking", "writing", "typing", "reply", "replying", "respond",
+            "responding", "dictate", "post", "tweet"
+        ]
+        if ws.contains(where: verbs.contains) { return true }
+        guard let lets = ws.firstIndex(of: "let") else { return false }
+        return ws[lets...].contains("know")
     }
 
     /// Function words the model may add or drop when it types the user's words.

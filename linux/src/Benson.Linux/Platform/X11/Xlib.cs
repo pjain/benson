@@ -13,6 +13,8 @@ internal static unsafe class Xlib
     private const string LibXi = "libXi.so.6";
     private const string LibXrandr = "libXrandr.so.2";
     private const string LibXext = "libXext.so.6";
+    private const string LibXfixes = "libXfixes.so.3";
+    private const string LibXcomposite = "libXcomposite.so.1";
 
     public const int ZPixmap = 2;
     public static readonly nuint AllPlanes = nuint.MaxValue;
@@ -283,6 +285,10 @@ internal static unsafe class Xlib
     [DllImport(LibX11)] public static extern int XDeleteProperty(IntPtr display, nuint window, nuint property);
     [DllImport(LibX11)] public static extern nuint XGetSelectionOwner(IntPtr display, nuint selection);
 
+    /// <summary>The picture that the compositor keeps of a window. The pixmap has to be given back with <see cref="XFreePixmap"/>.</summary>
+    [DllImport(LibXcomposite)] public static extern nuint XCompositeNameWindowPixmap(IntPtr display, nuint window);
+    [DllImport(LibX11)] public static extern int XFreePixmap(IntPtr display, nuint pixmap);
+
     public const int PropModeReplace = 0;
 
     [DllImport(LibX11)] public static extern int XMoveResizeWindow(IntPtr display, nuint window, int x, int y, uint width, uint height);
@@ -299,6 +305,10 @@ internal static unsafe class Xlib
 
     [DllImport(LibXrandr)] public static extern IntPtr XRRGetMonitors(IntPtr display, nuint window, int getActive, out int nmonitors);
     [DllImport(LibXrandr)] public static extern void XRRFreeMonitors(IntPtr monitors);
+
+    public const nuint XFixesSetSelectionOwnerNotifyMask = 1;
+    [DllImport(LibXfixes)] public static extern int XFixesQueryExtension(IntPtr display, out int eventBase, out int errorBase);
+    [DllImport(LibXfixes)] public static extern void XFixesSelectSelectionInput(IntPtr display, nuint window, nuint selection, nuint eventMask);
 
     [DllImport(LibXext)] public static extern int XShapeQueryExtension(IntPtr display, out int eventBase, out int errorBase);
     [DllImport(LibXext)] public static extern void XShapeCombineRectangles(IntPtr display, nuint window, int destKind, int xOff, int yOff, XRectangle* rectangles, int nRects, int op, int ordering);

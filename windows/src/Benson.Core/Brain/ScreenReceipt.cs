@@ -1,3 +1,4 @@
+using System.Globalization;
 using Benson.Core.Models;
 
 namespace Benson.Core.Brain;
@@ -10,7 +11,9 @@ public static class ScreenReceipt
 {
     public const string Heading = "WHAT CHANGED ON SCREEN AFTER THOSE STEPS (seen by Benson): ";
     private const int MaxLength = 60;
-    private const int MaxBelow = 30;
+    private const int MaxOnPage = 30;
+    /// <summary>What is above has been on screen before, so a few names of it do when there is more below.</summary>
+    private const int FewAbove = 10;
     /// <summary>All languages or countries there are fit in.</summary>
     private const int MaxEntries = 300;
 
@@ -29,15 +32,21 @@ public static class ScreenReceipt
         return Heading + (parts.Count > 0 ? string.Join("; ", parts) : "nothing yet");
     }
 
-    /// <summary>The page or the open list goes on below the picture. The model may press what is there by name. Null when there is nothing.</summary>
-    public static string? Below(IReadOnlyList<AXNodeSnapshot> furtherDown)
+    /// <summary>The page or the open list goes on outside the picture. The model may press what is there by name. Null when there is nothing.</summary>
+    public static string? OutsideThePicture(IReadOnlyList<AXNodeSnapshot> rest)
     {
-        bool isList = furtherDown.Any(n => n.IsOutOfView);
-        var names = furtherDown.Select(NameFor).Where(HasWords).Distinct(StringComparer.Ordinal).Take(isList ? MaxEntries : MaxBelow).ToList();
-        return names.Count == 0 ? null
-            : (isList ? $"MORE IN THE OPEN LIST, by name only ({furtherDown.Count} entries; `press` chooses one, also when it is out of view): "
-                : $"FURTHER DOWN THE PAGE, not in the picture ({furtherDown.Count} controls; `press` scrolls to them): ") + string.Join(", ", names.Select(n => $"'{Short(n)}'"));
+        if (rest.Any(n => n.IsOutOfView)) return Line("MORE IN THE OPEN LIST, by name only ({0} entries; `press` chooses one, also when it is out of view): ", rest, NamesOf(rest, MaxEntries));
+        List<AXNodeSnapshot> below = [.. rest.Where(n => !n.IsAbove)], above = [.. rest.Where(n => n.IsAbove)];
+        var down = NamesOf(below, MaxOnPage);
+        string? further = Line("FURTHER DOWN THE PAGE, not in the picture ({0} controls; `press` scrolls to them): ", below, down);
+        string? up = Line("FURTHER UP THE PAGE, not in the picture ({0} controls; `press` scrolls to them): ", above, NamesOf(above, Math.Max(FewAbove, MaxOnPage - down.Count)));
+        return further is null ? up : up is null ? further : $"{further}\n{up}";
     }
+
+    private static List<string> NamesOf(IEnumerable<AXNodeSnapshot> nodes, int atMost) => [.. nodes.Select(NameFor).Where(HasWords).Distinct(StringComparer.Ordinal).Take(atMost)];
+
+    private static string? Line(string heading, IReadOnlyCollection<AXNodeSnapshot> of, List<string> names) =>
+        names.Count == 0 ? null : string.Format(CultureInfo.InvariantCulture, heading, of.Count) + string.Join(", ", names.Select(n => $"'{Short(n)}'"));
 
     /// <summary>What to call a control: its name, or what it holds.</summary>
     public static string NameFor(AXNodeSnapshot n) => n.Title.Trim().Length > 0 ? n.Title.Trim() : (n.Value ?? string.Empty).Trim();

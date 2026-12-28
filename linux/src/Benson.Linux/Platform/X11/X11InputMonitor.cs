@@ -16,11 +16,15 @@ internal sealed unsafe class X11InputMonitor : IInputMonitor
     private Thread? _thread;
     private volatile bool _running;
     private int _xiOpcode = -1;
+    private int _clipboardEvent = -1;
+    private long _clipboardChanges;
     private readonly HashSet<int> _xtestDevices = new();
     private readonly Dictionary<byte, MonitorKey> _keycodeRoles = new();
     private List<HotkeyBinding> _bindings = new();
-    private readonly List<(int Keycode, uint Mods, HotkeyId Id)> _grabbed = new();
-    private readonly List<HotkeyBinding> _passive = new();
+    /// <summary>Replaced as a whole when the shortcuts change, because the thread that hears the keys reads them.</summary>
+    private volatile IReadOnlyList<(int Keycode, uint Mods, HotkeyBinding Binding)> _grabbed = [];
+    private volatile IReadOnlyList<HotkeyBinding> _passive = [];
+    private readonly HeldKey _shortcutKey = new();
     private readonly HashSet<int> _downKeycodes = new();
     private int _wakePipeRead = -1;
     private int _wakePipeWrite = -1;
@@ -32,7 +36,11 @@ internal sealed unsafe class X11InputMonitor : IInputMonitor
     public event Action<MonitorKey, bool>? KeyChanged;
     public event Action<PointD>? HumanPointerMoved;
     public event Action<PointD>? HumanButtonPressed;
-    public event Action<HotkeyId>? HotkeyPressed;
+    public event Action? HumanWheelTurned;
+    private long _lastInputAt;
+    public long LastInputAt => Volatile.Read(ref _lastInputAt);
+    public long? ClipboardChanges => _running && _clipboardEvent >= 0 ? Volatile.Read(ref _clipboardChanges) : null;
+    public event Action<ShortcutUse>? HotkeyPressed;
 
     public void Start()
     {
@@ -47,6 +55,7 @@ internal sealed unsafe class X11InputMonitor : IInputMonitor
                 _conn = null;
                 return;
             }
+            WatchClipboard(_conn);
             LoadKeycodeRoles(_conn);
             ApplyGrabsLocked();
             CreateWakePipe();
@@ -81,51 +90,58 @@ internal sealed unsafe class X11InputMonitor : IInputMonitor
         }
     }
 
-    public IReadOnlyList<HotkeyId> SetHotkeys(IReadOnlyList<HotkeyBinding> bindings)
+    public IReadOnlyList<ShortcutUse> SetHotkeys(IReadOnlyList<HotkeyBinding> bindings)
     {
         lock (_lifecycle)
         {
             _bindings = bindings.ToList();
-            if (_conn is null) return Array.Empty<HotkeyId>();
+            if (_conn is null) return Array.Empty<ShortcutUse>();
             return ApplyGrabsLocked();
         }
     }
 
-    private List<HotkeyId> ApplyGrabsLocked()
+    /// <summary>What Benson has already stays grabbed, so changing one shortcut never loses a press of another.</summary>
+    private List<ShortcutUse> ApplyGrabsLocked()
     {
-        var refused = new List<HotkeyId>();
+        var refused = new List<ShortcutUse>();
         if (_conn is null) return refused;
-        UngrabAllLocked(_conn);
-        _passive.Clear();
-        foreach (var b in _bindings)
+        lock (_conn.Sync)
+        {
+            foreach (var (code, mods, _) in _grabbed.Where(g => !_bindings.Contains(g.Binding)))
+                Xlib.XUngrabKey(_conn.Display, code, mods, _conn.Root);
+        }
+        var grabbed = _grabbed.Where(g => _bindings.Contains(g.Binding)).ToList();
+        var passive = new List<HotkeyBinding>();
+        foreach (var b in _bindings.Except(grabbed.Select(g => g.Binding)))
         {
             byte keycode;
             lock (_conn.Sync) keycode = Xlib.XKeysymToKeycode(_conn.Display, b.Keysym);
-            if (keycode == 0) { refused.Add(b.Id); continue; }
+            if (keycode == 0) { refused.Add(b.Use); continue; }
             uint mods = (b.Ctrl ? Xlib.ControlMask : 0) | (b.Alt ? Xlib.Mod1Mask : 0) | (b.Shift ? Xlib.ShiftMask : 0) | (b.Super ? Xlib.Mod4Mask : 0);
             bool failed = false;
-            var added = new List<(int, uint, HotkeyId)>();
+            var added = new List<(int, uint, HotkeyBinding)>();
             // Grab with every combination of NumLock and CapsLock so the shortcut works whatever their state.
             foreach (uint extra in new uint[] { 0, Xlib.LockMask, Xlib.Mod2Mask, Xlib.LockMask | Xlib.Mod2Mask })
             {
                 uint m = mods | extra;
                 int err = _conn.CheckedCall(() => Xlib.XGrabKey(_conn.Display, keycode, m, _conn.Root, 1, Xlib.GrabModeAsync, Xlib.GrabModeAsync));
                 if (err != 0) { failed = true; break; }
-                added.Add((keycode, m, b.Id));
+                added.Add((keycode, m, b));
             }
             if (failed)
             {
                 foreach (var (code, m, _) in added)
                     lock (_conn.Sync) Xlib.XUngrabKey(_conn.Display, code, m, _conn.Root);
                 // Another app owns the shortcut. Watch for it passively so it still works (both apps will see it).
-                _passive.Add(b);
-                refused.Add(b.Id);
+                passive.Add(b);
+                refused.Add(b.Use);
             }
             else
             {
-                _grabbed.AddRange(added);
+                grabbed.AddRange(added);
             }
         }
+        (_grabbed, _passive) = (grabbed, passive);
         lock (_conn.Sync)
         {
             Xlib.XSelectInput(_conn.Display, _conn.Root, (nint)Xlib.KeyPressMask);
@@ -142,7 +158,7 @@ internal sealed unsafe class X11InputMonitor : IInputMonitor
                 Xlib.XUngrabKey(conn.Display, code, mods, conn.Root);
             Xlib.XFlush(conn.Display);
         }
-        _grabbed.Clear();
+        _grabbed = [];
     }
 
     private bool InitXInput2(X11Connection conn)
@@ -182,6 +198,22 @@ internal sealed unsafe class X11InputMonitor : IInputMonitor
             Xlib.XFlush(conn.Display);
         }
         return true;
+    }
+
+    /// <summary>X11 tells when an app takes the clipboard, also when it had it already.</summary>
+    private void WatchClipboard(X11Connection conn)
+    {
+        try
+        {
+            lock (conn.Sync)
+            {
+                if (Xlib.XFixesQueryExtension(conn.Display, out int first, out _) == 0) return;
+                Xlib.XFixesSelectSelectionInput(conn.Display, conn.Root, Xlib.XInternAtom(conn.Display, "CLIPBOARD", 0), Xlib.XFixesSetSelectionOwnerNotifyMask);
+                Xlib.XFlush(conn.Display);
+                _clipboardEvent = first;
+            }
+        }
+        catch (Exception ex) when (ex is DllNotFoundException or EntryPointNotFoundException) { }
     }
 
     private static void SetBit(byte* mask, int ev) => mask[ev >> 3] |= (byte)(1 << (ev & 7));
@@ -236,6 +268,8 @@ internal sealed unsafe class X11InputMonitor : IInputMonitor
                     HandleGeneric(conn, ref ev);
                 else if (ev.type == Xlib.KeyPress)
                     HandleGrabbedKey(conn, ref ev);
+                else if (ev.type == _clipboardEvent)
+                    Interlocked.Increment(ref _clipboardChanges);
             }
             catch
             {
@@ -248,11 +282,14 @@ internal sealed unsafe class X11InputMonitor : IInputMonitor
         Xlib.XKeyEvent key;
         fixed (Xlib.XEvent* p = &ev) key = *(Xlib.XKeyEvent*)p;
         uint mods = key.state & (Xlib.ControlMask | Xlib.Mod1Mask | Xlib.ShiftMask | Xlib.Mod4Mask);
-        foreach (var (code, m, id) in _grabbed)
+        foreach (var (code, m, binding) in _grabbed)
         {
             if (code == (int)key.keycode && (m & (Xlib.ControlMask | Xlib.Mod1Mask | Xlib.ShiftMask | Xlib.Mod4Mask)) == mods)
             {
-                Dispatch(() => HotkeyPressed?.Invoke(id));
+                // Held down, X sends it again and again.
+                if (_shortcutKey.Repeats(code, Environment.TickCount64)) return;
+                _shortcutKey.Down(code, Environment.TickCount64);
+                Dispatch(() => HotkeyPressed?.Invoke(binding.Use));
                 return;
             }
         }
@@ -267,6 +304,7 @@ internal sealed unsafe class X11InputMonitor : IInputMonitor
         bool got;
         lock (conn.Sync) got = Xlib.XGetEventData(conn.Display, ref cookie) != 0;
         if (!got) return;
+        Volatile.Write(ref _lastInputAt, Environment.TickCount64);
         try
         {
             var raw = (Xlib.XIRawEvent*)cookie.data;
@@ -276,9 +314,10 @@ internal sealed unsafe class X11InputMonitor : IInputMonitor
                 case Xlib.XI_RawKeyPress:
                 case Xlib.XI_RawKeyRelease:
                 {
-                    if (synthetic) return;
                     bool down = cookie.evtype == Xlib.XI_RawKeyPress;
                     int code = raw->detail;
+                    if (!down) _shortcutKey.Up(code);
+                    if (synthetic) return;
                     if (down && !_downKeycodes.Add(code)) return; // auto-repeat
                     if (!down) _downKeycodes.Remove(code);
                     var role = _keycodeRoles.TryGetValue((byte)code, out var r) ? r : MonitorKey.Other;
@@ -295,6 +334,8 @@ internal sealed unsafe class X11InputMonitor : IInputMonitor
                         var pt = conn.PointerPosition(out _);
                         Dispatch(() => HumanButtonPressed?.Invoke(pt));
                     }
+                    // Four to seven are the wheel, turned up, down, left and right.
+                    else if (button is >= 4 and <= 7) HumanWheelTurned?.Invoke();
                     break;
                 }
                 case Xlib.XI_RawMotion:
@@ -333,7 +374,7 @@ internal sealed unsafe class X11InputMonitor : IInputMonitor
             lock (conn.Sync) code = Xlib.XKeysymToKeycode(conn.Display, b.Keysym);
             if (code == keycode && b.Ctrl == ctrl && b.Alt == alt && b.Shift == shift && b.Super == super)
             {
-                var id = b.Id;
+                var id = b.Use;
                 Dispatch(() => HotkeyPressed?.Invoke(id));
             }
         }

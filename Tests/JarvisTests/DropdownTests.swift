@@ -51,6 +51,31 @@ final class DropdownTests: XCTestCase {
         XCTAssertFalse(DropdownPolicy.toldOtherwise(option: "Three people", what: "\"Guests\"", was: ["2"], reads: "").ok)
     }
 
+    func testADropdownThatIsStillClosedIsPressedOnceMore() {
+        XCTAssertTrue(DropdownPolicy.opensAgain(afterMs: 1_000, isExpanded: false, offered: 0, isAgain: false))
+        XCTAssertFalse(DropdownPolicy.opensAgain(afterMs: 400, isExpanded: false, offered: 0, isAgain: false), "it may still be coming")
+        XCTAssertFalse(DropdownPolicy.opensAgain(afterMs: 1_000, isExpanded: nil, offered: 0, isAgain: false), "the app does not say, and a second press could close it")
+        XCTAssertFalse(DropdownPolicy.opensAgain(afterMs: 1_000, isExpanded: true, offered: 0, isAgain: false))
+        XCTAssertFalse(DropdownPolicy.opensAgain(afterMs: 1_000, isExpanded: false, offered: 3, isAgain: false))
+        XCTAssertFalse(DropdownPolicy.opensAgain(afterMs: 1_000, isExpanded: false, offered: 0, isAgain: true), "only once")
+    }
+
+    func testTheOptionNextToTheOneMeantIsNoticed() {
+        let list = ["Small", "Medium", "Large"]
+        XCTAssertTrue(DropdownPolicy.tookAnother("Large", reads: ["Medium", "Size"], was: ["Small", "Size"], offered: list))
+        XCTAssertFalse(DropdownPolicy.tookAnother("Large", reads: ["Large", "Size"], was: ["Small", "Size"], offered: list))
+        XCTAssertFalse(DropdownPolicy.tookAnother("Large", reads: ["Small", "Size"], was: ["Small", "Size"], offered: list), "nothing was chosen, which is told")
+        XCTAssertFalse(DropdownPolicy.tookAnother("Three people", reads: ["3"], was: ["2"], offered: ["Two people", "Three people"]), "its own short form")
+    }
+
+    func testAnEntryThatTheEdgeOfTheListCutsOff() {
+        let list = CGRect(x: 10, y: 100, width: 200, height: 300)
+        XCTAssertFalse(DropdownPolicy.isCutOff(CGRect(x: 10, y: 370, width: 200, height: 30), by: list))
+        XCTAssertTrue(DropdownPolicy.isCutOff(CGRect(x: 10, y: 385, width: 200, height: 30), by: list), "half of it shows")
+        XCTAssertTrue(DropdownPolicy.isCutOff(CGRect(x: 10, y: 80, width: 200, height: 30), by: list))
+        XCTAssertTrue(DropdownPolicy.isCutOff(CGRect(x: 10, y: 900, width: 200, height: 30), by: list))
+    }
+
     func testWhichControlsAreLists() {
         func isList(_ role: String, popup: Bool = false, editable: Bool = false, web: Bool = false) -> Bool {
             DropdownPolicy.isDropdown(role: role, hasPopup: popup, isEditable: editable, inWebPage: web)

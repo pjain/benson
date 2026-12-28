@@ -24,36 +24,77 @@ internal static class AppCloseRequest
     private static readonly HashSet<string> CommonParts =
         ["app", "browser", "desktop", "google", "microsoft", "windows", "adobe", "studio", "visual", "the", "for", "pro", "text"];
 
-    /// <param name="command">The user's current words, never page content.</param>
+    /// <param name="said">The user's own words, never page content, a line for each time they spoke. The last one about closing counts.</param>
     /// <param name="front">The names of the app in front as the step runs.</param>
-    public static bool Asks(string? command, string app, params string[] front)
+    public static bool Asks(string? said, string app, params string[] front) =>
+        LastAboutClosing(said ?? string.Empty) is { } last && AsksNow(last, app, front);
+
+    /// <summary>The last line that speaks of closing something, with what was said after it: that may say what was meant.</summary>
+    private static string? LastAboutClosing(string said)
+    {
+        string[] lines = said.Split('\n');
+        int at = Array.FindLastIndex(lines, line => Words(line).Any(Closing.Contains) || line.Contains(" rid of ", StringComparison.OrdinalIgnoreCase));
+        return at < 0 ? null : string.Join(". ", lines[at..]);
+    }
+
+    private static bool AsksNow(string command, string app, string[] front)
     {
         var words = Words(command);
         // "Not that one, close it": the "not" belongs to the words before the comma.
         bool asks = false, isApp = false, pointsAtIt = false;
-        foreach (string clause in (command ?? string.Empty).Split([',', '.', ';', '!', '?', ':', '\n']))
+        var things = new List<string>();
+        foreach (string clause in command.Split([',', '.', ';', '!', '?', ':', '\n']))
         {
             var said = Words(clause);
             for (int i = 0; i < said.Count; i++)
             {
                 if (!Closing.Contains(said[i]) && !(said[i] == "rid" && i > 0 && said[i - 1] is "get" or "getting")) continue;
-                if (SubmitPolicy.IsHeldBack(said, i)) return false;
+                if (SubmitPolicy.IsHeldBack(said, i, alsoWhenTheyDoIt: false)) return false;
                 asks = true;
+                // "Okay, close Notes" can be heard as "I could close Notes". The app's name settles it, "it" does not.
+                if (SubmitPolicy.IsHeldBack(said, i)) continue;
                 var what = said.Skip(i + 1).Take(3).ToList();
                 if (what.Count == 0 || what.Any(PageWords.Contains)) continue;
                 if (what.Any(Pointing.Contains)) pointsAtIt = true;
-                else if (said[i] is not ("leave" or "remove")) isApp = true; // "Leave a comment" closes nothing.
+                else if (said[i] is not ("leave" or "remove")) // "Leave a comment" closes nothing.
+                {
+                    isApp = true;
+                    things.AddRange(what);
+                }
             }
         }
         if (!asks) return false;
         if (Names(app, words)) return true;
         bool isInFront = front.Any(name => name.Length > 0 && Joined(name) == Joined(app));
-        return (pointsAtIt && isInFront) || (isApp && !SafetyGate.IsBrowserApp(app));
+        return (pointsAtIt && isInFront) || (isApp && (!SafetyGate.IsBrowserApp(app) || (isInFront && SoundsLike(app, things))));
+    }
+
+    /// <summary>"Quit bread", heard for "quit Brave", which is in front. Those two are 0.63 alike, other words less than half.</summary>
+    private static bool SoundsLike(string app, List<string> things)
+    {
+        var names = Words(app).Where(part => part.Length > 2 && !CommonParts.Contains(part)).ToList();
+        return things.Any(heard => names.Any(name => Likeness(heard, name) >= 0.6));
+    }
+
+    /// <summary>Sound and spelling together: sound alone misses names that English rules misread.</summary>
+    private static double Likeness(string heard, string name)
+    {
+        double sound = SoundMatch.Likeness(heard, name);
+        double spelling = 1 - (double)WakeWordMatcher.DamerauLevenshtein(heard, name) / Math.Max(heard.Length, name.Length);
+        return Math.Max(sound, (sound + spelling) / 2);
     }
 
     private static bool Names(string app, List<string> words)
     {
         if (Words(app).Any(part => part.Length > 2 && !CommonParts.Contains(part) && words.Contains(part))) return true;
+        return HoldsWholeName(words, app);
+    }
+
+    /// <summary>Whether the user spoke of this app by its whole name or by what people call it, and not only by a part of it.</summary>
+    internal static bool HoldsWholeName(string? said, string app) => HoldsWholeName(Words(said), app);
+
+    private static bool HoldsWholeName(List<string> words, string app)
+    {
         // What people call it: "VS Code", "WhatsApp" heard as two words.
         for (int i = 0; i < words.Count; i++)
         {

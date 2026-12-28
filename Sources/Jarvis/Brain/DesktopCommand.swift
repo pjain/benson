@@ -48,11 +48,8 @@ public enum DesktopCommand {
 
     /// The words of a short command without what only leads into it or is polite, or nil for a longer sentence.
     static func bareWords(of command: String) -> [String]? {
-        var words = command.lowercased()
-            .split(whereSeparator: { !($0.isLetter || $0.isNumber || $0 == "'") })
-            .map(String.init)
-        guard words.count <= 14 else { return nil }
-        while words.count > 1, leadIns.contains(words[0]) { words.removeFirst() }
+        guard split(command).count <= 14 else { return nil }
+        var words = withoutLeadIn(command)
         var trimmed = true
         while trimmed {
             trimmed = false
@@ -62,6 +59,17 @@ public enum DesktopCommand {
                 break
             }
         }
+        return words
+    }
+
+    static func split(_ command: String) -> [String] {
+        command.lowercased().split(whereSeparator: { !($0.isLetter || $0.isNumber || $0 == "'") }).map(String.init)
+    }
+
+    /// The words of a command of any length, from the first that asks for something.
+    static func withoutLeadIn(_ command: String) -> [String] {
+        var words = split(command)
+        while words.count > 1, leadIns.contains(words[0]) { words.removeFirst() }
         return words
     }
 

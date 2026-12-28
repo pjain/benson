@@ -312,6 +312,8 @@ public struct DesktopContextSnapshot: Sendable {
         elements.count < 4
     }
 
+    static let unfinishedLine = "This list is not finished, the app answers slowly: more may be on screen than it says"
+
     /// `relevantTo`: the command or goal. Names from it come first among the controls that are told by name only.
     public func compactPromptSummary(
         redactSecrets: Bool = true,
@@ -359,9 +361,10 @@ public struct DesktopContextSnapshot: Sendable {
                     "Further down, not on screen yet (press by name scrolls to it)", near.filter { !isAbove($0) },
                     redactSecrets: redactSecrets
                 ),
-                NamesOnly.line("Further up (same)", near.filter(isAbove), redactSecrets: redactSecrets)
+                NamesOnly.line("Further up, not on screen (press by name scrolls to it)", near.filter(isAbove), redactSecrets: redactSecrets)
             ].compactMap { $0 }
         }
+        if isPartial { lines.append(Self.unfinishedLine) }
         if let grid { lines.append(grid.text { redactSecrets ? PrivacyRedactor.redactText($0) : $0 }) }
         if !webMCPTools.isEmpty {
             let toolList = webMCPTools.prefix(12).map { tool -> String in
@@ -615,7 +618,8 @@ public final class AccessibilityEngine: @unchecked Sendable {
     private var lastLook: LastLook?
     /// The menus and dialogs that were open when the list was read, and the ids of what is in them.
     var seenPopups: (popups: [OpenPopup], ids: Set<Int>) = ([], [])
-    var openMenu: AXUIElement?
+    /// The open menu or list of macOS itself, as of the last look, and the ids of what is in it, also from the looks between steps.
+    var openMenu: AXUIElement?, openMenuIDs: Set<Int> = []
     var replySteps = ReplySteps()
     /// Where the control was that was last made ready for a press.
     var lastReadyFrame: CGRect?
@@ -641,6 +645,9 @@ public final class AccessibilityEngine: @unchecked Sendable {
         kAXSliderRole as String,
         "AXDisclosureTriangle",
         "AXIncrementor",
+        "AXDateTimeArea",
+        "AXDateField",
+        "AXTimeField",
         "AXLink",
         "AXTab",
         "AXSearchField",
@@ -660,7 +667,10 @@ public final class AccessibilityEngine: @unchecked Sendable {
         kAXSliderRole as String,
         kAXPopUpButtonRole as String,
         "AXTab",
-        "AXIncrementor"
+        "AXIncrementor",
+        "AXDateTimeArea",
+        "AXDateField",
+        "AXTimeField"
     ]
 
     private static let toggleValueRoles: Set<String> = [
@@ -689,6 +699,13 @@ public final class AccessibilityEngine: @unchecked Sendable {
         return subrole.isEmpty ? role : "\(role)/\(subrole)"
     }
 
+    /// Something with a name that the app says is selected or not, but has no kind for, such as a box on a slide or a slide
+    /// beside it. It is picked with a click. What has a kind is not listed for this: every file name in Finder has a picture that
+    /// can be selected too, and so has every heading of a web page.
+    static func isPicked(role: String, name: String, isSelected: Bool?) -> Bool {
+        role == kAXUnknownRole as String && isSelected != nil && name.contains { !$0.isWhitespace }
+    }
+
     private static let wrapperGroupRoles: Set<String> = [
         kAXGroupRole as String, "AXGenericContainer", "AXSection"
     ]
@@ -708,7 +725,11 @@ public final class AccessibilityEngine: @unchecked Sendable {
         kAXImageRole as String,
         kAXCheckBoxRole as String,
         "AXSwitch",
-        kAXRadioButtonRole as String
+        kAXRadioButtonRole as String,
+        // Their small boxes mean nothing one by one.
+        "AXDateTimeArea",
+        "AXDateField",
+        "AXTimeField"
     ]
 
     private static let scrollableContainerRoles: Set<String> = [
@@ -841,6 +862,8 @@ public final class AccessibilityEngine: @unchecked Sendable {
     /// Fewer controls than this are little for a window.
     private static let thinList = 30
     private static let moreSeconds = 0.35
+    /// How long one look asks an app that is slow to answer, in all. Each question has its own limit, but a look has many of them.
+    private static let lookSeconds = 1.5
 
     func readFrontmost(
         maxElements: Int, maxDepth: Int = 9, excludedAppNames: Set<String>, privacyShieldEnabled: Bool, keepingSeen: Bool = false, reach: Reach = .near,
@@ -888,6 +911,7 @@ public final class AccessibilityEngine: @unchecked Sendable {
                 self.seenScene = (0, "", [])
                 self.seenPopups = ([], [])
                 self.openMenu = nil
+                self.openMenuIDs = []
                 self.replySteps = ReplySteps()
                 BrowserPageAgent.shared.replace(with: nil)
                 lock.unlock()
@@ -896,7 +920,7 @@ public final class AccessibilityEngine: @unchecked Sendable {
                 appName: appName,
                 bundleID: bundleID,
                 pid: pid,
-                windowTitle: "[Privacy Shield: hidden app]",
+                windowTitle: pid == getpid() ? "[Benson's own window. Bring the app you need to the front first]" : "[Privacy Shield: hidden app]",
                 windowFrame: .zero,
                 screenSize: screenSize,
                 elements: [],
@@ -1057,8 +1081,11 @@ public final class AccessibilityEngine: @unchecked Sendable {
             }
         }
 
+        let askUntil = CFAbsoluteTimeGetCurrent() + Self.lookSeconds + (reach.isWholePage ? reach.seconds : 0)
+        func mayAsk() -> Bool { CFAbsoluteTimeGetCurrent() < askUntil }
+
         func childRoleAndRank(_ child: AXUIElement) -> (role: String, rank: Int) {
-            let role = stringAttr(child, kAXRoleAttribute) ?? ""
+            let role = mayAsk() ? stringAttr(child, kAXRoleAttribute) ?? "" : ""
             return (role, rankForRole(role))
         }
 
@@ -1107,7 +1134,7 @@ public final class AccessibilityEngine: @unchecked Sendable {
             var winsRef: CFTypeRef?
             if AXUIElementCopyAttributeValue(appEl, kAXWindowsAttribute as CFString, &winsRef) == .success,
                let wins = winsRef as? [AXUIElement] {
-                for w in wins.prefix(8) {
+                for w in wins.prefix(8) where mayAsk() {
                     if CFEqual(w, rootEl) { continue }
                     AXUIElementSetMessagingTimeout(w, 0.12)
                     let rs = multiAttrs(w, staticAttrs.roleAndSubroleAttrs, count: staticAttrs.roleAndSubroleCount)
@@ -1122,7 +1149,7 @@ public final class AccessibilityEngine: @unchecked Sendable {
             var appChildrenRef: CFTypeRef?
             if AXUIElementCopyAttributeValue(appEl, kAXChildrenAttribute as CFString, &appChildrenRef) == .success,
                let appChildren = appChildrenRef as? [AXUIElement] {
-                for child in appChildren.prefix(12) {
+                for child in appChildren.prefix(12) where mayAsk() {
                     if CFEqual(child, rootEl) { continue }
                     let r = stringAttr(child, kAXRoleAttribute) ?? ""
                     if r == "AXMenu" || r == "AXPopover" || r == "AXSheet" {
@@ -1294,7 +1321,7 @@ public final class AccessibilityEngine: @unchecked Sendable {
 
                 let subrole = attrs[base + 0] as? String ?? ""
                 // While its name is being changed it is a field to write in.
-                let effectiveRole = Self.roleInList(role, subrole, isInSection: item.isInSection, inColumns: item.inColumns && focusedEl.map { CFEqual(el, $0) } != true)
+                var effectiveRole = Self.roleInList(role, subrole, isInSection: item.isInSection, inColumns: item.inColumns && focusedEl.map { CFEqual(el, $0) } != true)
                 let isItem = effectiveRole == "AX\(Self.itemRole)" && role != effectiveRole
 
                 if skipWebAreas && role == "AXWebArea" {
@@ -1334,6 +1361,13 @@ public final class AccessibilityEngine: @unchecked Sendable {
                     AXUIElementSetMessagingTimeout(titleEl, 0.10)
                     let tVals = multiAttrs(titleEl, staticAttrs.hitTestAttrs, count: staticAttrs.hitTestCount)
                     title = Self.firstNonEmptyStrings(tVals[4], tVals[1], tVals[2], tVals[3]) ?? ""
+                }
+
+                var emptyText: AXUIElement?
+                if !isInteractive, !isTextRole, Self.isPicked(role: role, name: title, isSelected: Self.extractBool(attrs[base + 8])) {
+                    isInteractive = true
+                    emptyText = self.emptyText(in: childrenRaw as? [AXUIElement] ?? [])
+                    effectiveRole = emptyText == nil ? "AX\(Self.itemRole)" : kAXTextAreaRole as String
                 }
 
                 let frame = Self.extractFrame(posRaw: attrs[base + 5], sizeRaw: attrs[base + 6])
@@ -1471,7 +1505,7 @@ public final class AccessibilityEngine: @unchecked Sendable {
                         let isEmptyRowOrCell = Self.rowOrCellRoles.contains(role) && title.isEmpty && trimmedVal.isEmpty
 
                         if !isEmptyRowOrCell && (!title.isEmpty || !trimmedVal.isEmpty || role == (kAXTextFieldRole as String) || role == (kAXTextAreaRole as String)) {
-                            let isFocused = focusedEl.map { CFEqual(el, $0) } ?? false
+                            let isFocused = focusedEl.map { focused in CFEqual(el, focused) || emptyText.map { CFEqual($0, focused) } == true } ?? false
                             let isEnabled = Self.extractBool(attrs[base + 7])
                             let isSelected = Self.extractBool(attrs[base + 8])
                             let isExpanded = Self.extractBool(attrs[base + 9])
@@ -1692,6 +1726,8 @@ public final class AccessibilityEngine: @unchecked Sendable {
                 webElementIDs.formUnion(got.webIDs)
                 snapshotCache.merge(got.snaps) { $1 }
                 listStarts.append(firstID)
+                openMenu = got.openMenu
+                openMenuIDs.formUnion(got.popupIDs)
             } else {
                 elementCache = got.cache
                 snapshotCache = got.snaps
@@ -1704,6 +1740,7 @@ public final class AccessibilityEngine: @unchecked Sendable {
                 seenScene = (pid, appName, windowsThen)
                 seenPopups = (got.popups, got.popupIDs)
                 openMenu = got.openMenu
+                openMenuIDs = got.popupIDs
                 replySteps = ReplySteps()
             }
             sheetBox = box
@@ -1730,7 +1767,7 @@ public final class AccessibilityEngine: @unchecked Sendable {
             windowFrame: windowFrame,
             screenSize: screenSize,
             elements: got.nodes,
-            secureFieldRects: got.secureRects,
+            secureFieldRects: got.secureRects + SensitiveSiteGuard.shared.partsToPaintOver(),
             elapsedMs: ms,
             staticAnchors: got.anchors,
             webMCPTools: webMCPTools,
@@ -1741,7 +1778,7 @@ public final class AccessibilityEngine: @unchecked Sendable {
             pageIDs: got.webIDs.union(got.webAnchorIDs).union(mergedPage.map { Set(($0.nodes + $0.anchors).map(\.id)) } ?? []),
             popupIDs: got.popupIDs,
             popups: got.popups,
-            isPartial: got.isPartial,
+            isPartial: got.isPartial || !mayAsk(),
             furtherCut: got.furtherCut,
             document: document,
             grid: grid
@@ -1876,7 +1913,7 @@ public final class AccessibilityEngine: @unchecked Sendable {
         }
 
         walk(rootEl, depth: 0, inWebArea: false)
-        return rects
+        return rects + SensitiveSiteGuard.shared.partsToPaintOver()
     }
 
     /// Every visible control of the list the model was shown this turn, in id order.
@@ -2004,15 +2041,30 @@ public final class AccessibilityEngine: @unchecked Sendable {
         let attempts = waitForTree ? 4 : 1
         for attempt in 0..<attempts {
             if attempt > 0 { usleep(60_000) }
-            if let url = pageURL(appEl: appEl) { return url }
+            var winObj: CFTypeRef?
+            if AXUIElementCopyAttributeValue(appEl, kAXFocusedWindowAttribute as CFString, &winObj) == .success,
+               let window = Self.asAXElement(winObj), let url = pageURL(window: window) { return url }
         }
         return nil
     }
 
-    private func pageURL(appEl: AXUIElement) -> String? {
-        var winObj: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(appEl, kAXFocusedWindowAttribute as CFString, &winObj) == .success,
-              let window = Self.asAXElement(winObj) else { return nil }
+    /// The addresses of the pages in the windows of browser `pid` that stand at `frames`, for `SensitiveSiteGuard`.
+    func pageURLs(pid: pid_t, at frames: [CGRect]) -> [(frame: CGRect, url: String)] {
+        guard pid > 0, !frames.isEmpty, isTrusted(prompt: false) else { return [] }
+        let appEl = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(appEl, 0.15)
+        var list: CFTypeRef?
+        AXUIElementCopyAttributeValue(appEl, kAXWindowsAttribute as CFString, &list)
+        return (list as? [AXUIElement] ?? []).compactMap { window in
+            let place = multiAttrs(window, [kAXPositionAttribute, kAXSizeAttribute] as CFArray, count: 2)
+            guard let stands = Self.extractFrame(posRaw: place[0], sizeRaw: place[1]),
+                  let frame = frames.first(where: { $0.insetBy(dx: -2, dy: -2).contains(stands) && stands.insetBy(dx: -2, dy: -2).contains($0) }),
+                  let url = pageURL(window: window) else { return nil }
+            return (frame, url)
+        }
+    }
+
+    private func pageURL(window: AXUIElement) -> String? {
         AXUIElementSetMessagingTimeout(window, 0.15)
         func address(_ raw: CFTypeRef?) -> String? {
             if let url = raw as? URL { return url.absoluteString }
@@ -2823,6 +2875,15 @@ public final class AccessibilityEngine: @unchecked Sendable {
         }
     }
 
+    /// The text of a box that holds none yet. It has no size of its own, so the box has to stand for it.
+    private func emptyText(in children: [AXUIElement]) -> AXUIElement? {
+        guard children.count == 1 else { return nil }
+        AXUIElementSetMessagingTimeout(children[0], 0.06)
+        let raw = multiAttrs(children[0], [kAXRoleAttribute, kAXPositionAttribute, kAXSizeAttribute] as CFArray, count: 3)
+        guard [kAXTextAreaRole as String, kAXTextFieldRole as String].contains(raw[0] as? String ?? ""), let frame = Self.extractFrame(posRaw: raw[1], sizeRaw: raw[2]) else { return nil }
+        return frame.width < 4 || frame.height < 4 ? children[0] : nil
+    }
+
     /// Press a cached AX element directly. Clicks its center instead only when it is certain that the element
     /// itself was not pressed.
     public func press(
@@ -2851,7 +2912,11 @@ public final class AccessibilityEngine: @unchecked Sendable {
         func ask(_ element: AXUIElement, _ node: AXNodeSnapshot) -> PressResult {
             if SheetGrid.isCell(id) { return PressResult(goTo(cell: node, element) ? .pressed : .notPressed, point: node.center, detail: "went to cell \(node.title)") }
             // An item of a collection or column view takes a click and nothing else. It answers a press with an error, a second later.
-            if node.role == Self.itemRole, let role = stringAttr(element, kAXRoleAttribute), [kAXGroupRole as String, kAXTextFieldRole as String].contains(role) { return PressResult(.notPressed, point: node.center, detail: "") }
+            // What the app has no kind for says that it was pressed, and nothing happens.
+            let isRow = node.role == Self.itemRole
+            if isRow || TargetResolver.isTextField(role: node.role), let role = stringAttr(element, kAXRoleAttribute), role == kAXUnknownRole as String || isRow && [kAXGroupRole as String, kAXTextFieldRole as String].contains(role) {
+                return PressResult(.notPressed, point: node.center, detail: "")
+            }
             let tried = pressOnce(element)
             return tried.outcome == .uncertain ? .uncertain("AXPress #\(id)", point: node.center) : PressResult(tried.outcome, point: node.center, detail: "AXPress #\(id)")
         }
@@ -2863,7 +2928,10 @@ public final class AccessibilityEngine: @unchecked Sendable {
             }
             // The app drew it anew since it was found, so it is asked once more with the new one.
             if let anew = lock.withLock({ elementCache[id] }), !CFEqual(anew, el), case let again = ask(anew, now), again.outcome != .notPressed { return again }
-            if now.isOutOfView { return PressResult(.notPressed, detail: PressTargetPolicy.furtherInListDetail(TargetResolver.describe(role: now.role, title: now.title, redactSecrets: privacyShieldEnabled), wasAsked: true)) }
+            if now.isOutOfView {
+                let what = TargetResolver.describe(role: now.role, title: now.title, redactSecrets: privacyShieldEnabled)
+                return PressResult(.notPressed, detail: TargetResolver.isTab(role: now.role) ? PressTargetPolicy.outOfReachDetail(what) : PressTargetPolicy.furtherInListDetail(what, wasAsked: true))
+            }
             return click(controlAt: now.center, id: id, backgroundOnly: backgroundOnly)
         }
         if result.outcome != .notPressed { notePressed(snap, id: id) }
@@ -2873,7 +2941,7 @@ public final class AccessibilityEngine: @unchecked Sendable {
     /// An open menu or list of macOS holds up its app: a press on something else arrives only once it is closed. The click of
     /// a person closes it by itself, so Benson closes it before it presses something else.
     private func closeMenu(before id: Int) {
-        let (menu, inPopup) = lock.withLock { (openMenu, seenPopups.ids) }
+        let (menu, inPopup) = lock.withLock { (openMenu, openMenuIDs) }
         guard let menu, !inPopup.contains(id) else { return }
         AXUIElementSetMessagingTimeout(menu, 0.3)
         func isOpen() -> Bool { frameAttr(menu).map { $0.width >= 4 && $0.height >= 4 } ?? false }
@@ -2934,8 +3002,19 @@ public final class AccessibilityEngine: @unchecked Sendable {
             return chooseOption(in: el, what: what, app: app)
         }
 
-        let preferClickAndType = shouldPreferClickAndType(for: el, inWebArea: inWebArea)
         let what = TargetResolver.describe(role: snap?.role ?? "", title: snap?.title ?? "", redactSecrets: privacyShieldEnabled)
+        if DateField.roles.contains(stringAttr(el, kAXRoleAttribute) ?? "") {
+            // Its boxes take keys, and keys go to the app in front.
+            if backgroundOnly, NSWorkspace.shared.frontmostApplication?.processIdentifier != app { return (false, snap?.center, "\(what) can only be filled in when its app is in front.") }
+            if InputInjector.shared.isSecureInputActive() { return (false, snap?.center, "Paused: macOS Secure Input active") }
+            switch makeReady(id: id, privacyShieldEnabled: privacyShieldEnabled, excludedAppNames: excludedAppNames) {
+            case .refused(let why): return (false, snap?.center, why)
+            case .ready(let node):
+                let written = writeDate(value, in: el, what: what)
+                return (written.ok, node.center, written.detail)
+            }
+        }
+        let preferClickAndType = shouldPreferClickAndType(for: el, inWebArea: inWebArea)
         let needsEnter = EnteredValue.isNeeded(role: snap?.role ?? "", inWebPage: inWebArea) && isInToolbar(el)
         /// Makes the app take what was just written, and tells what the field says then.
         func enter() -> SetResult {
@@ -3230,6 +3309,7 @@ public final class AccessibilityEngine: @unchecked Sendable {
     }
 
     private func formattedValueAttr(_ el: AXUIElement, role: String) -> String? {
+        if DateField.roles.contains(role) { return dateHeld(in: el)?.text }
         var val: CFTypeRef?
         guard AXUIElementCopyAttributeValue(el, kAXValueAttribute as CFString, &val) == .success, let val else {
             return nil

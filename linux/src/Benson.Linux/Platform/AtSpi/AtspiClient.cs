@@ -275,38 +275,73 @@ internal sealed class AtspiClient : IDisposable
     /// Everything below an object that has one of the roles and, when asked, is (or is not) in one of the states, in
     /// document order. The app searches its own tree, so a whole web page costs one call. Null when it cannot.
     /// </summary>
-    public async Task<List<AtspiRef>?> FindAsync(AtspiRef below, IReadOnlyList<int> roles, int? state, bool inState, int atMost)
+    public async Task<List<AtspiRef>?> FindAsync(AtspiRef below, IReadOnlyList<int> roles, int? state, bool inState, int atMost, TimeSpan? limit = null)
     {
         try
         {
             return await _bus.CallAsync(below.Bus, below.Path, CollectionIface, "GetMatches", "(aiia{ss}iaiiasib)uib",
                 (ref MessageWriter w) =>
                 {
-                    const int all = 1, any = 2, none = 3;
-                    w.WriteStructureStart();
-                    var states = new int[2];
-                    if (state is { } s) states[s / 32] = unchecked((int)(1u << (s % 32)));
-                    w.WriteArray(states);
-                    w.WriteInt32(inState ? all : none);
-                    ArrayStart attributes = w.WriteDictionaryStart();
-                    w.WriteDictionaryEnd(attributes);
-                    w.WriteInt32(all);
-                    var bits = new int[4];
-                    foreach (int role in roles) if (role is > 0 and < 128) bits[role / 32] |= unchecked((int)(1u << (role % 32)));
-                    w.WriteArray(bits);
-                    w.WriteInt32(roles.Count == 0 ? all : any);
-                    w.WriteArray(Array.Empty<string>());
-                    w.WriteInt32(all);
-                    w.WriteBool(false);
-                    w.WriteUInt32(1);
+                    WriteRule(ref w, roles, state, inState);
+                    w.WriteUInt32(InOrder);
                     w.WriteInt32(atMost);
                     w.WriteBool(true);
-                }, ReadRefArray, CallTimeout).ConfigureAwait(false);
+                }, ReadRefArray, limit ?? CallTimeout).ConfigureAwait(false);
         }
         catch
         {
             return null;
         }
+    }
+
+    /// <summary>
+    /// The same, for what comes after <paramref name="start"/> in the document. That has to be in <paramref name="within"/>,
+    /// or the app goes on beyond it. Never ask for what comes before it that way: the app calls itself once for each part that it passes.
+    /// </summary>
+    public async Task<List<AtspiRef>?> FindAfterAsync(AtspiRef within, AtspiRef start, IReadOnlyList<int> roles, int? state, bool inState, int atMost)
+    {
+        try
+        {
+            var found = await _bus.CallAsync(within.Bus, within.Path, CollectionIface, "GetMatchesFrom", "o(aiia{ss}iaiiasib)uuib",
+                (ref MessageWriter w) =>
+                {
+                    const uint wholeTree = 2;
+                    w.WriteObjectPath(start.Path);
+                    WriteRule(ref w, roles, state, inState);
+                    w.WriteUInt32(InOrder);
+                    w.WriteUInt32(wholeTree);
+                    w.WriteInt32(atMost);
+                    w.WriteBool(true);
+                }, ReadRefArray, CallTimeout).ConfigureAwait(false);
+            // It goes through the last part of the document twice.
+            return [.. found.Distinct()];
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private const uint InOrder = 1;
+
+    private static void WriteRule(ref MessageWriter w, IReadOnlyList<int> roles, int? state, bool inState)
+    {
+        const int all = 1, any = 2, none = 3;
+        w.WriteStructureStart();
+        var states = new int[2];
+        if (state is { } s) states[s / 32] = unchecked((int)(1u << (s % 32)));
+        w.WriteArray(states);
+        w.WriteInt32(inState ? all : none);
+        ArrayStart attributes = w.WriteDictionaryStart();
+        w.WriteDictionaryEnd(attributes);
+        w.WriteInt32(all);
+        var bits = new int[4];
+        foreach (int role in roles) if (role is > 0 and < 128) bits[role / 32] |= unchecked((int)(1u << (role % 32)));
+        w.WriteArray(bits);
+        w.WriteInt32(roles.Count == 0 ? all : any);
+        w.WriteArray(Array.Empty<string>());
+        w.WriteInt32(all);
+        w.WriteBool(false);
     }
 
     /// <summary>The words next to a field that say what it is for.</summary>
@@ -362,14 +397,29 @@ internal sealed class AtspiClient : IDisposable
         }
     }
 
+    /// <summary>The number of its role, by which <see cref="FindAsync"/> finds it. 0 when there is no answer.</summary>
+    public async Task<uint> GetRoleAsync(AtspiRef obj)
+    {
+        try
+        {
+            return await _bus.CallAsync(obj.Bus, obj.Path, AccessibleIface, "GetRole", null, null,
+                static (Message m, object? _) => m.GetBodyReader().ReadUInt32(), CallTimeout).ConfigureAwait(false);
+        }
+        catch
+        {
+            return 0;
+        }
+    }
+
     public async Task<string> GetRoleNameAsync(AtspiRef obj)
     {
         try
         {
             if (Gtk4Of(obj.Bus) is not null)
             {
-                string its = AtspiRoles.NameOf(await _bus.CallAsync(obj.Bus, obj.Path, AccessibleIface, "GetRole", null, null,
-                    static (Message m, object? _) => m.GetBodyReader().ReadUInt32(), CallTimeout).ConfigureAwait(false));
+                uint number = await GetRoleAsync(obj).ConfigureAwait(false);
+                if (number == 0) return string.Empty;
+                string its = AtspiRoles.NameOf(number);
                 return its switch
                 {
                     // One of the options of a list has the number of a kind of dialog there.
@@ -800,11 +850,20 @@ internal sealed class AtspiClient : IDisposable
         }
     }
 
-    public async Task<double?> GetCurrentValueAsync(AtspiRef obj)
+    public Task<double?> GetCurrentValueAsync(AtspiRef obj) => GetNumberAsync(obj, "CurrentValue");
+
+    /// <summary>The number in it, and the smallest and the largest that it takes.</summary>
+    public async Task<(double? Number, double? Min, double? Max)> GetValueAndRangeAsync(AtspiRef obj)
+    {
+        var (number, min, max) = (GetNumberAsync(obj, "CurrentValue"), GetNumberAsync(obj, "MinimumValue"), GetNumberAsync(obj, "MaximumValue"));
+        return (await number.ConfigureAwait(false), await min.ConfigureAwait(false), await max.ConfigureAwait(false));
+    }
+
+    private async Task<double?> GetNumberAsync(AtspiRef obj, string property)
     {
         try
         {
-            var v = await _bus.GetPropertyAsync(obj.Bus, obj.Path, ValueIface, "CurrentValue", CallTimeout).ConfigureAwait(false);
+            var v = await _bus.GetPropertyAsync(obj.Bus, obj.Path, ValueIface, property, CallTimeout).ConfigureAwait(false);
             return v.Type == VariantValueType.Double ? v.GetDouble() : null;
         }
         catch

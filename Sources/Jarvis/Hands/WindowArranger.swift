@@ -3,7 +3,7 @@ import ApplicationServices
 import CoreGraphics
 import Foundation
 
-/// Puts one window on a half, in a corner or across the screen, and reports what the window did.
+/// Puts one window on a half, in a corner, across the screen or in full screen, and reports what the window did.
 ///
 /// macOS answers "done" to a request to move a full-screen window and then ignores it, and an app may refuse a size or
 /// put its window back. So a full-screen window leaves full screen first, and the window's own frame decides whether it
@@ -13,6 +13,8 @@ public enum WindowArranger {
     public enum Layout: String, Sendable, Equatable, CaseIterable {
         case left, right, top, bottom, maximize
         case topLeft = "top_left", topRight = "top_right", bottomLeft = "bottom_left", bottomRight = "bottom_right"
+        /// macOS's own, on a desktop by itself. `maximize` keeps the window on this one.
+        case fullScreen = "full_screen"
 
         /// "left", "right half", "tile left", "top-left corner", "full": what a model or a saved skill may write. Half without
         /// a side is the left half.
@@ -25,6 +27,7 @@ public enum WindowArranger {
             case (_, true): self = isLeft ? .bottomLeft : isRight ? .bottomRight : .bottom
             default:
                 if isLeft { self = .left } else if isRight { self = .right } else if words.contains("half") { self = .left }
+                else if Self.isFullScreen(raw) { self = .fullScreen }
                 else if !words.isDisjoint(with: ["max", "maximize", "maximise", "full", "fill", "zoom"]) { self = .maximize }
                 else { return nil }
             }
@@ -36,9 +39,27 @@ public enum WindowArranger {
         public static func isOnlyAPlace(_ raw: String) -> Bool {
             Layout(raw) != nil && words(raw).isSubset(of: [
                 "left", "right", "top", "upper", "bottom", "lower", "half", "side", "corner", "quarter", "tile", "snap", "move", "the", "of", "on", "in", "to", "screen",
-                "window", "max", "maximize", "maximise", "full", "fill", "zoom"
+                "window", "max", "maximize", "maximise", "full", "fill", "zoom", "fullscreen"
             ])
         }
+
+        /// Whether the words say "full screen" and not only that something should fill it.
+        static func isFullScreen(_ said: String) -> Bool {
+            let words = said.lowercased().split { !$0.isLetter }
+            return (words.contains("fullscreen") || zip(words, words.dropFirst()).contains { $0 == "full" && $1 == "screen" })
+                && !words.contains { ["max", "maximize", "maximise", "fill", "zoom"].contains($0) }
+        }
+
+        /// The words that name this place. A model may well write a place that nobody has said yet.
+        var ownWords: [String] { isWholeScreen ? [] : rawValue.split(separator: "_").map(String.init) }
+        var isWholeScreen: Bool { self == .maximize || self == .fullScreen }
+
+        /// How often each word was said.
+        static func wordCounts(_ said: String) -> [String: Int] {
+            said.lowercased().split { !$0.isLetter }.reduce(into: [:]) { $0[String($1), default: 0] += 1 }
+        }
+
+        static func isFull(_ word: String) -> Bool { ["max", "maximize", "maximise", "full", "fill", "zoom", "fullscreen"].contains(word) }
 
         var isRight: Bool { [.right, .topRight, .bottomRight].contains(self) }
         var isBottom: Bool { [.bottom, .bottomLeft, .bottomRight].contains(self) }
@@ -64,6 +85,7 @@ public enum WindowArranger {
             case .left, .right, .top, .bottom: return "on the \(rawValue) half"
             case .topLeft, .topRight, .bottomLeft, .bottomRight: return "in the \(rawValue.replacingOccurrences(of: "_", with: " ")) corner"
             case .maximize: return "across the screen"
+            case .fullScreen: return "in full screen"
             }
         }
     }
@@ -75,11 +97,14 @@ public enum WindowArranger {
         public var isFullScreen: Bool
         /// The window is in the Dock.
         public var isMinimized: Bool
+        /// It is this window itself that is in macOS full screen.
+        public var hasOwnSpace: Bool
 
-        public init(frame: CGRect, isFullScreen: Bool = false, isMinimized: Bool = false) {
+        public init(frame: CGRect, isFullScreen: Bool = false, isMinimized: Bool = false, hasOwnSpace: Bool = false) {
             self.frame = frame
             self.isFullScreen = isFullScreen
             self.isMinimized = isMinimized
+            self.hasOwnSpace = hasOwnSpace
         }
     }
 
@@ -90,11 +115,13 @@ public enum WindowArranger {
         case noWindow
         case stillFullScreen
         case didNotMove(CGRect)
+        /// It has no full screen, so it was made to fill the screen where it is.
+        case onlyFills
         case interrupted
 
         public var worked: Bool {
             switch self {
-            case .arranged, .ownSize: return true
+            case .arranged, .ownSize, .onlyFills: return true
             case .noWindow, .stillFullScreen, .didNotMove, .interrupted: return false
             }
         }
@@ -106,6 +133,7 @@ public enum WindowArranger {
             case .noWindow: return "\(app) has no window to move."
             case .stillFullScreen: return "I couldn't get \(app) out of full screen."
             case .didNotMove: return "\(app) didn't let me move its window."
+            case .onlyFills: return "\(app) can't go full screen, so its window fills the screen."
             }
         }
 
@@ -120,6 +148,7 @@ public enum WindowArranger {
             case .stillFullScreen: return "\(app) did not leave full screen, so its window can't be moved"
             case .didNotMove(let frame):
                 return "\(app)'s window did not move: it is still at \(Int(frame.minX)),\(Int(frame.minY)), \(Int(frame.width))x\(Int(frame.height))"
+            case .onlyFills: return "\(app) did not go full screen, so its window is across the screen instead"
             case .interrupted: return "stopped before \(app) was arranged"
             }
         }
@@ -132,7 +161,7 @@ public enum WindowArranger {
 
     /// How far an edge may be off: terminals round to whole characters, and tiled windows may keep a margin.
     static let tolerance: CGFloat = 24
-    /// Leaving full screen is an animation of about a second.
+    /// Leaving full screen, or going into it, is an animation of about a second.
     static let leaveFullScreenSeconds = 4.0
     static let tries = 3
 
@@ -165,6 +194,7 @@ public enum WindowArranger {
                 now = await window.state() ?? now
             }
         }
+        if layout == .fullScreen { return now.hasOwnSpace ? .arranged(leftFullScreen: false) : await goFullScreen(window) }
         let wasFullScreen = now.isFullScreen
         if wasFullScreen {
             guard await window.leaveFullScreen() else { return .stillFullScreen }
@@ -206,6 +236,23 @@ public enum WindowArranger {
         return .didNotMove(now.frame)
     }
 
+    /// What macOS does with the green button. A window that has no full screen fills the screen where it is.
+    @MainActor
+    private static func goFullScreen(_ window: WindowActing) async -> Outcome {
+        func isThere() async -> Bool { await window.state()?.hasOwnSpace == true }
+        if await window.enterFullScreen() {
+            for poll in 1...Int(leaveFullScreenSeconds / 0.1) {
+                await window.pause(seconds: 0.1)
+                if window.isInterrupted() { return .interrupted }
+                if await isThere() { return .arranged(leftFullScreen: false) }
+                // Asked while macOS was still sliding to the window's Space, it is ignored: ask again.
+                if poll % 15 == 0 { _ = await window.enterFullScreen() }
+            }
+        }
+        let filled = await run(.maximize, on: window)
+        return filled.worked ? .onlyFills : filled
+    }
+
     /// Reads the frame until it fits, and once more a moment later: some apps put their window back.
     @MainActor
     private static func settle(on wanted: CGRect, window: WindowActing) async -> WindowState? {
@@ -231,6 +278,8 @@ public protocol WindowActing {
     /// Out of the Dock.
     func bringBack() async
     func leaveFullScreen() async -> Bool
+    /// False when the window has no full screen.
+    func enterFullScreen() async -> Bool
     func visibleArea() async -> CGRect
     func place(_ frame: CGRect) async
     /// macOS's own tiling, for a window that ignores a direct move.
@@ -294,7 +343,9 @@ struct LiveWindow: WindowActing {
             AXUIElementSetMessagingTimeout(window.value, 0.4)
             guard let frame = Self.frame(window.value) else { return nil }
             let full = Self.isOn(window.value, "AXFullScreen")
-            return .init(frame: frame, isFullScreen: full || SpaceProbe.isFullScreenSpaceInFront(), isMinimized: Self.isOn(window.value, kAXMinimizedAttribute))
+            return .init(
+                frame: frame, isFullScreen: full || SpaceProbe.isFullScreenSpaceInFront(), isMinimized: Self.isOn(window.value, kAXMinimizedAttribute), hasOwnSpace: full
+            )
         }.value
     }
 
@@ -314,6 +365,15 @@ struct LiveWindow: WindowActing {
                 return AXUIElementSetAttributeValue(window.value, "AXFullScreen" as CFString, kCFBooleanFalse) == .success
             }
             return AXUIElementPerformAction(window.value, kAXRaiseAction as CFString) == .success
+        }.value
+    }
+
+    func enterFullScreen() async -> Bool {
+        let window = self.window
+        return await Task.detached(priority: .userInitiated) {
+            var canBeSet: DarwinBoolean = false
+            guard AXUIElementIsAttributeSettable(window.value, "AXFullScreen" as CFString, &canBeSet) == .success, canBeSet.boolValue else { return false }
+            return AXUIElementSetAttributeValue(window.value, "AXFullScreen" as CFString, kCFBooleanTrue) == .success
         }.value
     }
 

@@ -7,7 +7,7 @@ import Foundation
 final class IncomingAnswer {
     /// On a page that never rests, the answer after this many requests is used in any case. The first is given up at the
     /// first change, and the second is waited for (`isWaitedFor`).
-    static let maxAsksPerLook = 2
+    nonisolated static let maxAsksPerLook = 2
 
     private enum Fate { case open, used, dropped }
     private var fate = Fate.open
@@ -38,6 +38,17 @@ final class IncomingAnswer {
         case "open_app", "open_url", "web_search": return false
         case "arrange_window": return step.target?.contains { !$0.isWhitespace } != true
         default: return true
+        }
+    }
+
+    /// Drops the answer when the page that was still opening is there within `ms`: the model is asked again with the page in
+    /// view. Later than that, the answer that is on its way comes sooner than a new one would.
+    func watch(_ page: Task<ToolExecResult, Never>, forMs ms: Int) {
+        guard fate == .open else { return }
+        let sentAt = ProcessInfo.processInfo.systemUptime
+        Task { @MainActor [weak self] in
+            let result = await page.value
+            if result.ok, (ProcessInfo.processInfo.systemUptime - sentAt) * 1000 < Double(ms) { self?.drop() }
         }
     }
 
@@ -74,4 +85,21 @@ final class IncomingAnswer {
         watching?.cancel()
         await watching?.value
     }
+}
+
+/// How often the model was asked about one look already, because the screen changed or the user said more before anything
+/// of the answer was used.
+struct GivenUpAsks {
+    /// All of them. Each is paid for.
+    private(set) var count = 0
+    /// Those from before the page was there. The page itself was not asked about yet, so they do not use up its tries.
+    private var beforePage = 0
+
+    mutating func add() { count += 1 }
+    /// The last one does not count after all: it was answered, or never sent.
+    mutating func takeBack() { count -= 1 }
+    mutating func wereBeforeThePage() { beforePage = count }
+
+    var nextIsWaitedFor: Bool { count > beforePage }
+    var nextMayGoStale: Bool { count - beforePage < IncomingAnswer.maxAsksPerLook }
 }

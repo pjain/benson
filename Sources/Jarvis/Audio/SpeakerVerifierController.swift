@@ -17,8 +17,8 @@ import os
 /// - Persists **only** a 256-float L2-normalized centroid per audio input device UID (`~1 KB` JSON written
 ///   atomically at mode `0600` to `~/Library/Application Support/Jarvis/voice_profiles.json`). Zero raw audio
 ///   is ever written to disk.
-/// - Always fails open (`(true, nil)`) when disabled, unsupported, not enrolled for the active device, or
-///   when the CoreML model is unavailable.
+/// - Checks nothing while it is disabled, unsupported, without a voice or without its model on disk. Once it is on, words it
+///   cannot check do not count as the user's: a microphone it was not set up with is compared with the voice from the others.
 @MainActor
 public final class SpeakerVerifierController {
     public static let shared = SpeakerVerifierController()
@@ -34,7 +34,8 @@ public final class SpeakerVerifierController {
     public nonisolated static let minimumEnforceDurationSeconds: Double = 1.2
     public nonisolated static let defaultSimilarityThreshold: Float = 0.52
     private nonisolated static let minimumClipSamples: Int = 8_000     // 0.5 s minimum for embedding extraction
-    private nonisolated static let minimumAdaptSamples: Int = 19_200   // 1.2 s minimum for EMA adaptation
+    /// A single syllable: less than this says nothing about a voice.
+    private nonisolated static let shortestClipSamples: Int = 4_800
 
     /// Returns `true` only on macOS 15.0+, avoiding the macOS 14 `libBNNS` CoreML prediction crash.
     public nonisolated static var isSupportedOnThisOS: Bool {
@@ -47,6 +48,11 @@ public final class SpeakerVerifierController {
     private struct LockState: Sendable {
         var enabled: Bool = false
         var isModelLoaded: Bool = false
+        /// The model is in memory, with or without Voice ID.
+        var canTellVoices: Bool = false
+        var isModelInstalled: Bool = false
+        /// When the voice was last known for certain (uptime).
+        var knownAt: Double?
         var hasAnyProfile: Bool = false
         var threshold: Float = SpeakerVerifierController.defaultSimilarityThreshold
     }
@@ -74,7 +80,9 @@ public final class SpeakerVerifierController {
     private var activeDownloadTask: Task<Bool, Never>?
     private var warmLoadTask: Task<Void, Never>?
 
-    public private(set) var isModelInstalled: Bool = false
+    public private(set) var isModelInstalled: Bool = false {
+        didSet { let isIt = isModelInstalled; stateLock.withLock { $0.isModelInstalled = isIt } }
+    }
     public private(set) var isDownloading: Bool = false
     public private(set) var statusNote: String = ""
     public var onStateChanged: (@MainActor () -> Void)?
@@ -110,9 +118,10 @@ public final class SpeakerVerifierController {
         stateLock.withLock { $0.hasAnyProfile }
     }
 
-    /// `true` when supported on this OS, enabled, enrolled, and the CoreML model is loaded in memory.
+    /// `true` when supported on this OS, enabled, enrolled, and the CoreML model is on disk. While that is still loading,
+    /// a check waits for it: nobody gets through because Benson has just been opened.
     public nonisolated var isReadyForVerification: Bool {
-        stateLock.withLock { Self.isSupportedOnThisOS && $0.enabled && $0.hasAnyProfile && $0.isModelLoaded }
+        stateLock.withLock { Self.isSupportedOnThisOS && $0.enabled && $0.hasAnyProfile && $0.isModelInstalled }
     }
 
     public var enrolledDeviceIDs: [String] {
@@ -129,10 +138,14 @@ public final class SpeakerVerifierController {
 
     internal init(profilesURL: URL) {
         self.profilesURL = profilesURL
-        self.isModelInstalled = Self.isModelCachedOnDisk()
+        let isInstalled = Self.isModelCachedOnDisk()
+        self.isModelInstalled = isInstalled
         let loaded = Self.loadStoreFromDisk(at: profilesURL)
         self.store = loaded
-        self.stateLock.withLock { $0.hasAnyProfile = !loaded.profiles.isEmpty }
+        self.stateLock.withLock {
+            $0.hasAnyProfile = !loaded.profiles.isEmpty
+            $0.isModelInstalled = isInstalled
+        }
     }
 
     // MARK: - Paths & Cache Inspection
@@ -208,21 +221,49 @@ public final class SpeakerVerifierController {
                     self.stateLock.withLock { $0.isModelLoaded = true }
                     self.statusNote = ""
                 } else {
-                    if loaded {
-                        await self.worker.unload()
-                    }
                     self.stateLock.withLock { $0.isModelLoaded = false }
                 }
                 self.onStateChanged?()
             }
         } else {
+            // The model stays: `CallerVoice` tells voices apart with it, without Voice ID.
             stateLock.withLock { $0.isModelLoaded = false }
-            let w = worker
-            Task.detached(priority: .utility) {
-                await w.unload()
-            }
             onStateChanged?()
         }
+    }
+
+    // MARK: - Telling voices apart, without Voice ID
+
+    /// The voices of what is heard can be compared (macOS 15 and later, once the model is there).
+    nonisolated var canTellVoices: Bool { stateLock.withLock { $0.canTellVoices } }
+
+    /// The model is in memory (or no longer). Voice ID uses it only when it is switched on.
+    nonisolated func noteModel(loaded: Bool) {
+        stateLock.withLock {
+            $0.isModelLoaded = loaded && $0.enabled
+            $0.canTellVoices = loaded
+        }
+    }
+
+    /// Loads the model if it is on this Mac. `download` fetches it first: it comes with the voice pack.
+    func prepareToTellVoices(download: Bool = false) {
+        guard #available(macOS 15.0, *) else { return }
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            if !Self.isModelCachedOnDisk() {
+                guard download, await self.downloadModelIfNeeded() else { return }
+            }
+            let loaded = await self.worker.load(from: Self.cachedModelURL())
+            self.stateLock.withLock { $0.canTellVoices = loaded }
+        }
+    }
+
+    /// The voice in this audio. Nil without the model, or with too little speech.
+    nonisolated func hear(_ pcm16k: [Int16]) async -> CallerVoice.Heard? {
+        guard #available(macOS 15.0, *), canTellVoices else { return nil }
+        let speech = CallerVoice.speech(pcm16k, atLeast: CallerVoice.shortestSeconds)
+        guard !speech.isEmpty, let voice = await worker.extractEmbedding(pcm16k: speech), voice.count == Self.embeddingDim else { return nil }
+        return CallerVoice.Heard(voice: voice, seconds: Double(speech.count) / Double(Self.sampleRate))
     }
 
     /// Deletes the downloaded embedding model (from Settings > Local Models). The enrolled voice
@@ -231,6 +272,9 @@ public final class SpeakerVerifierController {
         guard activeDownloadTask == nil else { return }
         let keepEnabled = isEnabled
         setEnabled(false)
+        stateLock.withLock { $0.canTellVoices = false }
+        let worker = worker
+        Task { await worker.unload() }
         try? FileManager.default.removeItem(at: Self.cachedModelURL())
         isModelInstalled = Self.isModelCachedOnDisk()
         statusNote = ""
@@ -275,10 +319,7 @@ public final class SpeakerVerifierController {
 
             if Self.isModelCachedOnDisk() {
                 if await self.worker.load(from: modelURL) {
-                    self.stateLock.withLock { $0.isModelLoaded = self.isEnabled }
-                    if !self.isEnabled {
-                        await self.worker.unload()
-                    }
+                    self.noteModel(loaded: true)
                     self.statusNote = ""
                     progress?("Speaker model ready.")
                     return true
@@ -339,13 +380,7 @@ public final class SpeakerVerifierController {
                 return false
             }
 
-            if self.isEnabled {
-                self.stateLock.withLock { $0.isModelLoaded = true }
-            } else {
-                // Verified on disk; release RAM until the user enrolls or enables speaker verification.
-                await self.worker.unload()
-                self.stateLock.withLock { $0.isModelLoaded = false }
-            }
+            self.noteModel(loaded: true)
             self.statusNote = ""
             progress?("Speaker model ready.")
             return true
@@ -503,102 +538,75 @@ public final class SpeakerVerifierController {
         onStateChanged?()
     }
 
-    /// Verifies a 16 kHz mono Int16 utterance against the enrolled centroid for `deviceID`.
-    /// Fails open `(true, nil)` when disabled, unsupported, not enrolled, or model unavailable.
-    public func verify(
-        pcm16k: [Int16],
-        deviceID: String = "default"
-    ) async -> (accepted: Bool, score: Float?) {
-        guard #available(macOS 15.0, *),
-              isEnabled,
-              pcm16k.count >= Self.minimumClipSamples else {
-            return (true, nil)
+    /// Whether something that was said is in the voice that was set up. Nil when Voice ID is off and there is nothing to check.
+    /// `learns`: what is surely that voice makes the saved one a little better.
+    func check(pcm16k: [Int16], deviceID: String = "default", learns: Bool = false) async -> VoiceCheck? {
+        guard #available(macOS 15.0, *), isReadyForVerification else { return nil }
+        let base = defaultThreshold
+        let (clip, seconds) = await Task.detached(priority: .userInitiated) { () -> ([Int16], Double?) in
+            guard let voice = VoiceIDRecording.voice(in: pcm16k) else { return (pcm16k, nil) }
+            return (voice.samples, voice.seconds)
+        }.value
+        guard clip.count >= Self.shortestClipSamples else { return .init(answer: .unsure, score: nil, speechSeconds: seconds) }
+        guard await ensureModelLoadedIfInstalled(), let embedding = await worker.extractEmbedding(pcm16k: clip) else {
+            return .init(answer: .failed, score: nil, speechSeconds: seconds)
         }
-
-        let key = Self.normalizedDeviceID(deviceID)
-        guard let profile = store.profiles[key],
-              profile.centroid.count == Self.embeddingDim else {
-            return (true, nil)
-        }
-
-        guard await ensureModelLoadedIfInstalled(),
-              let emb = await worker.extractEmbedding(pcm16k: pcm16k),
-              emb.count == Self.embeddingDim else {
-            return (true, nil)
-        }
-
-        let score = Self.cosineSimilarity(emb, profile.centroid)
-        guard score.isFinite else {
-            return (true, nil)
-        }
-        let threshold = Self.acceptanceThreshold(
-            base: defaultThreshold,
-            clipSeconds: Double(pcm16k.count) / Double(Self.sampleRate)
-        )
-        return (score >= threshold, score)
+        let result = VoiceCheck.judge(score: likeness(of: embedding, deviceID: deviceID), speechSeconds: seconds, base: base)
+        if result.answer == .yes { stateLock.withLock { $0.knownAt = ProcessInfo.processInfo.systemUptime } }
+        if learns, result.isWorthLearning { learn(from: embedding, deviceID: deviceID) }
+        return result
     }
 
-    /// Verifies a spoken approval. Unlike `verify`, a clip that is too short to embed is reported
-    /// as `.tooShort` instead of being accepted, so a quick "confirm" from another voice cannot
-    /// slip past an enrolled Voice ID.
-    public func verifyForApproval(
-        pcm16k: [Int16],
-        deviceID: String = "default"
-    ) async -> ApprovalCheck {
-        guard #available(macOS 15.0, *), isEnabled else {
-            return .unavailable
-        }
-        let key = Self.normalizedDeviceID(deviceID)
-        guard let profile = store.profiles[key],
-              profile.centroid.count == Self.embeddingDim else {
-            return .unavailable
-        }
-        guard pcm16k.count >= Self.minimumClipSamples else {
-            return .tooShort
-        }
-        guard await ensureModelLoadedIfInstalled(),
-              let emb = await worker.extractEmbedding(pcm16k: pcm16k),
-              emb.count == Self.embeddingDim else {
-            return .unavailable
-        }
-        let score = Self.cosineSimilarity(emb, profile.centroid)
-        guard score.isFinite else {
-            return .unavailable
-        }
-        let threshold = Self.acceptanceThreshold(
-            base: defaultThreshold,
-            clipSeconds: Double(pcm16k.count) / Double(Self.sampleRate)
-        )
-        return score >= threshold ? .accepted(score: score) : .rejected(score: score)
+    /// How long ago the voice was last known for certain.
+    nonisolated var secondsSinceKnown: Double? {
+        stateLock.withLock { $0.knownAt }.map { ProcessInfo.processInfo.systemUptime - $0 }
     }
 
-    /// Slowly adapts an existing device centroid (`alpha = 0.05` EMA) from what was said with Push-to-Talk or a manual
-    /// trigger. Anyone can press a button, and a video may be playing, so only a voice that passes counts.
-    public func adaptFromVerifiedUtterance(pcm16k: [Int16], deviceID: String = "default") async {
-        guard #available(macOS 15.0, *),
-              isEnabled,
-              pcm16k.count >= Self.minimumAdaptSamples else {
-            return
+    /// Against the voice saved for this microphone. One that Voice ID was not set up with hears the same person, so there
+    /// the closest of the others counts.
+    func likeness(of embedding: [Float], deviceID: String) -> Float? {
+        guard embedding.count == Self.embeddingDim else { return nil }
+        if let own = store.profiles[Self.normalizedDeviceID(deviceID)], own.centroid.count == Self.embeddingDim {
+            return Self.cosineSimilarity(embedding, own.centroid)
         }
+        return store.profiles.values.filter { $0.centroid.count == Self.embeddingDim }
+            .map { Self.cosineSimilarity(embedding, $0.centroid) }.max()
+    }
 
+    private func learn(from embedding: [Float], deviceID: String) {
         let key = Self.normalizedDeviceID(deviceID)
-        guard var profile = store.profiles[key],
-              profile.centroid.count == Self.embeddingDim,
-              await ensureModelLoadedIfInstalled(),
-              let emb = await worker.extractEmbedding(pcm16k: pcm16k),
-              emb.count == Self.embeddingDim else {
-            return
-        }
-
-        guard let blended = Self.adapted(profile.centroid, by: emb, threshold: defaultThreshold) else { return }
-        guard blended.count == Self.embeddingDim, Self.hasNonZeroNorm(blended) else {
-            return
-        }
+        guard var profile = store.profiles[key], profile.centroid.count == Self.embeddingDim,
+              let blended = Self.adapted(profile.centroid, by: embedding, threshold: VoiceCheck.learningScore),
+              Self.hasNonZeroNorm(blended) else { return }
         profile.centroid = blended
         profile.sampleCount += 1
         profile.updatedAt = Date()
         store.profiles[key] = profile
         _ = persistStore()
+    }
+
+    /// A spoken approval needs a clear yes. A word or two that could be anybody's have to be said again or clicked, unless
+    /// the question is a small one (`VoiceCheck.allowsApproval`), and so has everything while voices cannot be checked.
+    /// `others`: whether someone else was heard in the given seconds.
+    func verifyForApproval(
+        pcm16k: [Int16], deviceID: String = "default", isMinor: Bool = false, others: (Double) -> Bool = { _ in true }
+    ) async -> ApprovalCheck {
+        let known = secondsSinceKnown
+        guard let check = await check(pcm16k: pcm16k, deviceID: deviceID) else { return .unavailable }
+        let result = Self.approval(check, isMinor: isMinor, known: known, others: known.map(others) ?? true)
+        var isWavedThrough = false
+        if check.answer == .unsure, case .accepted = result { isWavedThrough = true }
+        AppState.shared.appendLog(check.summary + (isWavedThrough ? ", enough for a small question" : ""))
+        return result
+    }
+
+    nonisolated static func approval(_ check: VoiceCheck, isMinor: Bool = false, known: Double? = nil, others: Bool = true) -> ApprovalCheck {
+        if check.allowsApproval(isMinor: isMinor, known: known, others: others) { return .accepted(score: check.score ?? 0) }
+        return switch check.answer {
+        case .yes: .accepted(score: check.score ?? 0)
+        case .no: .rejected(score: check.score ?? 0)
+        case .unsure, .failed: .tooShort
+        }
     }
 
     /// Nil when `sample` is not the same voice.
@@ -717,7 +725,8 @@ public final class SpeakerVerifierController {
             && !isStop
     }
 
-    /// Similarity threshold for a clip of `clipSeconds`.
+    /// Similarity threshold for `clipSeconds` of speech. Measured with 32 sentences of one person at a Mac: 0.7 s of speech
+    /// score 0.63 (0.47 and up in 19 of 20), 1.5 s score 0.79; different people at one microphone mostly stay under 0.41.
     public nonisolated static func acceptanceThreshold(base: Float, clipSeconds: Double) -> Float {
         guard clipSeconds.isFinite, clipSeconds < minimumEnforceDurationSeconds else { return base }
         return max(0.30, base - shortClipThresholdRelief)
@@ -727,10 +736,10 @@ public final class SpeakerVerifierController {
     public enum ApprovalCheck: Equatable, Sendable {
         case accepted(score: Float)
         case rejected(score: Float)
-        /// Enrolled for this microphone, but the clip is too short to verify. The approval must be
-        /// repeated or clicked; it is never waved through.
+        /// Too few words to tell, or the voice could not be checked. The approval must be
+        /// repeated or clicked. Only for a small question can a word or two be enough.
         case tooShort
-        /// Voice ID cannot run here (not enrolled for this microphone, or the model is unavailable).
+        /// Voice ID is off.
         case unavailable
     }
 

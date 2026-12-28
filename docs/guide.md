@@ -38,7 +38,7 @@ The Windows app is a native .NET port in [`windows/`](../windows/). Its [README]
 
 ### Linux
 
-Needs a 64-bit x86 or ARM PC with Ubuntu 22.04 or later, Debian 12, Fedora 40 or later, or a similar distribution. An **X11 session** (Xfce, Cinnamon, MATE and others, or KDE Plasma and GNOME where your system still has it) gets everything. **Wayland** (GNOME, KDE Plasma) is experimental: Benson sees the screen and clicks and types through the desktop's screen-sharing portal, but cannot stop when you press Esc twice or move the mouse.
+Needs a 64-bit x86 or ARM PC with Ubuntu 22.04 or later, Debian 12, Fedora 40 or later, or a similar distribution. An **X11 session** (Xfce, Cinnamon, MATE and others, or KDE Plasma and GNOME where your system still has it) gets everything. **Wayland** (GNOME, KDE Plasma) is experimental: Benson sees the screen and clicks and types through the desktop's screen-sharing portal, but cannot stop when you press Esc twice or move the mouse. It takes no pictures of the screen while a hidden app has a window open.
 
 1. **Download** `Benson-…-linux-x64.tar.gz` from [Releases](https://github.com/kenveroworks/benson/releases/latest) (`linux-arm64` on an ARM PC).
 2. **Unpack and install** for your user, no root needed:
@@ -55,18 +55,33 @@ On X11 there is nothing to grant. On Wayland your desktop asks once to share the
 
 Benson uses your own key, so you pay the model provider directly for what you use and nothing to Benson.
 
-- **Recommended: DeepSeek V4.1 Flash through OpenRouter.** It is the fastest. Get a key at [openrouter.ai/settings/keys](https://openrouter.ai/settings/keys), then choose DeepSeek V4.1 Flash next to "Quick pick" in Settings.
+- **Recommended: DeepSeek V4.1 Flash through OpenRouter.** It is the fastest. Sign in from Benson with your browser, or get a key at [openrouter.ai/settings/keys](https://openrouter.ai/settings/keys). New setups start with this model. If yours is older, choose it next to "Quick pick" in Settings.
 - With it, what you send has zero data retention: Benson lets OpenRouter pass it only to American companies that store nothing and do not train on it (Fireworks, Baseten, Inference.net, Modal, Morph and Together), never to DeepSeek itself. OpenRouter does not store it either, unless you switch on logging in your OpenRouter account. This goes for the quick pick, not for another DeepSeek model you search for.
 - Rough cost: about half a cent per command, measured over a night of normal use. Benson shows the real running cost.
 - Opening apps and sites, scrolling, tab and window commands, dictation and your own shortcuts run on your computer and cost nothing.
 - Benson asks before paid models cost more than your daily limit ($5 unless you change it in Settings). It also asks when a single command has cost 25 cents, and again each time that cost doubles.
 - **Anthropic** (`Claude Haiku 5.5`, key at [console.anthropic.com/settings/keys](https://console.anthropic.com/settings/keys)) is the second best choice, and **OpenAI** (`GPT-6 Luna`) works too. OpenRouter has a live model picker too, which lists models with image input and tool calling and shows their prices. Local and custom models are experimental.
 
+### Using your ChatGPT plan instead of a key (Mac)
+
+With ChatGPT Plus or Pro, Benson can run on your plan. In Settings, choose **OpenAI** under Provider, then **ChatGPT plan**, and press **Continue with ChatGPT**. In setup the button is on the OpenAI tab. Then approve Benson in your browser.
+
+- You can pick any model your plan offers to apps. Where the model has a Fast mode, its switch is under **Show advanced**.
+- What Benson uses counts toward your plan. On Plus, the five-hour limit is shared by all apps that use your plan. **Manage Usage** opens your ChatGPT settings, where you see what Benson has used and can give it a weekly limit. OpenAI does not let apps show what is left.
+- When a limit is reached, Benson stops and says so. It never switches to an API key you have saved, so nothing is charged.
+- The sign-in stays in your Keychain, and Benson sees nothing of your ChatGPT conversations. After your Mac has been asleep for some hours, OpenAI may ask you to sign in again.
+- It is for one account at a time. After signing out, **Use Another Account** switches.
+- Hybrid transcription is not part of the plan and still needs a key.
+
+This is a preview by OpenAI and may change.
+
 ## Talking to Benson
 
 Say the wake word once, then keep talking naturally. You can choose "Benson" or "Hey Benson" in Settings.
 
 To talk without the wake word, press **Option + Space** on a Mac, **Alt + Space** on Windows or **Ctrl + Shift + Space** on Linux. Press it again to stop.
+
+**Option + B** on a Mac, **Ctrl + Alt + B** on Windows and Linux, turns Benson on, so it listens at once and until you turn it off. Press it again and everything stops: the task, the bar and the microphone, also for the wake word. **Option + M** (**Ctrl + Alt + M**) mutes only the microphone while Benson works on, and you can still type. Choose other keys in Settings.
 
 Prefer typing? Press it twice quickly for a silent command bar at the top of the screen. Without a microphone, one press opens it.
 
@@ -86,7 +101,7 @@ This changes only how replies are worded. It never changes what Benson does, or 
 
 ### Messages
 
-Before Benson sends a message it wrote, it shows it to you and asks "How does that look?". Say "Benson, yes" to send it, "Benson, no" to leave it, or say what to change, for example "make it friendlier".
+Before Benson sends a message it wrote, it shows it to you and asks "How does that look?". Say "Benson, yes" to send it, "Benson, no" to leave it, or say what to change, for example "make it friendlier". When everyone can read it, or it holds private details, Benson shows a bigger card that says so, with Allow and Deny.
 
 ### Skills (Mac)
 
@@ -98,6 +113,38 @@ A skill is a few steps under one name. Say "Benson, morning setup" and Benson do
 
 Benson saves a skill only when you ask, and it still asks before anything risky.
 
+### Later, or every day
+
+Say when: "in 20 minutes, remind me to call Sam", "at 5 pm, open X on the left", or "every weekday at 9, morning setup". Settings has a **Schedule** page with everything that is planned, where you can change, pause or delete it.
+
+A timed command waits until you are not using Benson, runs while your computer is on and Benson is open, and asks before anything risky, as always. One that was missed is shown to you with a **Run Now** button.
+
+### Watching a window
+
+Say "tell me when the download is done", or say what should happen then: "when it's done, close the window". Benson looks at that window on your computer and asks your AI only when something in it has changed.
+
+- The bar shows what Benson is waiting for. Say "stop" or click the **x** there to end it.
+- Only your words count as an order, never something that appears on the screen. Sending, paying and deleting are still asked about first.
+- It can watch up to three windows at once, for at most eight hours each. Bank pages and hidden apps are left out.
+- On Linux it needs an X11 session.
+
+### Mini apps (Mac)
+
+Say "make me a tip calculator". Your AI writes it in the background, and it opens in a small window of its own. Ask for a change in the same way: "make the tip calculator show the total per person". Click **Keep** to have it next time, then "open my tip calculator" brings it back. The ones you kept are in Settings, under **Mini Apps**, where you can also rename or delete them.
+
+Each mini app is sealed off: it has no internet, and it can't reach your files or your Mac.
+
+### In the background (Mac)
+
+Say "in the background, find the cheapest flight to Lisbon on Friday". Benson does it in a browser of its own while you carry on, and never touches your mouse, keyboard or tabs. You see the page live in a small window in the bottom right corner, with the answer when it is done. Up to three can run at once.
+
+- **Put it where you like:** drag the small window anywhere, and pull at an edge to make it larger or smaller. Its buttons turn it into a thin line, or let it fill the screen until you press Esc. It comes back where you left it.
+- **Click the small page** to open it in full size. Benson waits while you sign in or do something yourself, and goes on when you close it.
+- **Yes and No** come up on the card before it buys, books, sends, posts or signs up for anything. Only the button counts, not something that was said.
+- **Its own cookies:** it is signed in only where you signed in there, and it never types passwords. **Clear** in Settings, under Privacy & Safety, signs it out everywhere.
+
+It suits anything that takes a few web pages. For something in an app or in your own browser, just ask Benson as usual.
+
 ## How to stop it
 
 | To do this | Do this |
@@ -108,7 +155,9 @@ Benson saves a skill only when you ask, and it still asks before anything risky.
 | Approve or refuse a risky action | Click the card or say "allow" or "deny". A no leaves out only that step, and "stop" ends the whole task. On a Mac you can also press **Control + Option + Return** or **Control + Option + Esc** |
 | Undo what it just did | Say **"undo that"** or click the Undo chip |
 | End open mic early | Say **"sleep"** or click the microphone on the bar |
-| Stop listening | Turn off **Listening** in the Benson menu (Mac) or the tray menu (Linux), or the wake word in Settings (Windows) |
+| Turn off only the microphone | Say **"mute yourself"** or press **Option + M** (Mac) or **Ctrl + Alt + M** (Windows and Linux). What you had asked for is still done. Click the microphone in the bar to turn it on again. Turned off while muted, Benson comes back muted |
+| Stop something in the background | Click the **x** on its card in the corner, or say "stop" and its name (Mac) |
+| Stop listening | Turn off **Listening** in the Benson menu (Mac) or the tray menu (Linux), or the wake word in Settings (Windows). **Option + B** (Mac) or **Ctrl + Alt + B** (Windows and Linux) turns Benson off and on |
 
 Benson asks before destructive actions such as deleting files and before it sends a message it wrote, and it refuses to tamper with credentials and system security settings.
 
@@ -116,7 +165,7 @@ Benson asks before destructive actions such as deleting files and before it send
 
 Your speech is recognized on your computer, and the recording stays there. There are three exceptions:
 
-- **Cloud transcription**, if you choose it in Settings (Mac).
+- **Hybrid transcription**, if you choose it in Settings (Mac). It sends only what was unclear.
 - **A Google helper key**, if you add one yourself. Google then gets a recording of what you say while Benson is listening, to judge whether it was meant for Benson.
 - **Some languages on the Mac.** When the voice pack does not cover yours, Apple recognizes your speech: on your Mac where Apple offers that, otherwise on Apple's servers.
 
@@ -126,20 +175,21 @@ Screenshots go only to the model provider whose key you entered, only when a tas
 
 When you use OpenRouter and say Benson's name, Benson checks whether you were talking to it or only about it. That sentence, up to 12 words you said just before the name, and the name of the app in front go to a small model on OpenRouter that is not allowed to keep them. On the Mac, the start of your previous request goes along (up to 300 characters), and while Benson works it also checks a sentence without its name when it is not clear whom you meant. With your own Jev key, the check goes to TypeSafe instead. Without either, nothing is checked and nothing extra is sent.
 
-On the Mac, your last 200 requests and Benson's answers are kept in a file on your computer, so that a restart does not lose them. Screenshots are never in it, and keys and card numbers are masked first. **New Session** in the menu deletes it, and **Settings > Privacy & Safety** turns it off.
+Your last 200 requests and Benson's answers are kept in a file on your computer, so that a restart does not lose them. Screenshots are never in it, and keys and card numbers are masked first. **New Session** in the menu deletes it, and **Settings > Privacy & Safety** turns it off.
+
+A task in the background sends your AI the text of the pages it opens, and no picture of your screen. What it reads on a site where you signed in is not carried to another site without asking you.
 
 API keys are stored only in the macOS Keychain, Windows Credential Manager or the Linux desktop keyring (Secret Service: GNOME Keyring or KWallet).
 
-Password managers and apps you block are left out of what Benson sees, and so is the browser in front while its tab is on a bank, payment or password manager site. Two gaps remain until the next version:
+Password managers and apps you block are left out of what Benson sees, and so is a browser window while its tab is on a bank, payment or password manager site. The same goes for another AI that uses Benson through the MCP server.
 
-- **Linux with Wayland:** Benson cannot tell where windows are, so one of these can be in a screenshot while it is visible on the screen, and password fields can be missed. Close or minimize them first, or use an X11 session.
-- **Another AI using Benson on a Mac** (Claude Code, Codex and others, through the MCP server): password managers and blocked apps are left out, but tabs on bank, payment and password manager sites are not. Close them first.
+**Linux with Wayland** tells Benson less: it cannot tell where windows are. While a password manager or an app you block has a window open, or a browser shows a bank page, it takes no picture of the screen at all. Password fields can still be missed there, so close them first or use an X11 session.
 
 ## Updates
 
-Benson asks once whether it may keep itself up to date. If you say yes, it looks for a new release on GitHub every hour, downloads it in the background and installs it when you quit, or when you're not using Benson. Settings shows when it is downloading and when it is ready, and **Restart to update** installs it right away. It installs only what carries Benson's signature. Change your answer with **Update automatically** in Settings.
+Setup has a switch for automatic updates. It is on, and you can turn it off there. While it is on, Benson looks for a new release on GitHub every hour, downloads it in the background and installs it when you quit, or when you're not using Benson. Settings shows when it is downloading and when it is ready, and **Restart to update** installs it right away. It installs only what carries Benson's signature. Change it later with **Update automatically** in Settings.
 
-If you say no, Benson still looks every hour, but it only tells you when a new version is out. Download the new archive and replace the app (on Linux, run `./install.sh` from the new folder). v0.5.12 and earlier always work that way.
+With it off, Benson still looks every hour, but it only tells you when a new version is out. Download the new archive and replace the app (on Linux, run `./install.sh` from the new folder). v0.5.12 and earlier always work that way.
 
 On a Mac, releases from v0.5.12 on are signed with Benson's Apple Developer ID every time, so macOS keeps Benson's permissions across updates. Updating from v0.5.11 or earlier asks you to grant them once more, because the app's signature changed. If Benson stops responding to commands after an update, open its Settings: it explains what happened and has a **Reset Benson's Entry** button that clears the stale entry so you can grant it again.
 
@@ -149,4 +199,4 @@ On a Mac, releases from v0.5.12 on are signed with Benson's Apple Developer ID e
 - **The shortcut does nothing.** Another app may own it (ChatGPT also uses Option + Space on a Mac). Pick a different one in Settings.
 - **It wakes when people only mention its name.** With OpenRouter, Benson checks for this by itself. With another key, switch the wake phrase to "Hey Benson" in Settings.
 - **Linux: clicks or the screen do not work.** Run `benson --self-test` in a terminal: it checks capture, input, the accessibility bus and the keyring in your session and says what is missing.
-- **Reporting a problem.** **Copy Diagnostics** in Settings (under Advanced on a Mac) puts a summary on the clipboard. It contains no keys, and what you said is reduced to word counts. Then [open an issue](https://github.com/kenveroworks/benson/issues).
+- **Reporting a problem.** **Copy Diagnostics** in Settings (under Advanced on a Mac) puts a summary on the clipboard. It contains no keys, and what you said is reduced to word counts. Then choose **Report a Bug** in the Benson menu or the tray menu, which opens a form on GitHub.

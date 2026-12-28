@@ -35,6 +35,7 @@ public sealed partial class WindowsAccessibilityEngine
     private ToolExecResult Press(ControlNode known, AXNodeSnapshot node, bool backgroundOnly = false)
     {
         if (!IsElementAllowed(known, out string blockReason)) return new ToolExecResult(false, blockReason);
+        if (node.Role == DateField.Role) return PressDate(known, node);
         // A field is pressed to write in it, and what it calls its action is often something else.
         if (node.Role is "Edit" or "Document" or "Spinner")
         {
@@ -68,7 +69,7 @@ public sealed partial class WindowsAccessibilityEngine
         if (Quietly(() => Uia.ReadAgain(entry)) is not { IsOffscreen: false, Box: { Width: >= 2, Height: >= 2 } box }) return false;
         if (Quietly(() => Uia.At(box.Center)) is not { } there || (there.Key != entry.Key && there.Name != entry.Name)) return false;
         if (!IsPointAllowedForRawInput(box.Center, out _)) return false;
-        Win32.SendTaggedLeftClick(box.Center.X, box.Center.Y, backgroundOnly);
+        Win32.SendTaggedLeftClick(box.Center.X, box.Center.Y, preserveCursor: backgroundOnly || !Win32.KeyboardFollowsPointer());
         return true;
     }, PressMs, false);
 
@@ -88,7 +89,7 @@ public sealed partial class WindowsAccessibilityEngine
         catch { now = null; }
         if (now?.Box is not { Width: >= 2, Height: >= 2 } box || now.IsOffscreen) return new ToolExecResult(false, $"UI element #{id} is not on screen any more");
         if (!IsPointAllowedForRawInput(box.Center, out string blockReason)) return new ToolExecResult(false, blockReason);
-        Win32.SendTaggedLeftClick(box.Center.X, box.Center.Y, backgroundOnly);
+        Win32.SendTaggedLeftClick(box.Center.X, box.Center.Y, preserveCursor: backgroundOnly || !Win32.KeyboardFollowsPointer());
         return new ToolExecResult(true, backgroundOnly ? $"Background clicked UI element #{id}" : $"Clicked center of UI element #{id}");
     }
 
@@ -114,6 +115,8 @@ public sealed partial class WindowsAccessibilityEngine
         if (known.IsPassword) return new ToolExecResult(false, "Blocked: password input");
         if (node.Title == SensitiveFields.Title) return new ToolExecResult(false, "Blocked: sensitive field");
         if (!IsElementAllowed(known, out string blockReason)) return new ToolExecResult(false, blockReason);
+        // Its boxes are typed into one by one, which takes the keyboard.
+        if (node.Role == DateField.Role) return new ToolExecResult(false, DateField.InFrontOnly(Name(node)));
         // Old drop-downs show what is put in here, and their program is not told of it. It hears of what is chosen from the list.
         if (node.Role == "ComboBox") return new ToolExecResult(false, $"{Name(node)} has to be chosen from its list");
         // Browsers say yes to setting a check box as well, and leave it as it was.

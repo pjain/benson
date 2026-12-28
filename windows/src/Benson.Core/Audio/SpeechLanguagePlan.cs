@@ -46,6 +46,12 @@ public sealed record SpeechLanguagePlan(IReadOnlyList<string> PreferredLanguages
     public string PrimaryLanguageTag =>
         PreferredLanguages.FirstOrDefault(t => LanguageCode(t).Length > 0)?.Trim().Replace('_', '-') ?? "en-US";
 
+    /// <summary>
+    /// The live words come from a small English model. In any other language they are guesses that only show that somebody
+    /// speaks: no request is made of them, and they never stand in for the final transcript.
+    /// </summary>
+    public bool LiveWordsFitTheLanguage => PrimaryLanguage == "en";
+
     public bool ParakeetCoversPrimaryLanguage => ParakeetMultilingualLanguages.Contains(PrimaryLanguage);
 
     /// <summary>

@@ -2,6 +2,7 @@ using System.Text;
 using Benson.Core.Abstractions;
 using Benson.Core.Models;
 using Benson.Core.Security;
+using Benson.Core.State;
 
 namespace Benson.Core.Brain;
 
@@ -17,13 +18,21 @@ public sealed class JarvisMemoryStore
 
     private readonly object _lock = new();
     public string FilePath { get; }
+    /// <summary>The switch in Settings. Off: nothing is added to the file, and it is not read for any request.</summary>
+    public Func<bool> IsOn { get; init; } = () => true;
+
+    /// <summary>What Settings says next to the switch.</summary>
+    public static string Detail(bool isOn) => isOn
+        ? $"Standing instructions in memory.md. Say \u201C{AssistantName.Current}, remember that\u2026\u201D to add one. They go to your AI model with each request."
+        : "Off. Nothing is added, and what is saved is not used.";
+    public const string Cleared = "Memory cleared.";
 
     public JarvisMemoryStore(string? filePath = null)
     {
         FilePath = filePath ?? BensonPaths.MemoryFilePath;
     }
 
-    private static bool IsReparsePoint(string path)
+    internal static bool IsReparsePoint(string path)
     {
         try
         {
@@ -43,10 +52,10 @@ public sealed class JarvisMemoryStore
         }
     }
 
-    private static string ReadCappedUtf8(string path)
+    internal static string ReadCappedUtf8(string path)
     {
         if (IsReparsePoint(path))
-            throw new IOException("Refusing to read memory file through a reparse point or symbolic link.");
+            throw new IOException("Refusing to read this file through a reparse point or symbolic link.");
 
         using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
         int toRead = fs.CanSeek && fs.Length < MaxMemoryFileBytes
@@ -68,12 +77,13 @@ public sealed class JarvisMemoryStore
         return text.Length > 0 && text[0] == '\uFEFF' ? text[1..] : text;
     }
 
-    private static void WriteAtomic(string content, string destination)
+    /// <summary>Whole or not at all, and readable by its owner only.</summary>
+    internal static void WriteAtomic(string content, string destination)
     {
         var dir = Path.GetDirectoryName(destination);
         if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
         if (IsReparsePoint(destination))
-            throw new IOException("Refusing to write memory file through a reparse point or symbolic link.");
+            throw new IOException("Refusing to write this file through a reparse point or symbolic link.");
 
         var tmp = Path.Combine(dir ?? ".", $".memory-{Guid.NewGuid():N}.tmp");
         var bytes = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false).GetBytes(content);
@@ -96,7 +106,7 @@ public sealed class JarvisMemoryStore
             }
 
             if (IsReparsePoint(destination))
-                throw new IOException("Refusing to write memory file through a reparse point or symbolic link.");
+                throw new IOException("Refusing to write this file through a reparse point or symbolic link.");
 
             File.Move(tmp, destination, overwrite: true);
         }
@@ -109,6 +119,7 @@ public sealed class JarvisMemoryStore
 
     public string? LoadPromptSnippet()
     {
+        if (!IsOn()) return null;
         lock (_lock)
         {
             if (!File.Exists(FilePath)) return null;
@@ -130,6 +141,7 @@ public sealed class JarvisMemoryStore
 
     public string? AppendBullet(string rawFact)
     {
+        if (!IsOn()) return null;
         var cleaned = PrivacyRedactor.RedactText(rawFact)
             .Replace("\r", " ", StringComparison.Ordinal)
             .Replace("\n", " ", StringComparison.Ordinal)

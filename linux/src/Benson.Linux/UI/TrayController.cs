@@ -4,6 +4,7 @@ using Avalonia.Platform;
 using Avalonia.Threading;
 using Benson.Core.Networking;
 using Benson.Core.State;
+using Benson.Core.Updates;
 using Benson.Linux.App;
 
 namespace Benson.Linux.UI;
@@ -17,22 +18,38 @@ internal sealed class TrayController : IDisposable
     private readonly LinuxBensonApplication _app;
     private readonly AppState _state;
     private readonly TrayIcon _icon;
-    private readonly NativeMenuItem _listening;
+    private readonly NativeMenuItem _listening, _stopWatching, _showLastReply, _copyLastReply, _update, _restart, _quit;
+    private readonly NativeMenuItemSeparator _updateSeparator = new();
 
-    private TrayController(LinuxBensonApplication app, AppState state)
+    private TrayController(LinuxBensonApplication app, AppState state, Action<string> copy)
     {
         _app = app;
         _state = state;
         var menu = new NativeMenu();
+        _update = Item(string.Empty, _app.ShowUpdate);
+        _restart = Item(string.Empty, _app.RestartToUpdate);
+        menu.Items.Add(_update);
+        menu.Items.Add(_restart);
+        menu.Items.Add(_updateSeparator);
         menu.Items.Add(Item("Type a command", () => _app.ToggleCommandBar()));
         _listening = new NativeMenuItem { Header = "Listening", ToggleType = NativeMenuItemToggleType.CheckBox, IsChecked = state.IsWakeListeningEnabled };
         _listening.Click += (_, _) => _app.ToggleListening();
         menu.Items.Add(_listening);
         menu.Items.Add(Item("Stop", () => _app.Stop()));
         menu.Items.Add(Item("New session", () => _app.NewSession()));
+        _stopWatching = Item("Stop watching", () => _app.StopWatching());
+        menu.Items.Add(_stopWatching);
+        menu.Items.Add(new NativeMenuItemSeparator());
+        _showLastReply = Item("Show last reply", () => _state.RecallLastReply());
+        _copyLastReply = Item("Copy last reply", () => { if (_state.LastReplyText is { } last) copy(last); });
+        menu.Items.Add(_showLastReply);
+        menu.Items.Add(_copyLastReply);
         menu.Items.Add(new NativeMenuItemSeparator());
         menu.Items.Add(Item("Settings", () => _app.ShowSettingsWindow()));
-        menu.Items.Add(Item("Quit Benson", () => _app.RequestQuit()));
+        menu.Items.Add(Item($"{AboutBenson.Bug.Title}\u2026", () => _app.OpenLink(AboutBenson.Bug)));
+        menu.Items.Add(Item($"{AboutBenson.Feedback.Title}\u2026", () => _app.OpenLink(AboutBenson.Feedback)));
+        _quit = Item(string.Empty, () => _app.RequestQuit());
+        menu.Items.Add(_quit);
 
         _icon = new TrayIcon
         {
@@ -54,9 +71,9 @@ internal sealed class TrayController : IDisposable
         Refresh();
     }
 
-    public static TrayController? TryCreate(LinuxBensonApplication app, AppState state)
+    public static TrayController? TryCreate(LinuxBensonApplication app, AppState state, Action<string> copy)
     {
-        try { return new TrayController(app, state); }
+        try { return new TrayController(app, state, copy); }
         catch { return null; }
     }
 
@@ -76,7 +93,15 @@ internal sealed class TrayController : IDisposable
         {
             bool listening = _state.IsWakeListeningEnabled && !_state.IsListeningPausedForLock;
             _listening.IsChecked = _state.IsWakeListeningEnabled;
-            string label = DiagnosticsReport.TrayAccessibilityLabel(_state.Phase, listening);
+            _stopWatching.IsVisible = _state.ActiveWatcherSummary is not null;
+            _quit.Header = $"Quit {AssistantName.Current}";
+            _update.Header = $"{UpdateText.Available(_state.AvailableUpdateTag)}\u2026";
+            _update.IsVisible = _state.AvailableUpdateTag is not null;
+            _restart.Header = $"{UpdateText.Restart} to {_state.UpdateStatus.Version}";
+            _restart.IsVisible = _state.UpdateStatus.State == UpdateState.Ready;
+            _updateSeparator.IsVisible = _update.IsVisible || _restart.IsVisible;
+            _showLastReply.IsEnabled = _copyLastReply.IsEnabled = _state.LastReplyText is not null;
+            string label = DiagnosticsReport.TrayAccessibilityLabel(_state.Phase, listening, _state.IsMuted);
             string? extra = DiagnosticsReport.TrayTooltip(
                 _state.ActiveWatcherSummary,
                 _app.MicFailure,
@@ -85,6 +110,7 @@ internal sealed class TrayController : IDisposable
                 _state.AvailableUpdateTag,
                 _state.IsListeningPausedForLock,
                 _state.IsSessionAwake);
+            if (_state.IsMuted) extra = "Microphone muted";
             _icon.ToolTipText = extra is null ? label : $"{label}\n{extra}";
         });
     }

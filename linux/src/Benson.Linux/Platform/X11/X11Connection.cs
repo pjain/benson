@@ -123,6 +123,12 @@ internal sealed unsafe class X11Connection : IDisposable
         }
     }
 
+    /// <summary>Whether a compositor puts the screen together from pictures of the windows.</summary>
+    public bool HasCompositor()
+    {
+        lock (Sync) return Xlib.XGetSelectionOwner(Display, Atom($"_NET_WM_CM_S{Screen}")) != 0;
+    }
+
     public (int Width, int Height) ScreenSize()
     {
         lock (Sync) return (Xlib.XDisplayWidth(Display, Screen), Xlib.XDisplayHeight(Display, Screen));

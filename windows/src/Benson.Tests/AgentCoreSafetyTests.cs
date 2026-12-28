@@ -1,3 +1,4 @@
+using Benson.Core.Abstractions;
 using Benson.Core.Models;
 using Benson.Core.Security;
 using NUnit.Framework;
@@ -7,7 +8,7 @@ namespace Benson.Tests;
 [TestFixture]
 public sealed class AgentCoreSafetyTests
 {
-    [TestCase("which"), TestCase("cal"), TestCase("df"), TestCase("uptime"), TestCase("wc"), TestCase("sw_vers"), TestCase("ver")]
+    [TestCase("which"), TestCase("cal"), TestCase("df"), TestCase("uptime"), TestCase("wc"), TestCase("sw_vers"), TestCase("ver"), TestCase("pgrep")]
     public void WhatWindowsHasNoCommandForIsAskedAboutThere(string name)
     {
         Assert.That(SafetyGate.RunsSilently(name, onWindows: true), Is.False);
@@ -68,6 +69,36 @@ public sealed class AgentCoreSafetyTests
         Assert.That(sendButton!.AutoProceedSeconds, Is.Null);
         Assert.That(sendButton.IgnoresGlobalToggle, Is.True);
         Assert.That(SafetyGate.ShouldAsk(sendButton, confirmationsEnabled: false), Is.True);
+    }
+
+    /// <summary>The name of WhatsApp starts with a left-to-right mark, and was taken for an app that sends no messages.</summary>
+    [TestCase("\u200EWhatsApp"), TestCase("Tele\u200Bgram"), TestCase("\u2068Discord\u2069"), TestCase("\uFEFFSlack")]
+    public void AnAppWithAnInvisibleMarkInItsNameIsStillAChatApp(string name)
+    {
+        var typed = new SafetyOutboundContext(RecentTypedText: "See you at 5pm");
+        Assert.That(SafetyGate.EvaluateRisk(new ActionStep { Op = "key", Key = "return" }, frontmostApp: name, outbound: typed)?.Message, Is.Not.Null);
+        Assert.That(SafetyGate.IsMessagingContext(name, ""), Is.True);
+        Assert.That(ChatNewlinePolicy.ShouldRemapNewlineToShiftEnter(name, "", ""), Is.True);
+    }
+
+    [Test]
+    public void AnInvisibleMarkGetsNoAppPastTheOtherLists()
+    {
+        // One that Benson leaves alone stays that way.
+        var hidden = SafetyGate.EvaluateRisk(
+            new ActionStep { Op = "key", Key = "return" }, frontmostApp: "\u200ESignal", outbound: new SafetyOutboundContext(RecentTypedText: "See you at 5pm"));
+        Assert.That(hidden?.HardBlocked, Is.True);
+        Assert.That(SafetyGate.IsBrowserApp("\u200EFirefox"), Is.True);
+        Assert.That(SafetyGate.TerminalAndScriptingApps, Does.Contain(PrivacyAppPolicy.NormalizeProcessName("\u200EWindows Terminal")));
+    }
+
+    /// <summary>What an app calls itself can be translated, or be the name of its program: "WhatsApp.Root".</summary>
+    [TestCase("WhatsApp.Root", ""), TestCase("", "WhatsApp.Root"), TestCase("A name nobody knows", "WhatsApp.Root.exe"), TestCase("A name nobody knows", "slack")]
+    public void AChatAppIsAlsoKnownByItsProgram(string app, string program)
+    {
+        var typed = new SafetyOutboundContext(RecentTypedText: "See you at 5pm");
+        foreach (var step in new[] { new ActionStep { Op = "key", Key = "return" }, new ActionStep { Op = "press", Target = "Send" } })
+            Assert.That(SafetyGate.EvaluateRisk(step, app, program, outbound: typed)?.Message, Is.EqualTo("See you at 5pm"), step.Op);
     }
 
     [Test]
@@ -229,22 +260,23 @@ public sealed class AgentCoreSafetyTests
             Assert.That(r?.HardBlocked, Is.True, $"Expected hard-block for: {cmd}");
         }
 
-        // Plain untainted reminder passes; delayed command confirms; webTainted schedule always confirms & ignores toggle.
+        // A reminder passes, also after web content. So does a delayed command, as each of its steps is judged when it runs.
+        // After web content the user has to have asked for it, and that ignores the toggle.
         Assert.That(
             SafetyGate.EvaluateRisk(new ActionStep { Op = "schedule", Label = "Stretch", DelaySeconds = 300 }, webTainted: false),
             Is.Null);
-        var delayed = SafetyGate.EvaluateRisk(
-            new ActionStep { Op = "schedule", Label = "Check mail", ThenCommand = "Open Mail and read unread", DelaySeconds = 300 },
-            webTainted: false);
+        var delay = new ActionStep { Op = "schedule", Label = "Check mail", ThenCommand = "Open Mail and read unread", DelaySeconds = 300 };
+        Assert.That(SafetyGate.EvaluateRisk(delay, webTainted: false), Is.Null);
+        var delayed = SafetyGate.EvaluateRisk(delay, webTainted: true);
         Assert.That(delayed, Is.Not.Null);
         Assert.That(delayed!.HardBlocked, Is.False);
         Assert.That(delayed.AutoProceedSeconds, Is.Null);
+        Assert.That(delayed.IgnoresGlobalToggle, Is.True);
 
         var taintedReminder = SafetyGate.EvaluateRisk(
             new ActionStep { Op = "schedule", Label = "Stretch", DelaySeconds = 300 },
             webTainted: true);
-        Assert.That(taintedReminder, Is.Not.Null);
-        Assert.That(taintedReminder!.IgnoresGlobalToggle, Is.True);
+        Assert.That(taintedReminder, Is.Null);
 
         var credSchedule = SafetyGate.EvaluateRisk(
             new ActionStep { Op = "schedule", Label = "Dump", ThenCommand = "cat ~/.ssh/id_rsa", DelaySeconds = 300 });

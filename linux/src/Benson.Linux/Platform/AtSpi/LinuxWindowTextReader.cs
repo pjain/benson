@@ -1,6 +1,7 @@
 using System.Text.Json;
 using Benson.Core.Abstractions;
 using Benson.Core.Brain;
+using Benson.Core.Models;
 using Benson.Core.Security;
 
 namespace Benson.Linux.Platform.AtSpi;
@@ -31,18 +32,8 @@ internal sealed class LinuxWindowTextReader : IWindowTextReader
         ct.ThrowIfCancellationRequested();
         int cap = Math.Clamp(maxChars <= 0 ? WindowTextReaderHelpers.DefaultMaxChars : maxChars, 200, 32_000);
         var parsed = WindowTextReaderHelpers.ParseScope(scope);
-        var front = _ax.GetFrontmostApp();
-        if (front.Pid <= 0) return null;
-        string title = _ax.FocusedWindowHint(front.Pid);
-        var excluded = excludedApps as IReadOnlySet<string> ?? new HashSet<string>(excludedApps ?? Array.Empty<string>(), StringComparer.OrdinalIgnoreCase);
-        if (PrivacyAppPolicy.IsSystemSecurityOrSelf(front.ProcessName, front.Pid)) return null;
-        if (privacyShieldEnabled)
-        {
-            if (PrivacyAppPolicy.IsPrivacyBlocked(front.AppName, front.ProcessName, excluded) ||
-                (!string.IsNullOrEmpty(title) && PrivacyAppPolicy.IsPrivacyBlocked(title, front.ProcessName, excluded)))
-                return null;
-            if (_ax.IsSecureInputEnabled()) return null;
-        }
+        if (ReadableFront(privacyShieldEnabled, excludedApps) is not { } readable) return null;
+        var (front, title) = readable;
         string appLabel = !string.IsNullOrWhiteSpace(front.AppName) ? front.AppName : front.ProcessName;
 
         if (parsed == ReadTextScope.Selection)
@@ -83,6 +74,28 @@ internal sealed class LinuxWindowTextReader : IWindowTextReader
                 return WindowTextReaderHelpers.Formatted(viaCdp, appLabel, title, privacyShieldEnabled);
         }
         return atspi is not null ? WindowTextReaderHelpers.Formatted(atspi, appLabel, title, privacyShieldEnabled) : null;
+    }
+
+    public async Task<IReadOnlyList<TextPassage.Piece>?> ReadPassagesAsync(bool privacyShieldEnabled, IReadOnlyCollection<string> excludedApps, CancellationToken ct = default) =>
+        ReadableFront(privacyShieldEnabled, excludedApps) is not null && await _ax.ReadPassagesAsync(ct).ConfigureAwait(false) is { } window &&
+        TextPassage.PiecesOf(window) is { Count: > 0 } pieces ? pieces : null;
+
+    /// <summary>The app in front and the title of its window. Null when it must not be read.</summary>
+    private (RunningAppInfo App, string Title)? ReadableFront(bool privacyShieldEnabled, IReadOnlyCollection<string>? excludedApps)
+    {
+        var front = _ax.GetFrontmostApp();
+        if (front.Pid <= 0) return null;
+        string title = _ax.FocusedWindowHint(front.Pid);
+        var excluded = excludedApps as IReadOnlySet<string> ?? new HashSet<string>(excludedApps ?? Array.Empty<string>(), StringComparer.OrdinalIgnoreCase);
+        if (PrivacyAppPolicy.IsSystemSecurityOrSelf(front.ProcessName, front.Pid)) return null;
+        if (privacyShieldEnabled)
+        {
+            if (PrivacyAppPolicy.IsPrivacyBlocked(front.AppName, front.ProcessName, excluded) ||
+                (!string.IsNullOrEmpty(title) && PrivacyAppPolicy.IsPrivacyBlocked(title, front.ProcessName, excluded)))
+                return null;
+            if (_ax.IsSecureInputEnabled()) return null;
+        }
+        return (front, title);
     }
 
     private async Task<WindowTextReadResult?> TryReadViaCdpAsync(int maxChars, bool redact, CancellationToken ct)

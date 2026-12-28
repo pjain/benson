@@ -172,6 +172,8 @@ final class DoneGateTests: XCTestCase {
 
     func testASwitchATabOrAMenuIsNoQuestion() {
         XCTAssertNil(why(photos, photos + [button("Send by itself", 300, 360, role: "CheckBox/Switch"), button("Save", 300, 400, role: "RadioButton/TabButton")]))
+        let feed = [text("What\u{2019}s happening?", 300, 300), button("For you", 300, 330, role: "RadioButton/TabButton"), button("Following", 400, 330, role: "RadioButton/TabButton")]
+        XCTAssertNil(why(photos, photos + feed), "tabs under a line that ends in a question mark are no answers to it")
         let seen = screen(photos), menu = screen(photos + [button("Delete all", 300, 300, role: "MenuItem")], [dialog("Edit")])
         var gate = gate(seen)
         XCTAssertNil(gate.stillOpen(seen: seen, now: menu, arrivedOnly: false))
@@ -179,6 +181,60 @@ final class DoneGateTests: XCTestCase {
 
     func testAPrivateScreenSaysNothing() {
         XCTAssertNil(why(photos, []))
+    }
+
+    // MARK: - After something was closed
+
+    /// Closing a tab shows the one behind it. "Why open source?" on that page is no question that a step has opened.
+    func testThePageBehindAClosedTabAsksNothing() {
+        let first = [text("Inbox", 10, 60), button("Reply", 10, 100)], behind = [text("Why open source?", 10, 60), button("Open menu", 300, 60)]
+        func why(isBehind: Bool, _ popups: [OpenPopup] = []) -> String? {
+            var gate = FinishGate()
+            gate.saw(screen(first))
+            return gate.objection(.init(
+                seen: screen(first), now: screen(behind, popups), onlyWentSomewhere: false, showsWhatWasBehind: isBehind, executed: 1, leftOut: nil, missed: false, severalParts: false
+            ))
+        }
+        XCTAssertNil(why(isBehind: true))
+        XCTAssertEqual(why(isBehind: false)?.contains("Why open source? [Open menu]"), true, "a step that did not close anything has brought it")
+        XCTAssertEqual(why(isBehind: true, [OpenPopup(name: "Leave the page?", frame: CGRect(x: 0, y: 40, width: 400, height: 80))])?.contains("Leave the page?"), true, "a dialog always counts")
+    }
+
+    func testOnlyAnotherWindowOrTabWasBehind() {
+        func screen(_ window: String, app: pid_t = 7) -> ScreenDigest {
+            ScreenDigest(DesktopContextSnapshot(
+                appName: "App", bundleID: "x", pid: app, windowTitle: window, windowFrame: .zero, screenSize: .zero, elements: [], secureFieldRects: [], elapsedMs: 1, staticAnchors: [], popups: []
+            ))
+        }
+        let close = ActionStep(op: "close_tab", target: "Inbox"), keys = ActionStep(op: "hotkey", keys: ["cmd", "w"])
+        for step in [close, keys] {
+            XCTAssertTrue(StepRun.showsWhatWasBehind(after: step, seen: screen("Inbox"), now: screen("Benson")))
+            XCTAssertTrue(StepRun.showsWhatWasBehind(after: step, seen: screen("Inbox"), now: screen("Inbox", app: 8)))
+            XCTAssertFalse(StepRun.showsWhatWasBehind(after: step, seen: screen("Draft"), now: screen("Draft")), "it may ask whether to save the draft")
+            XCTAssertFalse(StepRun.showsWhatWasBehind(after: step, seen: nil, now: screen("Benson")))
+        }
+        XCTAssertFalse(StepRun.showsWhatWasBehind(after: ActionStep(op: "press", target: "Next"), seen: screen("Inbox"), now: screen("Benson")))
+        XCTAssertFalse(StepRun.showsWhatWasBehind(after: nil, seen: screen("Inbox"), now: screen("Benson")))
+    }
+
+    func testWhichStepsCloseSomething() {
+        for keys in [["cmd", "w"], ["command", "shift", "w"], ["cmd", "q"], ["cmd+w"]] { XCTAssertTrue(StepExpectation.closes(ActionStep(op: "hotkey", keys: keys)), "\(keys)") }
+        XCTAssertTrue(StepExpectation.closes(ActionStep(op: "close_app", target: "Notes")))
+        for keys in [["w"], ["shift", "w"], ["cmd", "c"], ["cmd", "t"]] { XCTAssertFalse(StepExpectation.closes(ActionStep(op: "hotkey", keys: keys)), "\(keys)") }
+        XCTAssertFalse(StepExpectation.closes(ActionStep(op: "open_app", target: "Notes")))
+    }
+
+    // MARK: - Benson's own windows
+
+    func testWhatIsToldAboutClosingItsOwnWindows() {
+        XCTAssertFalse(OwnWindows.told(closed: 1, stillOpen: []).failed)
+        XCTAssertTrue(OwnWindows.told(closed: 0, stillOpen: []).failed, "the user hears that there was nothing to close")
+        let stuck = OwnWindows.told(closed: 1, stillOpen: ["Benson Settings"])
+        XCTAssertTrue(stuck.failed && stuck.text.contains("Benson Settings"))
+        // Closing them is all it may do there.
+        let gate = SafetyGate.evaluateRisk(for: ActionStep(op: "close_app", target: "Benson"), frontmostApp: "Notes", outbound: SafetyOutboundContext(userCommand: "close your settings"))
+        XCTAssertNil(gate)
+        XCTAssertEqual(SafetyGate.evaluateRisk(for: ActionStep(op: "press", target: "Delete"), frontmostApp: "Benson")?.hardBlocked, true)
     }
 }
 

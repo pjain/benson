@@ -13,12 +13,13 @@ public sealed record FoundFile(
 public sealed record FileReadOutcome(bool Ok, string Text);
 
 /// <summary>
-/// Read-only local file tools (<c>find_files</c> and <c>read_file</c>) in pure <c>System.IO</c>:
+/// Local file tools in pure <c>System.IO</c>. <c>find_files</c> and <c>read_file</c> only read:
 /// - Refuses symlinks, reparse points, devices, FIFOs/non-seekable streams, and directories
 /// - Enforces byte caps BEFORE opening/reading and again while streaming
 /// - Hard-blocks Windows and Unix credential, browser profile, vault, history, and Benson/Jarvis paths
 /// - Redacts detected secrets via <see cref="PrivacyRedactor"/> before truncation
 /// - Honors <see cref="CancellationToken"/> across both search and read operations
+/// <c>create_folder</c>, <c>move_file</c> and <c>save_screenshot</c> stay inside the user's own folders and never write over anything.
 /// </summary>
 public static class FileTools
 {
@@ -73,6 +74,16 @@ public static class FileTools
         "/library/messages/",
         "/library/safari/",
         "/library/containers/com.apple.mail/",
+        // Linux keyrings, browser profiles and Benson's own data
+        "/.local/share/keyrings/",
+        "/.local/share/kwalletd/",
+        "/.config/google-chrome/",
+        "/.config/chromium/",
+        "/.config/bravesoftware/",
+        "/.config/microsoft-edge/",
+        "/.mozilla/firefox/",
+        "/.local/share/benson/",
+        "/.config/benson/",
         // Windows AppData, credential/DPAPI vaults, browsers, history, system hives
         "/appdata/local/benson/",
         "/appdata/roaming/benson/",
@@ -372,6 +383,113 @@ public static class FileTools
         }
 
         return true;
+    }
+
+    /// <summary>Folders of the system and of installed apps, without the drive.</summary>
+    private static readonly string[] BlockedWritePrefixes =
+    [
+        "/windows/", "/program files/", "/program files (x86)/", "/programdata/", "/$recycle.bin/", "/system volume information/",
+        "/usr/", "/bin/", "/sbin/", "/lib/", "/lib64/", "/etc/", "/boot/", "/opt/", "/root/", "/run/", "/snap/",
+        "/system/", "/library/", "/applications/", "/private/etc/"
+    ];
+
+    /// <summary>
+    /// Why nothing may be made at or moved from or to this path, or <c>null</c> when it may. Checked on the resolved path.
+    /// </summary>
+    public static string? WriteBlockReason(string? resolvedPath, string? homeDirectory = null)
+    {
+        if (ReadBlockReason(resolvedPath) is { } unreadable) return unreadable;
+        string low = resolvedPath!.Trim().Replace('\\', '/').ToLowerInvariant().TrimEnd('/');
+        string home = (!string.IsNullOrEmpty(homeDirectory) ? homeDirectory : Environment.GetFolderPath(Environment.SpecialFolder.UserProfile))
+            .Replace('\\', '/').TrimEnd('/').ToLowerInvariant();
+        string path = IsWindowsDrivePath(low + "/") ? low[2..] : low;
+        if (path.Length == 0 || low == home) return "Blocked: cannot target the root or home folder itself.";
+        if (BlockedWritePrefixes.Any(prefix => (path + "/").StartsWith(prefix, StringComparison.Ordinal)))
+            return "Blocked: changing system or application folders is not allowed.";
+        // Where apps keep their settings, and what starts with the computer.
+        if (home.Length > 0 && low.StartsWith(home + "/", StringComparison.Ordinal) && low[(home.Length + 1)..].Split('/') is { } parts &&
+            (parts[0] is "appdata" or "library" || parts.Any(part => part.StartsWith('.'))))
+        {
+            return "Blocked: changing app settings and hidden folders is not allowed.";
+        }
+        return null;
+    }
+
+    private const string GiveFullPath = "Give an absolute path (or one starting with ~).";
+
+    /// <summary>Makes a folder, with the ones it is in.</summary>
+    public static FileReadOutcome CreateFolder(string? rawPath, string? homeDirectory = null)
+    {
+        if (NormalizedPath(rawPath, homeDirectory) is not { } path) return new(false, GiveFullPath);
+        if (WriteBlockReason(path, homeDirectory) is { } reason) return new(false, reason);
+        if (Directory.Exists(path)) return new(true, $"Folder already exists at {path}.");
+        if (File.Exists(path)) return new(false, $"A file already exists at {path}.");
+        try
+        {
+            Directory.CreateDirectory(path);
+            return new(true, $"Created folder {path}.");
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
+        {
+            return new(false, $"Could not create folder: {ex.Message}");
+        }
+    }
+
+    /// <summary>Moves or renames a file or folder. Never over another one, so it can be moved back.</summary>
+    public static FileReadOutcome MoveFile(string? rawSource, string? rawDestination, string? homeDirectory = null)
+    {
+        if (NormalizedPath(rawSource, homeDirectory) is not { } from || NormalizedPath(rawDestination, homeDirectory) is not { } to)
+            return new(false, "Give absolute paths (or paths starting with ~) for source and destination.");
+        if ((WriteBlockReason(from, homeDirectory) ?? WriteBlockReason(to, homeDirectory)) is { } reason) return new(false, reason);
+        bool isFolder = Directory.Exists(from);
+        if (!isFolder && !File.Exists(from)) return new(false, $"Source does not exist: {from}");
+        if (Directory.Exists(to)) to = Path.Combine(to, Path.GetFileName(from));
+        if (File.Exists(to) || Directory.Exists(to)) return new(false, $"Refused overwrite: destination already exists at {to}.");
+        try
+        {
+            if (isFolder) Directory.Move(from, to);
+            else File.Move(from, to, overwrite: false);
+            return new(true, $"Moved {from} -> {to}.");
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
+        {
+            return new(false, $"Could not move file: {ex.Message}");
+        }
+    }
+
+    /// <summary>The desktop, or the nearest thing to it that this computer has.</summary>
+    public static string ScreenshotFolder() =>
+        new[] { Environment.SpecialFolder.DesktopDirectory, Environment.SpecialFolder.MyPictures, Environment.SpecialFolder.UserProfile }
+            .Select(folder => Environment.GetFolderPath(folder)).FirstOrDefault(folder => folder.Length > 0 && Directory.Exists(folder)) ?? Path.GetTempPath();
+
+    /// <summary>Saves a picture of the screen on the desktop, and never over another file.</summary>
+    public static async Task<FileReadOutcome> SaveScreenshotAsync(string? name, string folder, DateTime at, Func<Task<byte[]?>> take)
+    {
+        string path = ScreenshotPath(name, folder, at);
+        try
+        {
+            if (await take().ConfigureAwait(false) is not { Length: > 0 } picture) return new(false, "No picture of the screen could be taken.");
+            await using var file = new FileStream(path, FileMode.CreateNew, FileAccess.Write);
+            await file.WriteAsync(picture).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException)
+        {
+            return new(false, $"The picture of the screen could not be saved: {ex.Message}");
+        }
+        bool isDesktop = folder == Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
+        return new(true, $"Saved the screenshot{(isDesktop ? " on the Desktop" : string.Empty)}: {path}");
+    }
+
+    internal static string ScreenshotPath(string? name, string folder, DateTime at)
+    {
+        string given = string.Concat((name ?? string.Empty).Select(c => char.IsControl(c) || "/\\:*?\"<>|".Contains(c) ? ' ' : c)).Trim(' ', '.');
+        if (given.Length > 80) given = given[..80].TrimEnd();
+        if (given.EndsWith(".png", StringComparison.OrdinalIgnoreCase)) given = given[..^4];
+        string stem = given.Length == 0 || WindowsReservedDeviceNames.Contains(given.Split('.')[0])
+            ? "Screenshot " + at.ToString("yyyy-MM-dd 'at' HH.mm.ss", CultureInfo.InvariantCulture) : given;
+        string path = Path.Combine(folder, stem + ".png");
+        for (int n = 2; File.Exists(path) || Directory.Exists(path); n++) path = Path.Combine(folder, $"{stem} {n}.png");
+        return path;
     }
 
     public static FileReadOutcome ReadFile(

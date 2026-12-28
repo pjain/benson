@@ -120,7 +120,8 @@ public enum SkillMaker {
     static func json(_ steps: [SemanticStep]) -> String {
         let list = steps.map { step -> [String: Any] in
             if let words = inWords(step) { return ["op": "look", "text": words] }
-            var out: [String: Any] = ["op": step.op]
+            // `fill` is what a saved skill calls it; the model's action has another name.
+            var out: [String: Any] = ["op": step.op == "fill" ? "ax_set_value" : step.op]
             out["target"] = step.op == "arrange_window" ? step.target ?? step.app : step.target
             out["url"] = step.url
             out["label"] = step.label

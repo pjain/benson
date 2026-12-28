@@ -48,7 +48,6 @@ public sealed class OrchestratorUpgradeTests
             safety: new SafetyGate(),
             journal: new ActionJournal(),
             memory: new JarvisMemoryStore(memoryPath),
-            watcher: new LocalWatcherManager(state, vision, cues),
             guide: new GuideModeController(state, vision, cues, overlay),
             ax: new StubAccessibilityEngine(),
             input: new StubInputInjector(),
@@ -73,15 +72,16 @@ public sealed class OrchestratorUpgradeTests
     [Test]
     public void WindowsAndLinuxPrompts_StayLean_AndCheckTogglesBeforePressing()
     {
-        const string toggleRule = "Before pressing a toggle (play/pause, on/off, mute), check its current state; if it is already as asked, the step is done.";
+        const string toggleRule = "Before pressing a toggle (play/pause, on/off, mute), check its current state; if already as asked, the step is done.";
         foreach (var prompt in new[] { JarvisPrompts.WindowsSystemPrompt, JarvisPrompts.LinuxSystemPrompt })
         {
             Assert.That(prompt.ReplaceLineEndings("\n").Length, Is.LessThanOrEqualTo(4500));
             Assert.That(prompt, Does.Contain(toggleRule));
-            Assert.That(prompt, Does.Contain("set `more_steps: false` in this reply").And.Contain("add no step just to wait or look").And.Contain("Go one screen ahead at most"));
+            Assert.That(prompt, Does.Contain("set `more_steps: false` in this reply").And.Contain("add no step to wait or look, but `watch_screen` for others or slow things").And.Contain("Go one screen ahead at most"));
             Assert.That(prompt, Does.Contain("never a guessed user name"));
             Assert.That(prompt, Does.Contain("Do things, do not explain them").And.Contain("An order is a yes, also to what cannot be undone, costs money or reaches others").And.Contain("A question is not: ask first."));
-            Assert.That(prompt, Does.Contain("Never repeat text they can see, such as a draft.").And.Contain("Write no em dashes.").And.Contain("all in one reply"));
+            Assert.That(prompt, Does.Contain("Never repeat text they can see, such as a draft.").And.Contain("Write no em dashes."));
+            Assert.That(prompt, Does.Contain("Add no facts, promises, questions or offers").And.Contain("if they didn't say what to write, take no step and ask").And.Contain("a card asks first"));
             Assert.That(prompt, Does.Not.Contain("YouTube"), "general rules only");
             Assert.That(prompt, Does.Contain("Ctrl+C"));
             Assert.That(prompt, Does.Contain("Ctrl+V"));
@@ -540,7 +540,6 @@ public sealed class OrchestratorUpgradeTests
         public ToolExecResult SetValue(int id, string value, bool backgroundOnly = false) => new(false, "");
         public AXNodeSnapshot? FindBestMatch(string query, AccessibilitySnapshot? snapshot = null) => null;
         public AXNodeSnapshot? FindBestTextField(string query, AccessibilitySnapshot? snapshot = null) => null;
-        public ToolExecResult ArrangeFrontmostWindow(WindowTileLayout layout) => new(true, "");
         public bool FillFrontmostWindowIfCompact(int pid) => false;
         public void ActivateWindow(IntPtr hwnd, string? processName = null) { }
     }
@@ -549,7 +548,7 @@ public sealed class OrchestratorUpgradeTests
     {
 #pragma warning disable CS0067
         public event Action? DoubleEscapeAbort;
-        public event Action? ManualWakeHotkey;
+        public event Action<ShortcutUse>? ShortcutPressed;
         public event Action? HumanMouseOverride;
         public event Action<PointD>? CursorGlideFrame;
         public event Action? PushToTalkDown;
@@ -561,7 +560,7 @@ public sealed class OrchestratorUpgradeTests
         public ulong BeginAgentActing() => 1;
         public void EndAgentActing(ulong token) { }
         public void SetAgentActing(bool acting) { }
-        public void UpdateHotkeys(CommandBarHotkey commandBar, AbortHotkey abort, PushToTalkTrigger pushToTalk) { }
+        public void UpdateHotkeys(IReadOnlyDictionary<ShortcutUse, KeyCombo> shortcuts, PushToTalkTrigger pushToTalk) { }
         public void StartHardwareMonitor() { }
         public void StopHardwareMonitor() { }
         public PointD CurrentMouseLocation() => new(0, 0);
@@ -680,7 +679,7 @@ public sealed class OrchestratorUpgradeTests
 
     private sealed class StubSoundCuePlayer : ISoundCuePlayer
     {
-        public void Play(SoundCue cue) { }
+        public void Play(SoundCue cue, bool isAwaited = false) { }
         public void Dispose() { }
     }
 

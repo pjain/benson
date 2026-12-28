@@ -68,6 +68,15 @@ public static partial class NumbersInWords
         return long.TryParse(digits, out long value) ? Whole(value) : digits;
     }
 
+    /// <summary>The number that one word says, or two of them: "eleven", "twenty five". Null for any others.</summary>
+    internal static int? Value(string word, string? next = null)
+    {
+        int small = Array.IndexOf(Small, word), tens = Array.IndexOf(Tens, word);
+        if (next is null) return small >= 0 ? small : tens >= 2 ? tens * 10 : null;
+        int ones = Array.IndexOf(Small, next);
+        return tens >= 2 && ones is >= 1 and <= 9 ? tens * 10 + ones : null;
+    }
+
     private static string EachDigit(string digits) => string.Join(' ', digits.Where(char.IsAsciiDigit).Select(d => Small[d - '0']));
 
     private static string Whole(long value)

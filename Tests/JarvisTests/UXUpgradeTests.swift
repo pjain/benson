@@ -152,6 +152,27 @@ final class UXUpgradeTests: XCTestCase {
         XCTAssertNil(JarvisShortcutStore.parseVoiceCommand("open Safari"))
     }
 
+    /// Said to a Benson that sleeps, it was once taken for talk about Benson and nothing happened.
+    @MainActor
+    func testAShortcutToldToBensonByNameIsAnOrder() {
+        for said in ["when I say good morning, open Mail then open Calendar", "When I say focus mode then close Slack", "when I say good morning open Mail and Calendar"] {
+            XCTAssertTrue(JarvisShortcutStore.isOrder(said, wakeWord: "benson"), said)
+            for context in [VoiceIntentClassifier.Context.dormant, .awake] {
+                let heard = VoiceIntentClassifier.classify("Benson, \(said)", context: context, wakeWord: "benson")
+                XCTAssertEqual(heard.intent, .wake, said)
+                XCTAssertEqual(heard.command.lowercased(), said.lowercased())
+            }
+            let words = "Benson, \(said)".split(separator: " ").enumerated().map { RecognizedWord(text: String($1), start: Double($0), end: Double($0) + 0.9, confidence: 0.9) }
+            XCTAssertEqual(WakeWordAudioCut.directAddress(words: words, wakeWord: "benson")?.command.lowercased(), said.lowercased())
+        }
+        for talk in ["when I say stop, it stops", "when I say good morning, nobody answers", "when I say Benson, it wakes up", "if I say open Mail, it opens Mail", "when you say open Mail, wait"] {
+            XCTAssertFalse(JarvisShortcutStore.isOrder(talk, wakeWord: "benson"), talk)
+            XCTAssertEqual(VoiceIntentClassifier.classify("Benson, \(talk)", context: .dormant, wakeWord: "benson").intent, .none, talk)
+        }
+        XCTAssertEqual(VoiceIntentClassifier.classify("when I say go, open the door", context: .dormant, wakeWord: "benson").intent, .none, "nobody was asked by name")
+        XCTAssertTrue(ThingsToTry.examples.contains { JarvisShortcutStore.isOrder($0.phrase, wakeWord: "benson") }, "what we suggest is understood")
+    }
+
     // MARK: - Safe Inline Markdown (No Clickable Links)
 
     func testSafeMarkdownStripsLinksWhileKeepingBoldAndCode() {

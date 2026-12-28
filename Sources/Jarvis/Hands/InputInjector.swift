@@ -849,8 +849,10 @@ public final class InputInjector: @unchecked Sendable {
         }
     }
 
-    /// The app has dealt with the last click, so the pointer can go home.
-    func screenIsAtRest() {
+    /// The app has dealt with the last click, so the pointer can go home. `broughtMore`: the click brought up controls that
+    /// may only be there while the pointer is over them.
+    func screenIsAtRest(broughtMore: Bool = false) {
+        if broughtMore { return borrowed.withLock { $0.keep() } }
         borrowed.withLock { if let home = $0.giveBack(now: currentMouseLocation()) { warpRestorePhysicalCursor(to: home) } }
     }
 
@@ -1240,7 +1242,8 @@ public final class InputInjector: @unchecked Sendable {
         readsKeys ? line.map { Array(String($0).utf16) } : utf16SafeChunks(line, maxUnits: line.unicodeScalars.contains { !$0.isASCII } ? min(most, 6) : most)
     }
 
-    public func typeText(_ text: String, isMessagingContext: Bool = false) {
+    /// `keyByKey`: what has the keyboard is known to read every key by itself.
+    public func typeText(_ text: String, isMessagingContext: Bool = false, keyByKey: Bool = false) {
         guard !text.isEmpty else { return }
 
         // Fast pasteboard-preserving Cmd+V path for long or several lines of safe text when Secure Input is inactive
@@ -1288,7 +1291,7 @@ public final class InputInjector: @unchecked Sendable {
         let chunkCap = isConservativeApp ? 8 : 16
         let postDownUs: useconds_t = isConservativeApp ? 3_500 : 2_000
         let interChunkUs: useconds_t = isConservativeApp ? 5_000 : 3_000
-        let readsKeys = AccessibilityEngine.shared.keyboardReadsSingleKeys()
+        let readsKeys = keyByKey || AccessibilityEngine.shared.keyboardReadsSingleKeys()
 
         for (lineIdx, lineSub) in lines.enumerated() {
             if !lineSub.isEmpty {
@@ -1446,7 +1449,7 @@ public final class InputInjector: @unchecked Sendable {
         case .top: key = (kVK_UpArrow, [.maskControl, .maskSecondaryFn, .maskNumericPad])
         case .bottom: key = (kVK_DownArrow, [.maskControl, .maskSecondaryFn, .maskNumericPad])
         case .maximize: key = (kVK_ANSI_F, [.maskControl, .maskSecondaryFn])
-        case .topLeft, .topRight, .bottomLeft, .bottomRight: return
+        case .topLeft, .topRight, .bottomLeft, .bottomRight, .fullScreen: return
         }
         let source = cachedEventSource ?? CGEventSource(stateID: .hidSystemState)
         guard let down = CGEvent(keyboardEventSource: source, virtualKey: CGKeyCode(key.code), keyDown: true),

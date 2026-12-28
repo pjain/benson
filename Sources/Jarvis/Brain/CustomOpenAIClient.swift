@@ -763,7 +763,7 @@ public final class CustomOpenAIClient: JarvisLLMClient, @unchecked Sendable {
         (root["choices"] as? [[String: Any]])?.first?["finish_reason"] as? String == "length"
     }
 
-    private static func parseUsage(
+    static func parseUsage(
         from root: [String: Any],
         modelID: String,
         isLocalEndpoint: Bool,

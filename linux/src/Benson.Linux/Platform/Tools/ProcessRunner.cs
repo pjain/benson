@@ -43,7 +43,7 @@ internal static class ProcessRunner
     /// Starts an app detached from Benson: its own session (setsid), stdio on /dev/null, and none of Benson's
     /// private variables. The app keeps running when Benson quits. No shell parses the arguments.
     /// </summary>
-    public static bool LaunchDetached(IReadOnlyList<string> argv)
+    public static bool LaunchDetached(IReadOnlyList<string> argv, IReadOnlyDictionary<string, string>? environment = null)
     {
         if (argv.Count == 0) return false;
         string? sh = Find("/bin/sh", "/usr/bin/sh");
@@ -65,6 +65,7 @@ internal static class ProcessRunner
         psi.ArgumentList.Add("benson-launch");
         foreach (var a in argv) psi.ArgumentList.Add(a);
         ScrubEnvironment(psi);
+        foreach (var (name, value) in environment ?? new Dictionary<string, string>()) psi.Environment[name] = value;
         try
         {
             using var p = Process.Start(psi);

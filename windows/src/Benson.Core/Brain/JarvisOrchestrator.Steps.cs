@@ -1,7 +1,9 @@
+using System.Collections.Concurrent;
 using System.Text.RegularExpressions;
 using System.Threading.Channels;
 using Benson.Core.Accessibility;
 using Benson.Core.Abstractions;
+using Benson.Core.Audio;
 using Benson.Core.Browser;
 using Benson.Core.Models;
 using Benson.Core.Networking;
@@ -66,6 +68,9 @@ public sealed partial class JarvisOrchestrator
             return OrchestratorHelpers.TellPoint(frame, at, coordSpace);
         }
 
+        /// <summary>Windows that began to move before the first step, by the names of their apps, and that no step has asked for yet.</summary>
+        public ConcurrentDictionary<string, (WindowTileLayout Layout, MovingWindow Move)> SaidFirst { get; } = new();
+
         /// <summary>One line for each step, for the model's next look.</summary>
         public List<string> Results { get; } = [];
         public List<StepOutcome> Story { get; } = [];
@@ -80,6 +85,8 @@ public sealed partial class JarvisOrchestrator
         public StepEnd End { get; set; }
         /// <summary>The user answered a question about a message with what to change in it.</summary>
         public bool AnsweredInWords { get; set; }
+        /// <summary>The user answered a card with something else to do. The step on it is left out, with the ones behind it.</summary>
+        public bool WantsSomethingElse { get; set; }
         /// <summary>What the user said no to. The step is left out, with the ones behind it.</summary>
         public SafetyRisk? SaidNoTo { get; set; }
         /// <summary>A message that was typed went out.</summary>
@@ -108,6 +115,12 @@ public sealed partial class JarvisOrchestrator
         public (AXNodeSnapshot Field, string Text, bool ByPress)? Handed { get; set; }
         /// <summary>The last step wrote into a field that needs Enter, and pressed it too.</summary>
         public bool Entered { get; set; }
+
+        /// <summary>The app that was in front before the last press, until another kind of step is taken.</summary>
+        public RunningAppInfo? BeforePress { get; set; }
+
+        /// <summary>One of its steps has drawn something.</summary>
+        public bool HasDrawn { get; set; }
 
         /// <summary>The drop-down that an option was chosen from last.</summary>
         public AXNodeSnapshot? ChosenFrom { get; set; }
@@ -232,7 +245,7 @@ public sealed partial class JarvisOrchestrator
     private static bool Types(string op) => op is "type_text" or "replace_selection" or "ax_set_value";
 
     /// <summary>Steps that have nothing to do with what is on screen, so they need not wait for the step before them.</summary>
-    private static bool NeedsTheScreen(string op) => TouchesScreen(op) || op is "read_text" or "wait_for";
+    private static bool NeedsTheScreen(string op) => TouchesScreen(op) || op is "read_text" or "copy_text" or "wait_for";
 
     /// <summary>Keys that move or edit inside what has the keyboard. The app takes the next key after them in order, so nothing is waited for.</summary>
     private static bool StaysInPlace(ActionStep step) =>
@@ -255,15 +268,35 @@ public sealed partial class JarvisOrchestrator
         return saveCommand is not null && step.Op is "press" or "ax_menu" && NameMatching.Fit(NameOf(step).Split('>')[^1], saveCommand) == NameFit.Same;
     }
 
+    /// <summary>Closes a tab, a window or an app: what shows next is what was behind it.</summary>
+    internal static bool Closes(ActionStep step)
+    {
+        if (step.Op == "close_app") return true;
+        if (step.Op is not ("key" or "hotkey") || SafetyGate.KeyTokens(step) is not [.., var last] keys) return false;
+        return last switch
+        {
+            "w" or "q" => keys.Exists(static k => k is "ctrl" or "control" or "cmd" or "command"),
+            "f4" => keys.Exists(static k => k is "alt" or "ctrl" or "control"),
+            _ => false
+        };
+    }
+
+    /// <summary>
+    /// Another window or tab is in front since the step that closed one. A question of the thing itself ("Save the draft?")
+    /// comes in the same window.
+    /// </summary>
+    internal static bool ShowsWhatWasBehind(ActionStep? after, AccessibilitySnapshot seen, AccessibilitySnapshot now) =>
+        after is not null && Closes(after) && (seen.Pid != now.Pid || seen.WindowTitle != now.WindowTitle);
+
     private static bool IsCopy(ActionStep step) =>
         SafetyGate.KeyTokens(step) is { Count: 2 } keys && keys[0] is "ctrl" or "control" or "cmd" or "command" && keys[1] == "c";
 
     private static Expected ExpectedOf(StepRun run, ActionStep step, StepTarget target) => step.Op switch
     {
-        "open_app" => Expected.Window,
+        "open_app" or "open_system_settings" => Expected.Window,
         "open_url" => Expected.Page,
         "key" or "hotkey" => StaysInPlace(step) || IsCopy(step) ? Expected.Nothing : ShowsAtOnce(step) ? Expected.AtOnce : Expected.Change,
-        "drag" or "ax_menu" or "close_app" => Expected.Change,
+        "drag" or "ax_menu" or "close_app" or "focus_window" => Expected.Change,
         _ when PressesSomething(step.Op) => run.Watch.IsInText(target.Control, target.At) ? Expected.Nothing : Expected.Change,
         _ => Expected.Nothing
     };
@@ -276,8 +309,8 @@ public sealed partial class JarvisOrchestrator
     /// Takes the steps while the reply is still being written. The first one that fails or needs a question ends that;
     /// <see cref="TakeRestAsync"/> does what is left once the reply is complete.
     /// </summary>
-    /// <param name="begin">Asked before the first step: whether the answer still fits the screen.</param>
-    private async Task TakeStreamedAsync(StepRun run, Guid taskId, ChannelReader<ActionStep> steps, Func<Task<bool>> begin, CancellationToken ct)
+    /// <param name="begin">Asked before the first step: whether the answer still fits the screen, as far as that step needs it.</param>
+    private async Task TakeStreamedAsync(StepRun run, Guid taskId, ChannelReader<ActionStep> steps, Func<ActionStep, Task<bool>> begin, CancellationToken ct)
     {
         try
         {
@@ -287,28 +320,56 @@ public sealed partial class JarvisOrchestrator
             while (await arrived.TakeAsync(ct).ConfigureAwait(false) is { } step)
             {
                 if (run.Halted) continue;
-                if (IsInterrupted || !IsActiveTask(taskId) || !(begun || (begun = await begin().ConfigureAwait(false))))
+                await WaitWhileCommandGoesOnAsync(taskId, ct).ConfigureAwait(false);
+                bool isFirst = !begun;
+                if (IsInterrupted || !IsActiveTask(taskId) || !(begun || (begun = await begin(step).ConfigureAwait(false))))
                 {
                     run.Halted = true;
                     continue;
                 }
-                run.End = await RunStepAsync(run, step, mayAsk: false, ct).ConfigureAwait(false);
+                if (isFirst) await BeginWindowsSaidFirstAsync(run, step, ct).ConfigureAwait(false);
+                var taking = RunStepAsync(run, step, mayAsk: false, ct);
+                if (step.Op == "arrange_window") await MoveTogetherAsync(run, step, arrived, taking, taskId, ct).ConfigureAwait(false);
+                run.End = await taking.ConfigureAwait(false);
                 run.Halted = run.End != StepEnd.Next;
             }
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
     }
 
+    /// <summary>Windows put in place one after the other move at the same time, those that arrive while the first is on its way too.</summary>
+    private async Task MoveTogetherAsync(StepRun run, ActionStep first, StepQueue arrived, Task taking, Guid taskId, CancellationToken ct)
+    {
+        for (int i = 0; await arrived.PeekAsync(i, taking, ct).ConfigureAwait(false) is { Op: "arrange_window" } next; i++)
+        {
+            if (i == 0) GetAhead(run, first, taskId);
+            GetAhead(run, next, taskId);
+        }
+    }
+
+    /// <summary>The step will be taken in a moment, and nothing before it stands in its way. Only what would be done without a question.</summary>
+    private void GetAhead(StepRun run, ActionStep step, Guid taskId)
+    {
+        // Already on its way, and it need not come to the front once more.
+        if (WentFirst(run, step) is not null) return;
+        if (step.Target?.Trim() is not { Length: > 0 } target || WindowArranger.IsOnlyAPlace(target) || DesktopCommand.IsDesktopTarget(target) ||
+            WindowArranger.LayoutOf(step.Layout) is not { } layout || !IsActiveTask(taskId) || IsInterrupted || IsVoiceHoldActive) return;
+        var front = _ax.GetFrontmostApp();
+        var (tainted, allowed) = SnapshotWebTaint();
+        if (SafetyGate.EvaluateRisk(step, front.AppName, front.ProcessName, excludedAppNames: _state.ExcludedAppNameSet(), webTainted: tainted, allowedWebHosts: allowed,
+            frontmostPid: front.Pid, privacyShieldEnabled: _state.EnablePrivacyShield) is null) BeginMove(layout, target);
+    }
+
     /// <summary>The steps of a reply that is still being written.</summary>
     private sealed class StepQueue(ChannelReader<ActionStep> reader)
     {
         private readonly List<ActionStep> _arrived = [];
+        private Task<bool>? _reading;
 
         public async Task<ActionStep?> TakeAsync(CancellationToken ct)
         {
-            if (_arrived.Count == 0 && !await HasMoreAsync(ct).ConfigureAwait(false)) return null;
-            var step = _arrived[0];
-            _arrived.RemoveAt(0);
+            if (await AtAsync(0, ct).ConfigureAwait(false) is not { } step) return null;
+            lock (_arrived) _arrived.RemoveAt(0);
             return step;
         }
 
@@ -316,17 +377,42 @@ public sealed partial class JarvisOrchestrator
         {
             for (int i = 0; ; i++)
             {
-                if (i == _arrived.Count && !await HasMoreAsync(ct).ConfigureAwait(false)) return null;
-                if (!IsSameStep(step, _arrived[i])) return _arrived[i];
+                var next = await AtAsync(i, ct).ConfigureAwait(false);
+                if (next is null || !IsSameStep(step, next)) return next;
             }
         }
 
-        private async Task<bool> HasMoreAsync(CancellationToken ct)
+        /// <summary>The step at <paramref name="at"/>, or null when it has not arrived before <paramref name="until"/> is over.</summary>
+        public async Task<ActionStep?> PeekAsync(int at, Task until, CancellationToken ct)
         {
+            var step = AtAsync(at, ct);
+            return await Task.WhenAny(step, until).ConfigureAwait(false) == step ? await step.ConfigureAwait(false) : null;
+        }
+
+        /// <summary>Waits until that many have arrived. Null when the reply is over before.</summary>
+        private async Task<ActionStep?> AtAsync(int at, CancellationToken ct)
+        {
+            while (true)
+            {
+                Task<bool> reading;
+                lock (_arrived)
+                {
+                    if (at < _arrived.Count) return _arrived[at];
+                    // Whoever waited first may have stopped waiting. What it was waiting for still comes.
+                    if (_reading is null or { IsCompleted: true }) _reading = ReadAsync(ct);
+                    reading = _reading;
+                }
+                if (!await reading.ConfigureAwait(false)) return null;
+            }
+        }
+
+        private async Task<bool> ReadAsync(CancellationToken ct)
+        {
+            await Task.Yield();
             while (await reader.WaitToReadAsync(ct).ConfigureAwait(false))
             {
                 if (!reader.TryRead(out var step)) continue;
-                _arrived.Add(step);
+                lock (_arrived) _arrived.Add(step);
                 return true;
             }
             return false;
@@ -343,6 +429,7 @@ public sealed partial class JarvisOrchestrator
         if (run.End is StepEnd.Aborted) return;
         while (run.End != StepEnd.Stop && run.Taken < steps.Count)
         {
+            await WaitWhileCommandGoesOnAsync(run.Tracker.TaskId, ct).ConfigureAwait(false);
             ct.ThrowIfCancellationRequested();
             run.End = IsInterrupted ? StepEnd.Interrupted : await RunStepAsync(run, steps[run.Taken], mayAsk: true, ct).ConfigureAwait(false);
             if (run.End == StepEnd.Aborted) return;
@@ -365,6 +452,8 @@ public sealed partial class JarvisOrchestrator
 
     private async Task<StepEnd> RunStepAsync(StepRun run, ActionStep step, bool mayAsk, CancellationToken ct)
     {
+        await WaitWhileUserSpeaksAsync(ct).ConfigureAwait(false);
+        if (IsInterrupted) return StepEnd.Interrupted;
         var watch = run.Watch;
         step = run.InThisPicture(ByNameWhenOutOfSight(run, step));
         _state.Phase = JarvisPhase.Acting;
@@ -384,6 +473,15 @@ public sealed partial class JarvisOrchestrator
         {
             Trace?.Invoke("step", $"{StepStory.InWords(step)} -> left out: nothing was asked");
             run.Took(step, new SingleExecResult(true, told));
+            return StepEnd.Next;
+        }
+        // Only when nothing behind it needs that window in front: words that are typed next would go into another one.
+        if (WentFirst(run, step) is { } wentFirst && (await wentFirst.Result.ConfigureAwait(false)).Worked &&
+            (run.NextOther is not { } nextOther || await nextOther(step, ct).ConfigureAwait(false) is not { } behindIt || !NeedsTheScreen(behindIt)))
+        {
+            run.SaidFirst.TryRemove(NameOfApp(step.Target), out _);
+            Trace?.Invoke("step", $"{StepStory.InWords(step)} -> left out: done before the first step");
+            run.Took(step, new SingleExecResult(true, "that window was put there before the first step, because the user said it first"));
             return StepEnd.Next;
         }
         if (run.Taken > 0 && NeedsTheScreen(step.Op))
@@ -413,6 +511,7 @@ public sealed partial class JarvisOrchestrator
 
         Verdict verdict;
         string? agreed = null;
+        int yesesBefore = _safety.Yeses;
         for (int asked = 0; ; asked++)
         {
             if (IsInterrupted) return StepEnd.Interrupted;
@@ -425,9 +524,20 @@ public sealed partial class JarvisOrchestrator
             catch (InvalidOperationException ex) { return EndTask(run, step, ex.Message); }
             if (hidden is not null && run.Tracker.SwitchedOff.Contains(hidden) && verdict.Risk is not { HardBlocked: true })
                 return Refuse(run, step, $"not done: {hidden} are switched off for the rest of this task. {OtherWay}");
+            if (verdict.Risk is not { HardBlocked: true } && (CannotWait(step) ?? DirectStepFirst.CannotRun(step, _state.AllowShellCommands, _state.EnableBrowserCdp)) is { } never)
+                return Refuse(run, step, never);
             if (verdict.Risk is not { } risk) break;
             if (!risk.HardBlocked && (!SafetyGate.ShouldAsk(risk, _state.RequireVoiceConfirmation) || SafetyGate.RiskKey(risk) == agreed)) break;
+            // The address was never opened, and the model can give a better one.
+            if (UnsafeUrlRecoveryPolicy.IsSchemeOnlyBlock(risk, step.Op)) return Refuse(run, step, UnsafeUrlRecoveryPolicy.CorrectiveNote);
+            if (!risk.HardBlocked && DirectStepFirst.Refusal(step, run.Tracker.TurnedScriptDown) is { } first)
+            {
+                run.Tracker.TurnedScriptDown = true;
+                return Refuse(run, step, first);
+            }
             if (!mayAsk) return StepEnd.Ask;
+            // Never done either, but nothing about the task is unsafe: the wrong app was in front.
+            if (risk.IsOwnWindow) return Refuse(run, step, SafetyGate.OwnWindowDetail);
             // The way through the app itself is still open, and there the user sees what is done. Whoever tries once more to
             // get at something that is never allowed does not get another chance.
             if (risk.HardBlocked && hidden is not null && run.Tracker.SwitchedOff.Add(hidden))
@@ -454,26 +564,39 @@ public sealed partial class JarvisOrchestrator
             Trace?.Invoke("step", $"{StepStory.InWords(step)} -> NOT DONE: {why}");
             return run.Fail(step, why);
         }
+        if (Types(step.Op) && target.Control is null && await TextWouldGoElsewhereAsync(run, ct).ConfigureAwait(false) is { } elsewhere)
+        {
+            Trace?.Invoke("step", $"{StepStory.InWords(step)} -> NOT DONE: {elsewhere}");
+            return run.Fail(step, elsewhere);
+        }
         if (target.Control is { } box && PressesSomething(step.Op) && !watch.MayPressSwitch(box))
         {
             run.Took(step, new SingleExecResult(true, $"'{ScreenReceipt.NameFor(box)}' was already changed in this reply, so it was not pressed again"));
             return StepEnd.Next;
         }
 
+        // Speech that went on has just made it another command.
+        if (!NoteActing(run.Tracker.TaskId, step.Op)) return StepEnd.Interrupted;
         if (touches)
         {
+            // Something new is being done: a drawing for an earlier request would lie over it.
+            if (_state.Drawings.Count > 0 && !HasDrawnFor(CurrentTask())) _state.ClearEphemeralDrawings();
             _vision.InvalidateBuffer();
             watch.EnsureFresh(StaleMs);
             watch.BeforeInput(ExpectedOf(run, step, target), target.Control, target.At, _input.CurrentMouseLocation());
             if (run.Typed is { } writing && IsEnter(step)) watch.BeforeEnter(writing.Field);
+            if (!Types(step.Op)) run.BeforePress = PressesSomething(step.Op) ? _ax.GetFrontmostApp() : null;
         }
         long judged = Environment.TickCount64;
         var typedBefore = run.Typed;
         var field = Types(step.Op) ? target.Control ?? watch.KeyboardField() : step.Op == "ax_set_value" ? target.Control : null;
         var written = field is { H: <= TargetResolver.OneLineHeight } && TargetResolver.IsTextField(field.Role) && HomeFolder.WrittenOut(step.Text, run.Command) is { } path ? step with { Text = path } : step;
         var res = await ExecuteSingleAsync(run, written, target with { OnTop = verdict.OnTop }, verdict.Names, ct).ConfigureAwait(false);
+        // A command that wrote nothing is known by that one word.
+        if (_safety.Yeses > yesesBefore && res.Output != CommandRun.Nothing) res = res with { Output = res.Output + SafetyGate.SaidYesDetail };
         if (touches)
         {
+            _safety.NoteStep();
             watch.AfterInput(res.Instead);
             if (res.Ok && (step.Op == "ax_menu" ? NameMatching.AsksForMore(step.Target ?? step.Label) || NameMatching.AsksForMore(res.Output) : PressesSomething(step.Op) && NameMatching.AsksForMore(target.Control?.Title)))
                 watch.AsksInDialog();
@@ -630,6 +753,8 @@ public sealed partial class JarvisOrchestrator
                 return StepTarget.Missing(MovedPage.Skipped);
             case "ocr_click":
                 return Aimed(await FindWordsAsync(run, step, ct).ConfigureAwait(false));
+            case "type_text" when await FindDateAsync(run, step, ct).ConfigureAwait(false) is { } date:
+                return date;
             case "type_text" or "replace_selection":
                 return await FindFieldAsync(run, step, ct).ConfigureAwait(false);
             case "scroll" when hasPoint:
@@ -639,15 +764,23 @@ public sealed partial class JarvisOrchestrator
                 return StepTarget.Missing($"not chosen: {open} is open and has to be closed first");
             // An address or path that cannot be used is a mistake in one step. It ends nothing, and nothing is opened.
             case "open_url" or "fetch_url" when !SafetyGate.TryNormalizeHttpUrl(step.Url ?? step.Target ?? string.Empty, out _):
-                return StepTarget.Missing("only http and https addresses can be opened. " + OwnPagesResult);
+                return StepTarget.Missing(step.Op == "open_url" && !SafetyGate.IsBlockedBrowserText(step.Url ?? step.Target)
+                    ? UnsafeUrlRecoveryPolicy.CorrectiveNote
+                    : "only http and https addresses can be opened. " + OwnPagesResult);
             case "read_file" when FileTools.NormalizedPath(step.Path ?? step.Target ?? step.Url ?? string.Empty) is null:
                 return StepTarget.Missing("give the full path of the file, or look for it with `find_files`");
+            case "show_in_folder" when FileTools.NormalizedPath(step.Path ?? step.Target) is null:
+                return StepTarget.Missing("give the full path of the file, or look for it with `find_files`");
+            case "create_folder" when FileTools.NormalizedPath(step.Path ?? step.Target) is null:
+                return StepTarget.Missing("give the full path of the new folder");
+            case "move_file" when FileTools.NormalizedPath(step.Path ?? step.Target) is null || FileTools.NormalizedPath(step.Destination) is null:
+                return StepTarget.Missing("give the full path of the file and of where it goes");
             default:
                 return StepTarget.None;
         }
     }
 
-    private const string NoFocusResult = "no text field has the focus, so nothing was typed. Click the field first";
+    private const string NoFocusResult = "no text field has the focus, so nothing was typed. Press the field first. In an app without one, press its buttons.";
 
     /// <summary>Benson's pointer sets off as soon as it is known where to, while the rest is still being checked.</summary>
     private StepTarget Aimed(StepTarget target)
@@ -804,7 +937,7 @@ public sealed partial class JarvisOrchestrator
         {
             var found = await watch.FindAsync(name, "field", step.Near, orLonger: true, ScreenWatch.NameMs, null, ct).ConfigureAwait(false);
             if (found.Node is { } cell && TargetResolver.NormalizedRole(cell.Role) == "cell") return StepTarget.Of(found);
-            field = found.Node is { } node && (TargetResolver.IsTextField(node.Role) || TargetResolver.NormalizedRole(node.Role) is "combobox" or "spinner") ? node : null;
+            field = found.Node is { } node && (TargetResolver.IsTextField(node.Role) || TargetResolver.NormalizedRole(node.Role) is "combobox" or "spinner" or "datetimearea") ? node : null;
             if (field is null && current is not null) return StepTarget.Of(found with { Node = null, Problem = found.Problem ?? $"'{name}' is not a text field" });
         }
 
@@ -869,7 +1002,8 @@ public sealed partial class JarvisOrchestrator
         {
             if (PrivacyAppPolicy.IsSystemSecurityOrSelf(end.ProcessName, end.Pid) || PrivacyAppPolicy.IsSystemSecurityOrSelf(end.AppName, end.Pid))
                 return new(new SafetyRisk("Blocked dragging into Benson or a system security dialog", "Blocked protected drag target",
-                    string.IsNullOrEmpty(end.ProcessName) ? end.AppName : end.ProcessName, HardBlocked: true), end.Frame ?? place, names);
+                    string.IsNullOrEmpty(end.ProcessName) ? end.AppName : end.ProcessName, HardBlocked: true)
+                    { IsOwnWindow = PrivacyAppPolicy.IsSelf(end.AppName, end.ProcessName, end.Pid) }, end.Frame ?? place, names);
             if (shield && PrivacyAppPolicy.IsPrivacyBlocked(end.AppName, end.ProcessName, excluded))
                 return new(new SafetyRisk($"Blocked dragging into Privacy Shield hidden app ({end.AppName})", "Blocked hidden app drag target", end.AppName, HardBlocked: true), end.Frame ?? place, names);
         }
@@ -879,7 +1013,14 @@ public sealed partial class JarvisOrchestrator
         if (!isEnter && step.Op is not ("type_text" or "wait_ms" or "pause" or "wait_for")) lock (_lock) _allowedTerminalText = null;
         var outbound = SnapshotOutboundContext(front, TitleOf(run, front), run.BrowserUrl);
         outbound = WithDialog(outbound, step, target.At, names);
-        outbound = WithMessage(outbound, step, names);
+        bool startsLine = SafetyGate.MayStartThere(step, front.AppName, front.ProcessName, names);
+        outbound = WithMessage(outbound, step, starts: tainted && startsLine, names);
+        if (startsLine || hit is not null && SafetyGate.MayStartThere(step, hit.AppName, hit.ProcessName, names)) outbound = outbound with { Clicked = WhatIsClicked(target, hit) };
+        if (step.Op == "clipboard_get") outbound = WithClipboard(outbound);
+        if (step.Op == "close_app" || SafetyGate.QuitsApp(step)) outbound = WithWhatWasJustSaid(outbound);
+        if (step.Op == "schedule" && WhatTheySaid().Length > 0) outbound = outbound with { IsAskedForLater = Scheduler.IsAskedFor(SaidLately(), step) };
+        if (step.Op == "watch_screen") outbound = outbound with { LaterRunsOwnWords = true };
+        outbound = await WithJudgedAssistantAsync(outbound, step, front).ConfigureAwait(false);
 
         SafetyRisk? worst = null;
         void Weigh(ActionStep judged, string elementTitle)
@@ -891,8 +1032,11 @@ public sealed partial class JarvisOrchestrator
         }
         int Weight(SafetyRisk? risk) => risk is null ? 0 : risk.HardBlocked ? 3 : SafetyGate.ShouldAsk(risk, _state.RequireVoiceConfirmation) ? 2 : 1;
 
-        Weigh(step.Op is "open_app" or "close_app" ? step with { Target = BrowserUrlHelpers.CanonicalAppName(step.Target ?? string.Empty) } : step,
+        Weigh(step.Op is "open_app" or "close_app" or "arrange_window" ? step with { Target = BrowserUrlHelpers.CanonicalAppName(step.Target ?? string.Empty) } : step,
             names.Skip(2).FirstOrDefault(n => !string.IsNullOrWhiteSpace(n)) ?? string.Empty);
+        // A title brings its app forward, so what holds for opening that app holds here.
+        if (step.Op == "focus_window" && WindowNamed(step.Target ?? step.Label ?? step.Query ?? string.Empty, excluded) is { } meant)
+            Weigh(new ActionStep { Op = "open_app", Target = BrowserUrlHelpers.CanonicalAppName(meant.App.AppName) }, string.Empty);
         // Choosing from a list presses an option, and that can say "Delete" as well as "Red".
         if (step.Op == "ax_set_value" && OpensAList(target.Control) && !string.IsNullOrWhiteSpace(step.Text))
             Weigh(new ActionStep { Op = "press", Target = step.Text }, step.Text);
@@ -903,16 +1047,43 @@ public sealed partial class JarvisOrchestrator
         return new(worst, place, names, hit);
     }
 
+    /// <summary>What a click lands on, as the app or the picture names it, and never as the model does.</summary>
+    private static ClickedThing WhatIsClicked(StepTarget target, HitTestResult? hit)
+    {
+        string?[] told = [target.Control?.Title, hit is { IsContainer: false } ? hit.Title : null, target.InPicture?.LabelText, hit?.Title];
+        return new(told.FirstOrDefault(name => !string.IsNullOrWhiteSpace(name)) ?? string.Empty, TargetResolver.IsTextField(target.Control?.Role ?? hit?.Role));
+    }
+
     private string TitleOf(StepRun run, RunningAppInfo front) =>
         _ax.FocusedWindowHint(front.Pid) is { Length: > 0 } title ? title : run.Watch.Now.WindowTitle;
 
     /// <summary>Shows the question and waits for the answer. <see cref="StepEnd.Next"/> is a yes.</summary>
     private async Task<StepEnd> AskAsync(StepRun run, ActionStep step, SafetyRisk risk, CancellationToken ct)
     {
+        var front = _ax.GetFrontmostApp();
+        string app = front.ProcessName is { Length: > 0 } process ? process : front.AppName;
+        var allowed = _safety.TakeAllowedChoice();
+        // Read while the card is up, so that the question never waits for it.
+        var dialogAround = risk.Control is null ? null : Task.Run(() => DialogAround(risk), ct);
+        if (allowed is { } last && dialogAround is not null && await dialogAround.ConfigureAwait(false) is { } dialog &&
+            last.Choice.Answers(risk.Control!, app, dialog.Text, last.Since))
+        {
+            _state.AppendLog($"SafetyGate: {front.AppName} asked again about what you allowed ({last.Choice.Name})");
+            return StepEnd.Next;
+        }
+        if (allowed is { } before && dialogAround is not null &&
+            before.Choice.GoesOnWith(risk.Control!, app, risk.TargetRect, WhatTheySaid(), (await dialogAround.ConfigureAwait(false))?.Text, before.Since))
+        {
+            _state.AppendLog($"SafetyGate: \"{risk.Control}\" goes on with what you allowed ({before.Choice.Name})");
+            _safety.Allowed(ChoiceOf(run, before.Choice.Name, app, risk.TargetRect) with { Covered = before.Choice.Covered + 1 });
+            return StepEnd.Next;
+        }
         if (_state.IsReplyStreaming) _state.HideReply();
         if (await RequestConfirmationAsync(risk).ConfigureAwait(false))
         {
-            if (risk.Message is not null && SafetyGate.IsSendKeyAction(step) && !await IsStillInFrontAsync(ct).ConfigureAwait(false))
+            // A yes given inside a dialog has answered that dialog; what comes after it is new.
+            if (dialogAround is not null && await dialogAround.ConfigureAwait(false) is null) _safety.Allowed(ChoiceOf(run, risk.Control!, app, risk.TargetRect));
+            if (risk.Message is not null && (step.Op == "type_text" || SafetyGate.IsSendKeyAction(step)) && !await IsStillInFrontAsync(ct).ConfigureAwait(false))
             {
                 _safety.Agree(risk);
                 return run.Fail(step, OtherAppInFrontResult);
@@ -927,6 +1098,11 @@ public sealed partial class JarvisOrchestrator
             run.AnsweredInWords = true;
             return run.Fail(step, NotSentYetResult);
         }
+        if (TakeCardAnsweredInWords())
+        {
+            run.WantsSomethingElse = true;
+            return run.Fail(step, DeclinedStep.SomethingElseResult);
+        }
         // "Stop" closes the question too, and then nothing goes on.
         ct.ThrowIfCancellationRequested();
         run.SaidNoTo = risk;
@@ -934,6 +1110,31 @@ public sealed partial class JarvisOrchestrator
         _overlay.SyncStatusPillNow();
         return run.Fail(step, $"CANCELLED by user ({risk.Summary})");
     }
+
+    private static AllowedChoice ChoiceOf(StepRun run, string name, string app, RectD? place) =>
+        new(name, app, Place: place, HadTwin: AllowedChoice.IsTwinIn(run.Watch.Now.Nodes.Select(n => (n.Title, n.Frame)), name, place));
+
+    /// <summary>What the user said for the running task. Empty when somebody else wrote it.</summary>
+    private string WhatTheySaid()
+    {
+        lock (_lock) return string.Join('\n', _saidThisTask);
+    }
+
+    /// <summary>
+    /// Why this step plans nothing for later, so that nobody is asked about it: nothing that runs by itself may, and a
+    /// command that sits and waits is no way to do it. When the user named no time, the model decides, and Benson says what
+    /// it planned. After a page <see cref="SafetyGate"/> asks them.
+    /// </summary>
+    private string? CannotWait(ActionStep step) => step.Op switch
+    {
+        "schedule" when WhatTheySaid().Length == 0 => "only the user can plan something for later",
+        "shell" or "applescript" when LocalScheduler.IsAHiddenTimer(step.Command ?? step.Script) && LocalScheduler.CommandAsksForLater(WhatTheySaid()) =>
+            "not run: use `schedule` for anything later. The user can see, change and cancel it there",
+        _ => null
+    };
+
+    /// <summary>The dialog a step would answer: around the control it presses, or the one with the keyboard.</summary>
+    private DialogFacts? DialogAround(SafetyRisk risk) => risk.TargetRect is { } place ? _ax.DialogAt(place.Center) : _ax.DialogWithKeyboard();
 
     private StepEnd Refuse(StepRun run, ActionStep step, string why)
     {
@@ -1185,6 +1386,25 @@ public sealed partial class JarvisOrchestrator
         (target ?? (run.EndedWithPress ? run.Last : null)) is { } field && TargetResolver.NormalizedRole(field.Role) == "spinner" &&
         double.TryParse(step.Text, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out _) ? field : null;
 
+    /// <summary>
+    /// Why text for whatever has the keyboard must not be typed now: that is in another app than the one it is for. Null when
+    /// it may. What a key or a press has just opened can take a moment to get the keyboard.
+    /// </summary>
+    private async Task<string?> TextWouldGoElsewhereAsync(StepRun run, CancellationToken ct)
+    {
+        long start = Environment.TickCount64;
+        while (true)
+        {
+            var front = _ax.GetFrontmostApp();
+            string? from = run.BeforePress is { } before && before.Pid != front.Pid ? before.AppName : null;
+            if (from is null && !KeyTargetPolicy.IsFileManager(front)) return null;
+            if (KeyTargetPolicy.TypingRefusal(front, _ax.KeyboardTakesText(), from) is not { } why) return null;
+            if (IsInterrupted || Environment.TickCount64 - start >= ScreenWatch.KeyboardMs)
+                return run.IsInCells || run.Watch.KeyboardField() is not null || _ax.IsCellChosen() == true ? null : why;
+            await Task.Delay(20, ct).ConfigureAwait(false);
+        }
+    }
+
     /// <summary>Types text, first going into <paramref name="field"/> when there is one.</summary>
     /// <param name="isInIt">The keyboard is in that field already.</param>
     private async Task<SingleExecResult> TypeAsync(StepRun run, AXNodeSnapshot? field, string text, bool replaceAll, bool bg, CancellationToken ct, bool isInIt = false)
@@ -1316,6 +1536,7 @@ public sealed partial class JarvisOrchestrator
     private async Task<SingleExecResult> SetControlAsync(StepRun run, ActionStep step, AXNodeSnapshot control, bool bg, CancellationToken ct)
     {
         string name = $"'{ScreenReceipt.NameFor(control)}'", value = step.Text ?? string.Empty;
+        if (DateField.IsOne(control.Role)) return await WriteDateAsync(run, control, value, ct).ConfigureAwait(false);
         bool isMenuSwitch = TargetResolver.NormalizedRole(control.Role) == "menuitem" && TargetResolver.OnOrOff(control.Value) is not null;
         if ((TargetResolver.IsSwitch(control) || isMenuSwitch) && TargetResolver.OnOrOff(value) is { } wanted)
         {

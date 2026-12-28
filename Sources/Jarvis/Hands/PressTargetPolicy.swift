@@ -160,6 +160,12 @@ public enum PressTargetPolicy {
         listedControl ? seen : (thereThen ?? seen)
     }
 
+    /// Finder's Desktop is a scroll area with a group in it, both as large as the screen. What lies on it is in that group.
+    static func isDesktopItem(role: String?) -> Bool {
+        guard let role, !role.isEmpty else { return false }
+        return !["AXScrollArea", "AXGroup", "AXList", "AXWindow", "AXApplication"].contains(role)
+    }
+
     /// The app that owns the top window at `point`. Benson's own windows are skipped, and so are the see-through ones
     /// that macOS and other tools stretch over a whole display above the normal windows.
     public static func topWindow(
@@ -291,6 +297,10 @@ public enum PressTargetPolicy {
     static func furtherInListDetail(_ what: String, wasAsked: Bool = false) -> String {
         "where \(what) is in the open list is not known, so \(refusedMark). " + (wasAsked ? "The app did not choose it when asked: scroll to it in the list and click it." : "`press` with its name chooses it.")
     }
+
+    /// In full screen a browser hides its tabs until the pointer goes to the top. They take a press all the same, and it only
+    /// shows another page. A page can have tabs of its own, and those are scrolled to like everything else in it.
+    static func takesAPressUnseen(role: String, isInPage: Bool) -> Bool { !isInPage && TargetResolver.isTab(role: role) }
 
     public static func outOfReachDetail(_ what: String) -> String {
         "\(what.isEmpty ? "The control" : what) is outside the visible part of the window and could not be scrolled into view, so \(refusedMark)."

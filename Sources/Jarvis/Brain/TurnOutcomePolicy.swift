@@ -30,6 +30,12 @@ public enum IgnorePolicy {
         "i'll explain", "ill explain", "before you start", "before you do anything", "listen first"
     ]
 
+    /// The answer does nothing and only says something. Where it was not clear whether Benson was spoken to at all, that
+    /// means it was not.
+    static func hasNothingToDo(_ plan: ModelPlanResponse) -> Bool {
+        !plan.actions.contains { $0.op != "say" } && plan.annotate?.isEmpty != false && !plan.need_screenshot && !plan.sleep_listening
+    }
+
     private static func normalized(_ text: String) -> String {
         text.replacingOccurrences(of: "\u{2019}", with: "'")
             .lowercased()

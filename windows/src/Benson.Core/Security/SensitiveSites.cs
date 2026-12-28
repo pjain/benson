@@ -1,4 +1,7 @@
+using Benson.Core.Abstractions;
+using Benson.Core.Accessibility;
 using Benson.Core.Models;
+using Benson.Core.State;
 
 namespace Benson.Core.Security;
 
@@ -21,8 +24,8 @@ public enum SensitiveSiteMatch
 /// </summary>
 public static class SensitiveSites
 {
-    public const string BuiltInRefusal = "Benson doesn't work on bank or password manager sites.";
-    public const string HiddenByUserRefusal = "Benson doesn't work on sites you hide in Privacy & Safety.";
+    public static string BuiltInRefusal => $"{AssistantName.Current} doesn't work on bank or password manager sites.";
+    public static string HiddenByUserRefusal => $"{AssistantName.Current} doesn't work on sites you hide in Privacy & Safety.";
 
     /// <summary>Built-in hosts, lowercase.</summary>
     public static IReadOnlyList<string> BuiltIn => PrivacyAppList.Active.SensitiveSites;
@@ -194,8 +197,13 @@ public readonly record struct BrowserTabAddress(string? Address, bool Known)
 /// guard, so its windows are left out of screenshots, its controls are not read and nothing in it is clicked or
 /// typed into. A command given while it is in front gets a short line instead (<see cref="RefusalForFrontmostApp"/>).
 ///
-/// The platform says how to read the address (<see cref="Configure"/>) and calls <see cref="Refresh"/> when a
-/// browser comes to the front and about once a second while Benson is awake or working.
+/// A page beside the app in use is in a picture of the screen too, so every browser of which a window shows is checked.
+/// In the browser in use, another window with such a page is painted over instead (<see cref="IsPaintedOver"/>), and the
+/// browser stays in use.
+///
+/// The platform says how to read the address (<see cref="Configure"/>). It calls <see cref="Refresh"/> when a browser comes
+/// to the front and <see cref="Tick"/> once a second while Benson is awake or working. The MCP server checks before every
+/// look and step.
 /// </summary>
 public sealed class SensitiveSiteGuard
 {
@@ -213,21 +221,37 @@ public sealed class SensitiveSiteGuard
     private Func<RunningAppInfo>? _frontmost;
     private Func<RunningAppInfo, BrowserTabAddress>? _readAddress;
     private Func<int, bool>? _isRunning;
+    private Func<OpenWindow, BrowserTabAddress>? _readWindow;
+    private Func<IReadOnlyList<WindowOnScreen>>? _windowsFromTop;
+    /// <summary>Windows of the browser in use, other than the one in use, in which a hidden site shows.</summary>
+    private HashSet<IntPtr> _windowsBeside = [];
+    private int _ticks;
+
+    /// <summary>How old a check of a browser beside the app in use may be.</summary>
+    internal const int BesideMaxAgeMs = 5_000;
 
     /// <summary>Raised after a browser is hidden or shown again (on the thread that refreshed).</summary>
     public event Action<HiddenBrowser, bool>? HiddenChanged;
+
+    /// <summary>Raised after another window of the browser in use turned out to show a hidden site.</summary>
+    public event Action? MorePaintedOver;
 
     /// <summary>
     /// Tells the guard how to find the frontmost app, read a browser's front tab and check that a process still
     /// runs. Without it the guard hides nothing on its own.
     /// </summary>
-    public void Configure(Func<RunningAppInfo> frontmost, Func<RunningAppInfo, BrowserTabAddress> readAddress, Func<int, bool>? isRunning = null)
+    /// <param name="readWindow">Reads the tab of one window of a browser, also when it is not in front.</param>
+    /// <param name="windowsFromTop">The windows on the screen, front to back. One without a place counts as one that shows.</param>
+    public void Configure(Func<RunningAppInfo> frontmost, Func<RunningAppInfo, BrowserTabAddress> readAddress, Func<int, bool>? isRunning = null,
+        Func<OpenWindow, BrowserTabAddress>? readWindow = null, Func<IReadOnlyList<WindowOnScreen>>? windowsFromTop = null)
     {
         lock (_lock)
         {
             _frontmost = frontmost;
             _readAddress = readAddress;
             _isRunning = isRunning;
+            _readWindow = readWindow;
+            _windowsFromTop = windowsFromTop;
         }
     }
 
@@ -238,7 +262,7 @@ public sealed class SensitiveSiteGuard
 
     // MARK: - Reads (any thread)
 
-    /// <summary>Changes whenever a browser is hidden or shown again.</summary>
+    /// <summary>Changes whenever a browser is hidden or shown again, so that pictures from before no longer count.</summary>
     public long Generation => Interlocked.Read(ref _generation);
 
     public IReadOnlyList<HiddenBrowser> HiddenBrowsers
@@ -278,6 +302,36 @@ public sealed class SensitiveSiteGuard
         lock (_lock) return _hidden.TryGetValue(pid, out var b) ? b.Match : null;
     }
 
+    /// <summary>Whether a window of the browser in use shows a hidden site beside the one in use, and is painted over in pictures for that.</summary>
+    public bool IsPaintedOver(IntPtr window)
+    {
+        lock (_lock) return _windowsBeside.Contains(window);
+    }
+
+    /// <summary>Whether a browser can be seen at all.</summary>
+    public bool IsABrowserShowing => BrowsersShowing().Count > 0;
+
+    /// <summary>The windows that show of each running browser, front to back.</summary>
+    private Dictionary<int, List<WindowOnScreen>> BrowsersShowing()
+    {
+        Func<IReadOnlyList<WindowOnScreen>>? read;
+        lock (_lock) read = _windowsFromTop;
+        try
+        {
+            var fromTop = read?.Invoke() ?? [];
+            return fromTop.Where(static w => w.Frame.IsEmpty).Concat(WindowsInView.Of(fromTop).Select(static s => s.Window))
+                .Where(static w => IsBrowser(w.App)).GroupBy(static w => w.App.Pid).ToDictionary(static g => g.Key, static g => g.ToList());
+        }
+        catch { return []; }
+    }
+
+    /// <summary>What to do about a browser: leave it out as a whole, or paint over some of its windows.</summary>
+    /// <param name="page">Why the page in its front window is hidden, if it is.</param>
+    /// <param name="others">The same for its other windows that show.</param>
+    internal static (SensitiveSiteMatch? Hide, IReadOnlyCollection<IntPtr> PaintOver) Verdict(
+        bool isInUse, SensitiveSiteMatch? page, IReadOnlyDictionary<IntPtr, SensitiveSiteMatch> others) =>
+        page is not null ? (page, []) : isInUse ? (null, [.. others.Keys]) : (others.Count > 0 ? others.Values.First() : null, []);
+
     // MARK: - The user's sites
 
     /// <summary>Takes the sites from the user's hidden list. Returns true when they changed.</summary>
@@ -300,13 +354,14 @@ public sealed class SensitiveSiteGuard
     /// Records what the front tab of browser <paramref name="app"/> shows. An address that could not be read leaves a
     /// hidden browser hidden: it may still show the site. Returns true when the browser was hidden or shown again.
     /// </summary>
-    public bool Report(RunningAppInfo app, BrowserTabAddress address)
+    public bool Report(RunningAppInfo app, BrowserTabAddress address) => Note(app, MatchOf(address), address.Known);
+
+    private SensitiveSiteMatch? MatchOf(BrowserTabAddress address) =>
+        SensitiveSites.HostOfAddress(address.Address) is { } host ? SensitiveSites.Match(host, UserSites) : null;
+
+    private bool Note(RunningAppInfo app, SensitiveSiteMatch? match, bool isKnown)
     {
         if (app.Pid <= 0) return false;
-        IReadOnlyList<string> userSites;
-        lock (_lock) userSites = _userSites;
-        var host = SensitiveSites.HostOfAddress(address.Address);
-        var match = host is null ? null : SensitiveSites.Match(host, userSites);
         HiddenBrowser? added = null;
         HiddenBrowser? removed = null;
         lock (_lock)
@@ -322,7 +377,7 @@ public sealed class SensitiveSiteGuard
                     Interlocked.Increment(ref _generation);
                 }
             }
-            else if (address.Known && _hidden.TryGetValue(app.Pid, out var gone))
+            else if (isKnown && _hidden.TryGetValue(app.Pid, out var gone))
             {
                 var next = new Dictionary<int, HiddenBrowser>(_hidden);
                 next.Remove(app.Pid);
@@ -361,10 +416,24 @@ public sealed class SensitiveSiteGuard
         (SafetyGate.IsBrowserApp(app.ProcessName) || SafetyGate.IsBrowserApp(app.AppName));
 
     /// <summary>
-    /// Checks the front tab of the frontmost browser and of every browser already hidden. A call while another check
-    /// runs is skipped (one check at a time).
+    /// Checks the browser in front, every other browser of which a window shows, and every browser already hidden. A call
+    /// while another check runs is skipped (one check at a time).
     /// </summary>
     public void Refresh() => RefreshCore(waitMs: 0);
+
+    /// <summary>To be called once a second. A page beside another app hardly ever changes by itself, so it is looked up less often.</summary>
+    public void Tick()
+    {
+        if (_ticks++ % (BesideMaxAgeMs / 1_000) == 0 || HiddenBrowsers.Count > 0 || IsABrowserInFront()) Refresh();
+    }
+
+    private bool IsABrowserInFront()
+    {
+        Func<RunningAppInfo>? frontmost;
+        lock (_lock) frontmost = _frontmost;
+        try { return frontmost?.Invoke() is { } front && IsBrowser(front); }
+        catch { return false; }
+    }
 
     private bool IsStale(int pid, int maxAgeMs)
     {
@@ -377,11 +446,13 @@ public sealed class SensitiveSiteGuard
         Func<RunningAppInfo>? frontmost;
         Func<RunningAppInfo, BrowserTabAddress>? readAddress;
         Func<int, bool>? isRunning;
+        Func<OpenWindow, BrowserTabAddress>? readWindow;
         lock (_lock)
         {
             frontmost = _frontmost;
             readAddress = _readAddress;
             isRunning = _isRunning;
+            readWindow = _readWindow;
         }
         if (frontmost is null || readAddress is null) return;
         // A check already under way may have read the tab before it changed: wait for it, then check again.
@@ -389,9 +460,12 @@ public sealed class SensitiveSiteGuard
         try
         {
             var candidates = new List<RunningAppInfo>(2);
-            RunningAppInfo? front = null;
-            try { front = frontmost(); } catch { }
-            if (front is not null && IsBrowser(front)) candidates.Add(front);
+            RunningAppInfo? inUse = null;
+            try { inUse = frontmost(); } catch { }
+            if (inUse is not null && !IsBrowser(inUse)) inUse = null;
+            if (inUse is not null) candidates.Add(inUse);
+            var showing = BrowsersShowing();
+            candidates.AddRange(showing.Values.Select(static windows => windows[0].App).Where(app => app.Pid != inUse?.Pid));
             foreach (var hidden in HiddenBrowsers)
             {
                 if (candidates.Any(c => c.Pid == hidden.Pid)) continue;
@@ -400,18 +474,64 @@ public sealed class SensitiveSiteGuard
                 if (!alive) { Forget(hidden.Pid); continue; }
                 candidates.Add(new RunningAppInfo(hidden.Pid, hidden.AppName, hidden.ProcessName));
             }
+            var beside = new HashSet<IntPtr>();
             foreach (var app in candidates)
             {
-                BrowserTabAddress address;
-                try { address = readAddress(app); }
-                catch { address = BrowserTabAddress.Unknown; }
-                Report(app, address);
+                bool isInUse = app.Pid == inUse?.Pid;
+                var windows = readWindow is null ? [] : showing.GetValueOrDefault(app.Pid) ?? [];
+                // The windows of a browser beside the app in use are read one by one.
+                var front = isInUse || windows.Count == 0 ? Read(() => readAddress(app)) : new BrowserTabAddress(null, Known: true);
+                var page = MatchOf(front);
+                bool isKnown = front.Known;
+                var others = new Dictionary<IntPtr, SensitiveSiteMatch>();
+                if (page is null)
+                {
+                    foreach (var window in windows.Where(w => !isInUse || w.App.MainWindowHandle != app.MainWindowHandle))
+                    {
+                        var address = Read(() => readWindow!(new OpenWindow(window.Title, window.App)));
+                        if (!isInUse) isKnown &= address.Known;
+                        // One that cannot be read now may still show what it showed.
+                        if ((MatchOf(address) ?? (!address.Known && IsPaintedOver(window.App.MainWindowHandle) ? SensitiveSiteMatch.BuiltIn : null)) is { } why)
+                            others[window.App.MainWindowHandle] = why;
+                    }
+                }
+                var (hide, paintOver) = Verdict(isInUse, page, others);
+                beside.UnionWith(paintOver);
+                Note(app, hide, isKnown);
+            }
+            bool more;
+            lock (_lock)
+            {
+                more = !beside.IsSubsetOf(_windowsBeside);
+                _windowsBeside = beside;
+            }
+            if (more)
+            {
+                // A picture from before shows that page.
+                Interlocked.Increment(ref _generation);
+                MorePaintedOver?.Invoke();
             }
         }
         finally
         {
             Monitor.Exit(_refreshLock);
         }
+
+        static BrowserTabAddress Read(Func<BrowserTabAddress> address)
+        {
+            try { return address(); }
+            catch { return BrowserTabAddress.Unknown; }
+        }
+    }
+
+    /// <summary>Whether this very window of a browser shows a hidden site now. An address that cannot be read tells nothing.</summary>
+    public bool ShowsHiddenPage(OpenWindow window)
+    {
+        Func<OpenWindow, BrowserTabAddress>? read;
+        lock (_lock) read = _readWindow;
+        if (read is null) return false;
+        try { return MatchOf(read(window)) is not null; }
+        catch { return false; }
     }
 
     /// <summary>
@@ -427,7 +547,12 @@ public sealed class SensitiveSiteGuard
         RunningAppInfo front;
         try { front = frontmost(); }
         catch { return null; }
-        if (!IsBrowser(front)) return null;
+        if (!IsBrowser(front))
+        {
+            // Nothing to refuse, but a page beside this app must be left out of the picture.
+            if (BrowsersShowing().Keys.Any(pid => IsStale(pid, BesideMaxAgeMs))) RefreshCore(waitMs: 1500);
+            return null;
+        }
         if (IsStale(front.Pid, maxAgeMs)) RefreshCore(waitMs: 1500);
         return HiddenMatch(front.Pid) is { } match ? SensitiveSites.Refusal(match) : null;
     }

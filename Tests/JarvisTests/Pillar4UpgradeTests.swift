@@ -38,20 +38,6 @@ final class Pillar4UpgradeTests: XCTestCase {
         XCTAssertLessThan(ep.apple.speculativeDraftMs, 200)
     }
 
-    /// Endpointing is speech behaviour, which stays as it was until the speech measurements decide: a command
-    /// that ends on an ordinal or "next" still waits for the rest ("open the first ... tab").
-    func testOrdinalEndingsStillWaitForTheRestOfTheCommand() {
-        for phrase in ["click the second", "open the first", "go to top", "play the next", "scroll to last"] {
-            XCTAssertTrue(
-                WakeAndSTTManager.hasTrailingContinuationWord(phrase),
-                "'\(phrase)' keeps waiting for a continuation, as before"
-            )
-        }
-        XCTAssertTrue(WakeAndSTTManager.hasTrailingContinuationWord("open safari and"))
-        XCTAssertTrue(WakeAndSTTManager.hasTrailingContinuationWord("find the best"))
-        XCTAssertFalse(WakeAndSTTManager.hasTrailingContinuationWord("open safari"))
-    }
-
     // MARK: - 3. Earlybird -> Parakeet Refinement (unchanged until the speech measurements decide)
 
     private func makeEarlybirdUpdate(text: String, confidence: Float) -> EarlybirdUpdate {

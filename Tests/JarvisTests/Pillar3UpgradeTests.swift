@@ -12,10 +12,8 @@ final class Pillar3UpgradeTests: XCTestCase {
             JarvisOrchestrator.resolveDirectSearchURL(from: "go to YouTube and search lofi beats")?.absoluteString,
             "https://www.youtube.com/results?search_query=lofi%20beats"
         )
-        XCTAssertEqual(
-            JarvisOrchestrator.resolveDirectSearchURL(from: "open YouTube and play jazz piano")?.absoluteString,
-            "https://www.youtube.com/results?search_query=jazz%20piano"
-        )
+        // Search results are not "play": the model does the rest.
+        XCTAssertNil(JarvisOrchestrator.resolveDirectSearchURL(from: "open YouTube and play jazz piano"))
         XCTAssertEqual(
             JarvisOrchestrator.resolveDirectSearchURL(from: "open Amazon and search mechanical keyboard")?.absoluteString,
             "https://www.amazon.com/s?k=mechanical%20keyboard"

@@ -31,7 +31,6 @@ public final class JarvisAppDelegate: NSObject, NSApplicationDelegate, NSPopover
     }
 
     public func applicationWillTerminate(_ notification: Notification) {
-        LocalClickServer.terminateForAppExit()
         BrowserBridge.shared.stop()
         // A relaunch for an update comes straight here, without `quitApp`.
         AppState.shared.flushLogsNow()
@@ -41,8 +40,12 @@ public final class JarvisAppDelegate: NSObject, NSApplicationDelegate, NSPopover
     public func applicationDidFinishLaunching(_ notification: Notification) {
         let state = AppState.shared
         JarvisOrchestrator.shared.recallEarlierConversation()
+        LocalScheduler.shared.begin(
+            mustWait: { JarvisOrchestrator.shared.mustWait($0) },
+            onDue: { JarvisOrchestrator.shared.scheduledItemIsDue($0, late: $1) }
+        )
         DispatchQueue.global(qos: .utility).async {
-            LocalClickServer.cleanUpStaleServer()
+            SettingsMigration.removeRetiredFiles()
             // The browser extension's local socket, and its host registered with each Chromium browser.
             BrowserBridge.shared.start()
         }
@@ -50,10 +53,7 @@ public final class JarvisAppDelegate: NSObject, NSApplicationDelegate, NSPopover
             // Public lists behind Benson's per-model OpenRouter routing; requests never wait for them.
             OpenRouterPrivacyStore.shared.refreshIfStale()
         }
-        // An install from before the vision-only projector makes it once now (see LocalClickModelStore).
-        if LocalClickModelFiles.needsVisionStrip() {
-            _ = LocalClickModelStore.shared
-        }
+        Task { await ChatGPTSession.shared.startKeepingFresh() }
 
         setupMenuBarAndPopover()
         HUDOverlayController.shared.start(appState: state)
@@ -61,25 +61,29 @@ public final class JarvisAppDelegate: NSObject, NSApplicationDelegate, NSPopover
             AppState.shared.setReplyHoverPaused(paused)
         }
         StatusPillController.shared.start(appState: state)
+        EveryDesktop.start()
         RestingTypeBarController.shared.start(appState: state)
 
         WakeAndSTTManager.shared.onCommandReady = { command, fromOpenSession in
             JarvisOrchestrator.shared.handleUserCommand(command, fromOpenSession: fromOpenSession)
         }
-        WakeAndSTTManager.shared.onSteeringNote = { note, fromOpenSession in
-            JarvisOrchestrator.shared.injectSteeringNote(note, fromOpenSession: fromOpenSession)
+        WakeAndSTTManager.shared.onSteeringNote = { note, fromOpenSession, isMaybeForOthers in
+            JarvisOrchestrator.shared.injectSteeringNote(note, fromOpenSession: fromOpenSession, isMaybeForOthers: isMaybeForOthers)
         }
         WakeAndSTTManager.shared.onSpeculativeTarget = { target in
             JarvisOrchestrator.shared.handleSpeculativeTarget(target)
         }
         EarlyOpener.shared.named = { words, apps in EarlyArranger.shared.heard(words, apps: apps) }
+        EarlyOpener.shared.isForSomebodyElse = { WakeAndSTTManager.shared.isHearingSomebodyElse }
         WakeAndSTTManager.shared.onSpeculativeDraftReady = { draft, fromOpenSession in
             JarvisOrchestrator.shared.startSpeculativeDraft(draft, fromOpenSession: fromOpenSession)
         }
         WakeAndSTTManager.shared.onSpeculativeDraftCancelled = {
             JarvisOrchestrator.shared.cancelSpeculativeDraft()
         }
+        OwnWindows.watch()
         WakeAndSTTManager.shared.onSpeechOnset = {
+            OwnWindows.giveScreenBack()
             JarvisOrchestrator.shared.prewarmActiveProvider()
         }
         WakeAndSTTManager.shared.onPerceptionWarmup = { partialCommand in
@@ -107,7 +111,7 @@ public final class JarvisAppDelegate: NSObject, NSApplicationDelegate, NSPopover
             JarvisOrchestrator.shared.sleepListening()
         }
         WakeAndSTTManager.shared.onConfirmationDecision = { approved in
-            SafetyGate.shared.resolveConfirmation(approved: approved)
+            SafetyGate.shared.answer(approved: approved)
         }
         WakeAndSTTManager.shared.onMessageAnswer = { answer, mayMeanYes in
             JarvisOrchestrator.shared.takeMessageAnswer(answer, mayMeanYes: mayMeanYes)
@@ -141,6 +145,7 @@ public final class JarvisAppDelegate: NSObject, NSApplicationDelegate, NSPopover
             appState.speakerStatusNote = verifier.statusNote
         }
         SpeakerVerifierController.shared.setEnabled(state.useSpeakerVerification)
+        SpeakerVerifierController.shared.prepareToTellVoices()
 
         SpeechEnhancerController.shared.onStateChanged = {
             let enhancer = SpeechEnhancerController.shared
@@ -168,6 +173,7 @@ public final class JarvisAppDelegate: NSObject, NSApplicationDelegate, NSPopover
                 hasOpenAIKey: state.hasOpenAIKey,
                 hasCustomKey: state.hasCustomKey,
                 hasOpenRouterKey: state.hasOpenRouterKey,
+                hasChatGPTSignIn: state.hasChatGPTSignIn,
                 customBaseURL: state.customBaseURL,
                 customModelID: state.customModelID,
                 hasAccessibility: state.permissions.accessibility,
@@ -228,7 +234,7 @@ public final class JarvisAppDelegate: NSObject, NSApplicationDelegate, NSPopover
         // The menu bar also reflects things that used to be invisible: a mic that will not start,
         // the last error, an available update, and listening paused while the Mac is locked.
         state.$micFailureNote
-            .combineLatest(state.$lastErrorSummary, state.$availableUpdateTag, state.$isListeningPausedForLock.combineLatest(state.$isMuted))
+            .combineLatest(state.$lastErrorSummary, state.$availableUpdateTag, state.$isListeningPausedForLock.combineLatest(state.$isMuted, state.$wakeWord))
             .receive(on: RunLoop.main)
             .sink { [weak self] _, _, _, _ in
                 self?.refreshMenuBarAppearance()
@@ -328,7 +334,7 @@ public final class JarvisAppDelegate: NSObject, NSApplicationDelegate, NSPopover
             .receive(on: RunLoop.main)
             .sink { phase, isAwake, listeningEnabled, pausedForLock in
                 ScreenVisionEngine.shared.setActingHighFPS(phase == .acting)
-                let meterNeeded = (phase == .listening)
+                let meterNeeded = (phase == .listening) || phase == .confirming
                     || (isAwake && listeningEnabled && !pausedForLock && phase == .sleeping)
                 WakeAndSTTManager.shared.setListeningMeterActive(meterNeeded)
                 if !meterNeeded {
@@ -384,6 +390,14 @@ public final class JarvisAppDelegate: NSObject, NSApplicationDelegate, NSPopover
             .combineLatest(state.$isSessionAwake)
             .sink { _, _ in AppUpdater.shared.noteActivity() }
             .store(in: &cancellables)
+        // The card about an update never stands in the way of what the user does with Benson.
+        state.$phase
+            .combineLatest(state.$isSessionAwake, state.$replyText.map { $0 != nil }.removeDuplicates())
+            .receive(on: RunLoop.main)
+            .sink { phase, isAwake, isReplying in
+                if phase != .sleeping || isAwake || isReplying { UpdateNews.shared.makeRoom() }
+            }
+            .store(in: &cancellables)
         state.$updatesAutomatically
             .dropFirst()
             .removeDuplicates()
@@ -392,6 +406,7 @@ public final class JarvisAppDelegate: NSObject, NSApplicationDelegate, NSPopover
                 // The switch and the question are the same choice, so moving the switch answers it.
                 UpdateQuestion.markAsked()
                 AppState.shared.availableUpdateTag = nil
+                if on { UpdateNews.shared.isAutomaticNow() }
                 AppUpdater.shared.switchChanged(to: on)
                 if !AppUpdater.shared.isHandlingUpdates { self?.showUpdateLinkIfNewer() }
             }
@@ -402,14 +417,20 @@ public final class JarvisAppDelegate: NSObject, NSApplicationDelegate, NSPopover
             self?.saySomethingAfterAnUpdate()
             AppUpdater.shared.start(automatic: AppState.shared.updatesAutomatically, host: AppUpdater.Host(
                 quietSecondsNeeded: { [weak self] in self.flatMap { UpdateInstallPolicy.quietSecondsNeeded($0.updateActivity()) } },
+                isWorking: { KeyboardAbortPolicy.shouldAct(Self.currentActivity()) },
                 statusChanged: { status in
                     AppState.shared.updateStatus = status
                     switch status {
                     case .downloading, .ready, .installing: AppState.shared.availableUpdateTag = nil
                     default: break
                     }
+                    if case .ready(let version) = status { Task { await UpdateNews.shared.isReady(version) } }
                 },
                 showDownloadLink: { [weak self] in self?.showUpdateLinkIfNewer(evenWhileUpdating: true) },
+                updateNowFailed: { [weak self] wasRefused in
+                    UpdateNews.shared.updateFailed(wasRefused: wasRefused)
+                    if !wasRefused { self?.showUpdateLinkIfNewer() }
+                },
                 log: { AppState.shared.appendLog($0) }
             ))
             self?.askAboutUpdatesOnce()
@@ -445,6 +466,7 @@ public final class JarvisAppDelegate: NSObject, NSApplicationDelegate, NSPopover
     }
 
     /// "Benson is now on 0.9.3." once, after an update. Benson restarts by itself for one, so it says why.
+    /// What this version brought, once: on a card, or in a few words for someone who saw the card before the update.
     private func saySomethingAfterAnUpdate() {
         guard let current = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String else { return }
         let defaults = UserDefaults.standard, state = AppState.shared
@@ -452,11 +474,12 @@ public final class JarvisAppDelegate: NSObject, NSApplicationDelegate, NSPopover
             current: current, lastRun: defaults.string(forKey: UpdateHistory.lastRunKey), setupDone: state.hasCompletedOnboarding
         )
         defaults.set(current, forKey: UpdateHistory.lastRunKey)
+        let hasNews = UpdateNews.shared.hasStarted(as: current, isUpdate: isUpdate)
         guard isUpdate else { return }
         state.updatedToVersion = current
         state.appendLog("Updated: now running \(current)")
         // Never over something else.
-        guard state.phase == .sleeping, state.replyText == nil, state.pendingConfirmation == nil else { return }
+        guard !hasNews, state.phase == .sleeping, state.replyText == nil, state.pendingConfirmation == nil else { return }
         state.showReply(
             UpdateHistory.message(version: current), autoHideAfter: 8, speak: false, actionLabel: "What\u{2019}s new",
             action: { NSWorkspace.shared.open(UpdateChecker.releasesPageURL) }
@@ -472,6 +495,7 @@ public final class JarvisAppDelegate: NSObject, NSApplicationDelegate, NSPopover
             guard let latest = await UpdateChecker.checkForUpdate(),
                   evenWhileUpdating || !AppUpdater.shared.isHandlingUpdates else { return }
             AppState.shared.availableUpdateTag = latest
+            await UpdateNews.shared.isOut(latest)
         }
     }
 
@@ -504,7 +528,7 @@ public final class JarvisAppDelegate: NSObject, NSApplicationDelegate, NSPopover
             work: Self.currentActivity(),
             isSessionAwake: state.isSessionAwake,
             isWatching: state.activeWatcherSummary != nil,
-            hasScheduledItems: !LocalScheduler.shared.items.isEmpty,
+            hasScheduledItems: LocalScheduler.shared.isDue(within: 900),
             isDownloading: Self.isDownloadingModels(state),
             isWindowInUse: popover?.isShown == true || SettingsWindowController.shared.isInUse
                 || NSApp.windows.contains { $0.isVisible && $0.styleMask.contains(.titled) && !SettingsWindowController.shared.owns($0) },
@@ -517,11 +541,10 @@ public final class JarvisAppDelegate: NSObject, NSApplicationDelegate, NSPopover
     private static func isDownloadingModels(_ state: AppState) -> Bool {
         if state.isParakeetDownloading || state.isSileroVADDownloading { return true }
         if state.isSpeakerDownloading || state.isEnhancerDownloading { return true }
-        if case .working = LocalClickModelStore.shared.phase { return true }
         return false
     }
 
-    private static func currentActivity() -> KeyboardAbortPolicy.Activity {
+    static func currentActivity() -> KeyboardAbortPolicy.Activity {
         let state = AppState.shared
         return KeyboardAbortPolicy.Activity(
             phase: state.phase,
@@ -582,6 +605,7 @@ public final class JarvisAppDelegate: NSObject, NSApplicationDelegate, NSPopover
         hasOpenAIKey: Bool,
         hasCustomKey: Bool,
         hasOpenRouterKey: Bool = false,
+        hasChatGPTSignIn: Bool = false,
         customBaseURL: String,
         customModelID: String,
         hasAccessibility: Bool,
@@ -595,9 +619,11 @@ public final class JarvisAppDelegate: NSObject, NSApplicationDelegate, NSPopover
             }
             return CustomOpenAIClient.isLocalEndpoint(endpoint)
         }()
-        let hasConfiguredProvider = providerChoice == .openRouter
-            ? hasOpenRouterKey
-            : hasAnthropicKey || hasOpenAIKey || hasCustomKey || hasLocalCustomEndpoint
+        let hasConfiguredProvider = switch providerChoice {
+        case .openRouter: hasOpenRouterKey
+        case .chatGPT: hasChatGPTSignIn
+        default: hasAnthropicKey || hasOpenAIKey || hasCustomKey || hasLocalCustomEndpoint
+        }
         return !hasConfiguredProvider || !hasAccessibility || !hasScreenRecording
     }
 
@@ -606,6 +632,7 @@ public final class JarvisAppDelegate: NSObject, NSApplicationDelegate, NSPopover
         memTimer = nil
         PopoverMetricsState.shared.setPopoverVisible(false, cgFrame: nil)
         NotificationCenter.default.post(name: .bensonSettingsPopoverClosed, object: nil)
+        Task { @MainActor in OwnWindows.giveScreenBack() }
     }
 
     private nonisolated static func wireHardwareCallbacks() {
@@ -634,7 +661,7 @@ public final class JarvisAppDelegate: NSObject, NSApplicationDelegate, NSPopover
             Task { @MainActor in
                 guard AppState.shared.pendingConfirmation != nil else { return }
                 if !approved {
-                    SafetyGate.shared.resolveConfirmation(approved: false)
+                    SafetyGate.shared.answer(approved: false)
                     return
                 }
                 // Same 300 ms reading delay as the Confirm button, and never right after one of
@@ -664,7 +691,6 @@ public final class JarvisAppDelegate: NSObject, NSApplicationDelegate, NSPopover
             }
         }
         InputInjector.shared.onPushToTalkDown = {
-            LocalClickServer.prewarmIfEnabled()
             Task { @MainActor in
                 WakeAndSTTManager.shared.beginPushToTalkCapture()
             }
@@ -725,6 +751,7 @@ public final class JarvisAppDelegate: NSObject, NSApplicationDelegate, NSPopover
         host.sizingOptions = [.preferredContentSize]
         pop.contentViewController = host
         self.popover = pop
+        OwnWindows.popover = pop
         PopoverMetricsState.shared.onRequestCloseSettingsPopover = { [weak self] in
             self?.closePopoverAndYieldFocus()
         }
@@ -763,14 +790,14 @@ public final class JarvisAppDelegate: NSObject, NSApplicationDelegate, NSPopover
         case .error: symbolName = "xmark.circle.fill"
         }
         // At rest it is Benson's own mark; every other state has its symbol.
-        let image = symbolName.map { NSImage(systemSymbolName: $0, accessibilityDescription: "Benson") } ?? BensonMark.menuBarImage
+        let image = symbolName.map { NSImage(systemSymbolName: $0, accessibilityDescription: AssistantName.current) } ?? BensonMark.menuBarImage
         if let image {
             image.isTemplate = true
             button.image = image
             button.imagePosition = .imageLeading
         }
         // A small arrow marks an available update without the user having to open Settings.
-        button.title = state.availableUpdateTag == nil ? " Benson" : " Benson ↑"
+        button.title = state.availableUpdateTag == nil ? " \(AssistantName.current)" : " \(AssistantName.current) ↑"
         button.toolTip = Self.menuBarTooltip(
             watcher: state.activeWatcherSummary,
             micFailure: state.micFailureNote,
@@ -827,12 +854,12 @@ public final class JarvisAppDelegate: NSObject, NSApplicationDelegate, NSPopover
 
     public nonisolated static func menuBarAccessibilityLabel(phase: JarvisPhase, listening: Bool) -> String {
         switch phase {
-        case .sleeping: return listening ? "Benson, ready" : "Benson, listening off"
-        case .listening: return "Benson, listening"
-        case .thinking: return "Benson, thinking"
-        case .acting: return "Benson, working"
-        case .confirming: return "Benson, waiting for confirmation"
-        case .error: return "Benson, problem"
+        case .sleeping: return listening ? "\(AssistantName.current), ready" : "\(AssistantName.current), listening off"
+        case .listening: return "\(AssistantName.current), listening"
+        case .thinking: return "\(AssistantName.current), thinking"
+        case .acting: return "\(AssistantName.current), working"
+        case .confirming: return "\(AssistantName.current), waiting for confirmation"
+        case .error: return "\(AssistantName.current), problem"
         }
     }
 
@@ -1097,7 +1124,7 @@ public final class JarvisAppDelegate: NSObject, NSApplicationDelegate, NSPopover
     private func closePopoverAndYieldFocus() {
         popover?.performClose(nil)
         PopoverMetricsState.shared.setPopoverVisible(false, cgFrame: nil)
-        NSApp.deactivate()
+        OwnWindows.giveScreenBack()
     }
 
     private func showQuickContextMenu() {
@@ -1135,7 +1162,7 @@ public final class JarvisAppDelegate: NSObject, NSApplicationDelegate, NSPopover
         menu.addItem(newSessItem)
 
         if AppState.shared.activeWatcherSummary != nil {
-            let cancelWatcherItem = NSMenuItem(title: "Cancel Watcher", action: #selector(menuCancelWatcher), keyEquivalent: "")
+            let cancelWatcherItem = NSMenuItem(title: "Stop Watching", action: #selector(menuCancelWatcher), keyEquivalent: "")
             cancelWatcherItem.target = self
             menu.addItem(cancelWatcherItem)
         }
@@ -1157,7 +1184,14 @@ public final class JarvisAppDelegate: NSObject, NSApplicationDelegate, NSPopover
         settingsItem.target = self
         menu.addItem(settingsItem)
 
-        let quitItem = NSMenuItem(title: "Quit Benson", action: #selector(menuQuit), keyEquivalent: "q")
+        for (title, kind) in [("Report a Bug…", Feedback.bug), ("Send Feedback…", .feedback)] {
+            let item = NSMenuItem(title: title, action: #selector(menuFeedback), keyEquivalent: "")
+            item.representedObject = kind.rawValue
+            item.target = self
+            menu.addItem(item)
+        }
+
+        let quitItem = NSMenuItem(title: "Quit \(AssistantName.current)", action: #selector(menuQuit), keyEquivalent: "q")
         quitItem.target = self
         menu.addItem(quitItem)
 
@@ -1170,8 +1204,11 @@ public final class JarvisAppDelegate: NSObject, NSApplicationDelegate, NSPopover
         openSettingsWindow()
     }
 
+    @objc private func menuFeedback(_ item: NSMenuItem) { (item.representedObject as? String).flatMap(Feedback.init)?.open() }
+
     @objc private func menuOpenUpdate() {
-        NSWorkspace.shared.open(UpdateChecker.releasesPageURL)
+        guard let tag = AppState.shared.availableUpdateTag else { return }
+        Task { await UpdateNews.shared.showWhatIsOut(tag) }
     }
 
     @objc private func menuRestartToUpdate() {
@@ -1191,7 +1228,7 @@ public final class JarvisAppDelegate: NSObject, NSApplicationDelegate, NSPopover
     }
 
     @objc private func menuCancelWatcher() {
-        LocalWatcherManager.shared.cancelAll()
+        WatchDesk.stopNow()
     }
 
     @objc private func menuShowLastReply() {
@@ -1218,7 +1255,7 @@ public final class JarvisAppDelegate: NSObject, NSApplicationDelegate, NSPopover
         unlockResumeRetryTask?.cancel()
         unlockResumeRetryTask = nil
         DarianTTSPlayer.shared.stop()
-        LocalWatcherManager.shared.cancelAll(silent: true)
+        WatchDesk.shared.end()
         GuideModeController.shared.stop(completed: false)
         SileroVADController.shared.unload()
         SmartTurnController.shared.setEnabled(false)

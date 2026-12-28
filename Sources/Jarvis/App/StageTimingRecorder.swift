@@ -72,7 +72,8 @@ public struct VoiceTurnTiming: Codable, Equatable, Sendable {
 /// stream marks `firstToken` from a background thread.
 public final class StageTimingRecorder: @unchecked Sendable {
     public static let shared = StageTimingRecorder(
-        persistURL: FileManager.default.homeDirectoryForCurrentUser
+        // Tests leave the user's own file alone.
+        persistURL: NSClassFromString("XCTestCase") != nil ? nil : FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("Library/Logs/Benson/stage-timings.jsonl")
     )
 

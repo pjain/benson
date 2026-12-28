@@ -49,7 +49,8 @@ public sealed record AutoUpdaterOptions
 /// Only after the user has said yes: once an hour it reads the signed manifest attached to the latest GitHub release,
 /// downloads a newer version in the background and checks it. The update installs when Benson quits, or after Benson has
 /// been idle for a while. Before a yes, with the switch off, or in a folder that Benson cannot write to, it downloads
-/// nothing: it only looks for a newer release and shows the link.
+/// nothing by itself: it only looks for a newer release and tells the user. "Update now" (<see cref="UpdateNow"/>) gets
+/// that one version, whatever the switch says.
 ///
 /// The requests carry the user agent "Benson" and nothing about the computer, the app version or the user.
 /// </summary>
@@ -74,9 +75,15 @@ public sealed class AutoUpdater : IDisposable
     private DateTimeOffset? _retryAt;
     private int _retriesLeft = MaxRetries;
     private bool _confirmed;
-    private bool _checkNow;
+    private volatile bool _checkNow;
     private volatile bool _checking;
     private bool _handedOver;
+    /// <summary>The user said "Update now", and it is not installed yet.</summary>
+    private volatile bool _isAskedFor;
+    /// <summary>What they asked for is there, and another app keeps it from being installed. They know, and it waits for a quiet moment now.</summary>
+    private bool _isHeld;
+    /// <summary>A check is over, and nobody has been told what it found.</summary>
+    private volatile bool _hasLooked;
 
     /// <param name="activity">What Benson is doing. Called from <see cref="Tick"/>, on the app's own thread.</param>
     /// <param name="quit">Quits Benson the way the user would, so that the helper can swap the files.</param>
@@ -140,12 +147,22 @@ public sealed class AutoUpdater : IDisposable
         }
     }
 
+    /// <summary>Tells the user what there is to say about updates. Null where nobody looks.</summary>
+    public UpdateNews? News { get; set; }
+
     /// <summary>A check or a download is running.</summary>
     public bool IsChecking => _checking;
 
-    private bool IsHandlingUpdates => _state.UpdatesAutomatically && _installer is not null && _state.UpdateStatus.State != UpdateState.Manual;
+    /// <summary>Benson restarts by itself for an update, once it is not in use.</summary>
+    public bool InstallsWhenIdle => _options.InstallsWhenIdle;
 
-    /// <summary>Call this about twice a minute from the app's own thread.</summary>
+    /// <summary>"Update now" is at work.</summary>
+    public bool IsUpdatingNow => _isAskedFor && !_isHeld;
+
+    private bool MayUpdate => _state.UpdatesAutomatically || _isAskedFor;
+    private bool IsHandlingUpdates => MayUpdate && _state.CanUpdateNow;
+
+    /// <summary>Call this about twice a minute from the app's own thread, and every second while <see cref="IsUpdatingNow"/>.</summary>
     public void Tick()
     {
         if (_handedOver || _cts.IsCancellationRequested) return;
@@ -154,14 +171,18 @@ public sealed class AutoUpdater : IDisposable
         {
             // A new version that is not confirmed yet still has the old one next to it. Nothing else happens first.
             if (_installer is { IsConfirmed: false } && now - _startedAt < _options.ConfirmAfter) return;
-            bool isUpdated = _installer is { IsConfirmed: false };
             Confirm();
-            // Never over something else.
-            if (isUpdated && _state.Phase == JarvisPhase.Sleeping && string.IsNullOrEmpty(_state.ReplyText) && _state.PendingConfirmation is null)
-                _state.ShowReply(UpdateText.Updated(_options.CurrentVersion), autoHideAfter: 8, speak: false);
         }
 
         var activity = _activity();
+        if (IsUpdatingNow && !_checking && !_checkNow)
+        {
+            if (_state.UpdateStatus.State != UpdateState.Ready) UpdateNowFailed();
+            // Asked for or not, never in the middle of something.
+            else if (!KeyboardAbortPolicy.ShouldAct(activity.Work)) InstallNow();
+            if (_handedOver) return;
+        }
+        if (_hasLooked) TellWhatIsNew();
         bool idle = UpdateInstallPolicy.IsIdle(activity);
         AskOnce(idle);
         var quietTime = UpdateInstallPolicy.CostsSomething(activity) ? _options.QuietTime : _options.FreshQuietTime;
@@ -175,13 +196,60 @@ public sealed class AutoUpdater : IDisposable
         if (IsCheckDue(now)) _ = CheckAsync();
     }
 
+    /// <summary>
+    /// The user said "Update now": what waits is installed at once, and what is not there yet as soon as it is downloaded,
+    /// checked and Benson has nothing to do. Call it on the app's own thread.
+    /// </summary>
+    /// <returns>False when this copy cannot replace itself.</returns>
+    public bool UpdateNow()
+    {
+        if (!_state.CanUpdateNow) return false;
+        (_isAskedFor, _isHeld) = (true, false);
+        if (_state.UpdateStatus.State == UpdateState.Ready) InstallNow();
+        else _checkNow = true;
+        return true;
+    }
+
+    private void UpdateNowFailed()
+    {
+        _isAskedFor = false;
+        bool wasRefused = _state.UpdateStatus.State == UpdateState.Refused;
+        News?.UpdateFailed(wasRefused);
+        // The plain check shows the link again, except to what failed its signature check.
+        if (!wasRefused && !_state.UpdatesAutomatically && _state.AvailableUpdateTag is null) _checkNow = true;
+    }
+
+    private void TellWhatIsNew()
+    {
+        _hasLooked = false;
+        if (_isAskedFor || News is not { } news) return;
+        if (_state.AvailableUpdateTag is { Length: > 0 } tag) _ = news.IsOutAsync(tag);
+        else if (_state.UpdateStatus is { State: UpdateState.Ready, Version: { } ready }) _ = news.IsReadyAsync(ready);
+    }
+
+    /// <summary>What the newest release says about itself. Null when it can't be read, or when Benson's key has not signed it.</summary>
+    public async Task<UpdateNotes?> NotesAsync()
+    {
+        if (_options.PublicKey is not { } key) return null;
+        try
+        {
+            return UpdateManifest.Verify(await DownloadManifestAsync(_cts.Token).ConfigureAwait(false), key).NotesFor(_options.Platform);
+        }
+        catch (Exception ex) when (ex is HttpRequestException or TimeoutException or IOException or OperationCanceledException or UpdateRefusedException)
+        {
+            return null;
+        }
+    }
+
     /// <summary>The user pressed <see cref="UpdateText.Restart"/>. Nothing has to be idle for that. Call it on the app's own thread.</summary>
     public void InstallNow()
     {
-        if (_handedOver || !_state.UpdatesAutomatically || _state.UpdateStatus is not { State: UpdateState.Ready } ready) return;
+        if (_handedOver || !MayUpdate || _state.UpdateStatus is not { State: UpdateState.Ready } ready) return;
         // The helper would leave those files alone, and Benson would come back as the old version without a word.
         if (_options.IsUsedByAnother(_installer!))
         {
+            _isHeld = _isAskedFor;
+            News?.UpdateWaits();
             _state.ShowReply(UpdateText.UsedByAnother, autoHideAfter: 10, speak: false);
             return;
         }
@@ -207,7 +275,7 @@ public sealed class AutoUpdater : IDisposable
     {
         if (_handedOver) return;
         Confirm();
-        if (_state.UpdatesAutomatically && _state.UpdateStatus.State == UpdateState.Ready) HandOver(relaunch: false);
+        if (MayUpdate && _state.UpdateStatus.State == UpdateState.Ready) HandOver(relaunch: false);
     }
 
     private void Confirm()
@@ -255,6 +323,10 @@ public sealed class AutoUpdater : IDisposable
             case nameof(AppState.UpdatesAutomatically):
                 // The switch and the question are the same choice, so moving the switch answers it.
                 _state.UpdateQuestionAsked = true;
+                if (_state.UpdatesAutomatically) News?.IsAutomaticNow();
+                else News?.IsNotAutomaticNow();
+                // The user asked for this one, so it goes on. Only what comes after it is up to the switch.
+                if (_isAskedFor) break;
                 _state.AvailableUpdateTag = null;
                 if (_installer is not null)
                 {
@@ -302,6 +374,7 @@ public sealed class AutoUpdater : IDisposable
                 _retryAt = null;
                 _retriesLeft = MaxRetries;
                 UpdateChecker.SetLastCheckedAt(_options.Now(), _options.LastCheckPath);
+                _hasLooked = true;
             }
             else
             {
@@ -340,19 +413,19 @@ public sealed class AutoUpdater : IDisposable
                 return true;
             }
 
+            _state.AvailableUpdateTag = null;
             _state.UpdateStatus = new UpdateStatus(UpdateState.Downloading, manifest.Version);
             _installer.CreateWorkFolder();
             _installer.Discard();
             await DownloadAsync(file, _installer.DownloadPath, ct).ConfigureAwait(false);
             _installer.Stage(manifestFile, _options.Executable!);
-            if (!_state.UpdatesAutomatically)
+            if (!MayUpdate)
             {
                 _installer.Discard();
                 _state.UpdateStatus = new UpdateStatus(UpdateState.Idle);
                 return true;
             }
             _clock.NoteActivity();
-            _state.AvailableUpdateTag = null;
             _state.UpdateStatus = new UpdateStatus(UpdateState.Ready, manifest.Version);
             _log($"Updates: {manifest.Version} is downloaded and checked.");
             return true;

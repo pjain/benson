@@ -35,6 +35,12 @@ public static class VoicePackFiles
         "https://huggingface.co/R4kSo1997/sherpa-onnx-silero-vad-v5/resolve/4a6e5a75370a3ca741c950f8feda0dbed11c18ac/silero_vad.onnx",
         "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/silero_vad.onnx");
 
+    /// <summary>WeSpeaker ResNet34, which tells voices apart.</summary>
+    public static readonly PinnedFile VoiceModel = new(
+        "wespeaker_en_voxceleb_resnet34_LM.onnx", 26_530_589, "ce2c5db3fb2c438f1d58de35577c951bc27ea0d41ef74968de4a480a1a59e39b",
+        "https://huggingface.co/csukuangfj/speaker-embedding-models/resolve/7829dca2f727a909e19d85983779c16db91a8f98/wespeaker_en_voxceleb_resnet34_LM.onnx",
+        "https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/wespeaker_en_voxceleb_resnet34_LM.onnx");
+
     public static IReadOnlyList<PinnedFile> For(ParakeetModelChoice choice) =>
         choice == ParakeetModelChoice.MultilingualV3 ? Multilingual : English;
 

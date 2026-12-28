@@ -88,7 +88,7 @@ public sealed class VoiceRegressionTests
         Assert.That(report.LostRemainderIds, Is.Empty, "Words after an early cut must still reach Benson.");
         Assert.That(report.EndpointByKind["instant"].DelayP50Ms, Is.EqualTo(300));
         Assert.That(report.EndpointByKind["complete"].DelayP50Ms, Is.EqualTo(460));
-        Assert.That(report.EndpointByKind["thinkingPause"].EarlyCuts, Is.EqualTo(0));
+        Assert.That(report.EndpointByKind["thinkingPause"].EarlyCuts, Is.Zero, "What follows a pause joins the command.");
     }
 
     [Test]
@@ -144,7 +144,7 @@ public sealed class VoiceRegressionTests
                 }
             }
         };
-        var eagerReport = VoiceRegressionHarness.Run(corpus, usingEarlybird: true, lexicon: new VoiceLexicon.Resolved(eager, ["en-US"]));
+        var eagerReport = VoiceRegressionHarness.Run(corpus, usingEarlybird: true, lexicon: new VoiceLexicon.Resolved(eager, ["en-US"]), joinsWithinMs: 0);
         Assert.That(eagerReport.EndpointByKind["midPause"].EarlyCuts, Is.GreaterThan(1));
         Assert.That(VoiceRegressionHarness.Violations(eagerReport), Is.Not.Empty);
 
@@ -177,12 +177,8 @@ public sealed class VoiceRegressionTests
             VoiceRegressionHarness.Violations(naiveReport).Any(v => v.Contains("false wakes", StringComparison.Ordinal)),
             Is.True);
 
-        // 4. Shortening the trailing continuation wait cuts thinking pauses.
-        var deaf = VoiceLexicon.BuiltIn with
-        {
-            Endpoint = VoiceLexicon.BuiltIn.Endpoint with { TrailingContinuationMs = 400 }
-        };
-        var deafReport = VoiceRegressionHarness.Run(corpus, usingEarlybird: true, lexicon: new VoiceLexicon.Resolved(deaf, ["en-US"]));
+        // 4. Without joining what follows to the command, thinking pauses are cut.
+        var deafReport = VoiceRegressionHarness.Run(corpus, usingEarlybird: true, joinsWithinMs: 0);
         Assert.That(deafReport.EndpointByKind["thinkingPause"].EarlyCuts, Is.GreaterThan(0));
         Assert.That(VoiceRegressionHarness.Violations(deafReport), Is.Not.Empty);
     }
@@ -218,21 +214,19 @@ public sealed class VoiceRegressionTests
         Assert.That(held.RemainderKept, Is.Null);
         Assert.That(held.FinalDelayMs, Is.EqualTo(460));
 
-        // A long pause after a content word ends it, and the rest is still delivered within grace.
-        var cut = VoiceRegressionHarness.ReplayEndpoint(
+        // A long pause ends it. What comes soon after joins the command, what comes later is still delivered.
+        var joined = VoiceRegressionHarness.ReplayEndpoint(
             MakeUtterance("send a message to sarah saying I am late", new Dictionary<int, int> { [4] = 1000 }),
+            usingEarlybird: true,
+            lexicon: _english);
+        Assert.That(joined.CutAfterWord, Is.Null);
+        var cut = VoiceRegressionHarness.ReplayEndpoint(
+            MakeUtterance("send a message to sarah saying I am late", new Dictionary<int, int> { [4] = 2_400 }),
             usingEarlybird: true,
             lexicon: _english);
         Assert.That(cut.CutAfterWord, Is.EqualTo(4));
         Assert.That(cut.CutPrefixWasInstant, Is.False);
         Assert.That(cut.RemainderKept, Is.True);
-
-        // A long pause after "to" is a thinking pause and is waited out.
-        var thinking = VoiceRegressionHarness.ReplayEndpoint(
-            MakeUtterance("send a message to sarah saying I am late", new Dictionary<int, int> { [3] = 1100 }),
-            usingEarlybird: true,
-            lexicon: _english);
-        Assert.That(thinking.CutAfterWord, Is.Null);
     }
 
     [Test]

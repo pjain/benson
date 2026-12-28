@@ -39,5 +39,9 @@ struct BorrowedPointer: Sendable {
     /// The screen has come to rest after Benson's last step.
     mutating func giveBack(now: CGPoint) -> CGPoint? { mayGo ? giveBack(turn, now: now) : nil }
 
+    /// The step brought up something that may only be there while the pointer is over it. It stays until a step brings up
+    /// nothing more, or until the task ends.
+    mutating func keep() { turn += 1 }
+
     private static func isSame(_ a: CGPoint, _ b: CGPoint) -> Bool { hypot(a.x - b.x, a.y - b.y) < 2 }
 }

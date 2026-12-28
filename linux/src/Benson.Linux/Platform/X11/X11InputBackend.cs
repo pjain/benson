@@ -37,6 +37,17 @@ internal sealed unsafe class X11InputBackend : IInputBackend
 
     public PointD PointerPosition() => _conn.PointerPosition(out _);
 
+    /// <summary>
+    /// Only over the window in front. On a desktop where the keyboard follows the pointer, going back to any other window
+    /// would send Benson's next keys there.
+    /// </summary>
+    public bool MayGoBackTo(PointD home)
+    {
+        if (!IsAvailable) return false;
+        var desktop = new X11Desktop(_conn);
+        return desktop.VisibleWindowsTopDown(w => w.Frame is { } frame && frame.Contains(home)).FirstOrDefault()?.Id == desktop.ActiveWindow();
+    }
+
     public bool IsCapsLockOn()
     {
         _conn.PointerPosition(out uint mask);

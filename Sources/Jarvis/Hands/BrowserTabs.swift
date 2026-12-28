@@ -199,7 +199,16 @@ enum TabRequest {
         }
         guard !verbs.isEmpty, !verbs.contains(where: { OutboundSendPolicy.isHeldBack(words, at: $0) }) else { return false }
         if words.contains(where: ["tab", "tabs", "page", "pages", "site", "sites", "website", "websites"].contains) { return true }
+        // The model often gives the tab's title: "close X" and "Home / X".
+        if let verb = verbs.first, isNamed(Array(words[(verb + 1)...]), in: url) { return true }
         guard let host = URL(string: url.contains("://") ? url : "https://\(url)")?.host else { return false }
         return SafetyGate.hostMatchesAllowed(host, allowedWebHosts: RequestedSitePolicy.spokenNameEntries(from: command))
+    }
+
+    /// Whether what was said behind "close" is, whole, one of the names in the tab's title.
+    private static func isNamed(_ said: [String], in title: String) -> Bool {
+        guard !title.contains("://"), let words = DesktopCommand.bareWords(of: said.joined(separator: " ")) else { return false }
+        let name = NameMatcher.joined(words.drop { ["of", "the", "my", "that"].contains($0) }.joined())
+        return !name.isEmpty && NameCatalog.names(inTitle: title).contains { NameMatcher.joined($0) == name }
     }
 }

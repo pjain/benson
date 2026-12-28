@@ -77,6 +77,35 @@ public sealed class VisionTests
         Assert.That(PixelAt(open, 250, 200), Is.GreaterThan(240), "the shield can be turned off");
     }
 
+    /// <summary>A window can come out from behind another one while the picture is taken.</summary>
+    [Test]
+    public async Task WhatShowedBeforeOrAfterThePictureIsMasked()
+    {
+        var looks = new Queue<RectD[]>([[new RectD(100, 100, 300, 200)], [new RectD(400, 500, 300, 200)]]);
+        using var engine = new LinuxScreenVisionEngine(new FakeFrameSource(), _ => looks.Dequeue());
+        var frame = await engine.CaptureActiveContextAsync(maxWidth: 1600);
+        Assert.That(PixelAt(frame, 250, 200), Is.LessThan(30));
+        Assert.That(PixelAt(frame, 550, 600), Is.LessThan(30));
+        Assert.That(PixelAt(frame, 600, 200), Is.GreaterThan(240));
+    }
+
+    /// <summary>Nobody knows where windows are under Wayland, so a hidden app that is open cannot be masked.</summary>
+    [Test]
+    public async Task ThereIsNoPictureWhileSomethingCannotBeMasked()
+    {
+        string? open = "KeePassXC";
+        using var engine = new LinuxScreenVisionEngine(new FakeFrameSource(), _ => [], _ => open);
+        Assert.That(engine.InTheWayOfPictures(new HashSet<string>()), Is.EqualTo("KeePassXC"));
+        Assert.That((await engine.CaptureActiveContextAsync()).JpegData, Is.Empty);
+        Assert.That(engine.TakePrint(), Is.Null);
+        Assert.That(await engine.TakePictureAsync(), Is.Not.Null, "a picture for the user goes to nobody else");
+        open = null;
+        Assert.That((await engine.CaptureActiveContextAsync()).JpegData, Is.Not.Empty);
+
+        using var broken = new LinuxScreenVisionEngine(new FakeFrameSource(), _ => throw new InvalidOperationException());
+        Assert.That((await broken.CaptureActiveContextAsync()).JpegData, Is.Empty);
+    }
+
     [Test]
     public async Task BensonsOwnWindowsAreMaskedWhenTheyCannotBeHidden()
     {

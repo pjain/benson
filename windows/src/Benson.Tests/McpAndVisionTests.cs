@@ -1,5 +1,6 @@
 using System.Text.Json.Nodes;
 using Benson.Core.Abstractions;
+using Benson.Core.Accessibility;
 using Benson.Core.Brain;
 using Benson.Core.MCP;
 using Benson.Core.Models;
@@ -14,15 +15,18 @@ public sealed class McpAndVisionTests
 {
     private sealed class StubAx : IAccessibilityEngine
     {
-        public bool HasPermission => true;
+        public bool HasPermission { get; init; } = true;
         public bool IsSecureInputEnabled() => false;
-        public RunningAppInfo GetFrontmostApp() => new(1234, "Notepad", "notepad.exe");
+        public RunningAppInfo Front { get; init; } = new(1234, "Notepad", "notepad.exe");
+        public RunningAppInfo GetFrontmostApp() => Front;
+        public string? Field { get; init; }
+        public FocusedField? ReadFocusedField() => Field is null ? null : new FocusedField(Field);
         public string FocusedWindowHint(int pid) => "Untitled - Notepad";
         public AccessibilitySnapshot CaptureFrontmostSnapshot(int maxElements = 90, int maxDepth = 9, IReadOnlySet<string>? excludedAppNames = null) =>
             new(1234, "Notepad", "notepad.exe", "Untitled", new RectD(0, 0, 800, 600),
                 [new AXNodeSnapshot(1, "Button", "Save", null, 10, 10, 60, 24)], []);
         public AXNodeSnapshot? CachedNode(int id) => id == 1 ? new AXNodeSnapshot(1, "Button", "Save", null, 10, 10, 60, 24) : null;
-        public HitTestResult? HitTestElement(PointD globalPoint) => new(1234, "Notepad", "notepad.exe", "Button", ButtonTitle, new RectD(10, 10, 60, 24));
+        public HitTestResult? HitTestElement(PointD globalPoint) => new(Front.Pid, Front.AppName, Front.ProcessName, "Button", ButtonTitle, new RectD(10, 10, 60, 24));
         public string ButtonTitle { get; init; } = "Save";
         public DialogFacts? Dialog { get; init; }
         public DialogFacts? DialogAt(PointD globalPoint) => Dialog;
@@ -36,7 +40,6 @@ public sealed class McpAndVisionTests
         public ToolExecResult SetValue(int id, string value, bool backgroundOnly = false) => new(true, "set");
         public AXNodeSnapshot? FindBestMatch(string query, AccessibilitySnapshot? snapshot = null) => null;
         public AXNodeSnapshot? FindBestTextField(string query, AccessibilitySnapshot? snapshot = null) => null;
-        public ToolExecResult ArrangeFrontmostWindow(WindowTileLayout layout) => new(true, "tiled");
         public bool FillFrontmostWindowIfCompact(int pid) => false;
         public void ActivateWindow(IntPtr hwnd, string? processName = null) { }
     }
@@ -45,7 +48,7 @@ public sealed class McpAndVisionTests
     {
         public int Clicks { get; private set; }
         public event Action? DoubleEscapeAbort { add { } remove { } }
-        public event Action? ManualWakeHotkey { add { } remove { } }
+        public event Action<ShortcutUse>? ShortcutPressed { add { } remove { } }
         public event Action? HumanMouseOverride { add { } remove { } }
         public event Action<PointD>? CursorGlideFrame { add { } remove { } }
         public event Action? PushToTalkDown { add { } remove { } }
@@ -55,7 +58,7 @@ public sealed class McpAndVisionTests
         public ulong BeginAgentActing() => 1;
         public void EndAgentActing(ulong token) { }
         public void SetAgentActing(bool acting) { }
-        public void UpdateHotkeys(CommandBarHotkey commandBar, AbortHotkey abort, PushToTalkTrigger pushToTalk) { }
+        public void UpdateHotkeys(IReadOnlyDictionary<ShortcutUse, KeyCombo> shortcuts, PushToTalkTrigger pushToTalk) { }
         public void StartHardwareMonitor() { }
         public void StopHardwareMonitor() { }
         public PointD CurrentMouseLocation() => new(100, 200);
@@ -86,6 +89,8 @@ public sealed class McpAndVisionTests
         public void UpdateExcludedApps(IReadOnlySet<string> excludedAppNames) { }
         public ulong CurrentRingHash() => 0;
         public double? RegionLuminance(RectD logicalRect) => 0.5;
+        public string? InTheWay { get; init; }
+        public string? InTheWayOfPictures(IReadOnlySet<string> excludedAppNames) => InTheWay;
         public Task<CapturedFrame> CaptureActiveContextAsync(bool preferActiveWindow = false, int? frontmostPid = null, PointD? cursorGlobalPoint = null, bool privacyShieldEnabled = true, IReadOnlySet<string>? excludedAppNames = null, IReadOnlyList<RectD>? secureFieldGlobalRects = null, int maxWidth = 1280, int jpegQuality = 65, PointD? retinaCropCenter = null, SizeD? retinaCropSize = null, PointD? retryMarkerLogical = null, CancellationToken ct = default) =>
             Task.FromResult(new CapturedFrame([0xFF, 0xD8, 0xFF], new RectD(0, 0, 1920, 1080), new SizeD(1280, 720), 42, 5, false, 0));
         public Task<CapturedFrame> ApplyMasksAndReencodeAsync(CapturedFrame baseFrame, IReadOnlyList<RectD> extraBlockedLogicalRects, IReadOnlyList<SoMBadge>? badges = null, PointD? retryMarkerLogical = null, int jpegQuality = 65, CancellationToken ct = default) => Task.FromResult(baseFrame);
@@ -162,6 +167,53 @@ public sealed class McpAndVisionTests
         Assert.That(reply["result"]!["isError"]?.GetValue<bool>() ?? false, Is.EqualTo(isError));
     }
 
+    /// <summary>A date typed as one piece would end up in the wrong parts.</summary>
+    [TestCase("2027-07-05", "2027-07-05", "now holds 2027-07-05")]
+    [TestCase("07", "", "Typed 2 chars")]
+    public async Task McpServer_WritesADateIntoTheFieldThatHasTheKeyboard(string text, string holds, string says)
+    {
+        var date = new FakeChromiumDate([DatePart.Day, DatePart.Month, DatePart.Year], tellsWhole: true);
+        var app = new ScriptedApp(new WallClock()) { Dates = { ["arrival"] = date } };
+        app.Set(new AXNodeSnapshot(0, DateField.Role, "Arrival", null, 100, 100, 160, 24, IsEnabled: true) { Key = "arrival" });
+        date.Focus(0);
+        var server = new JarvisMcpServer(app, new LoopTests.Hands(app), new StubVision(), new StubTools(), new InMemorySecretStore(),
+            () => (true, PrivacyAppPolicy.ParseExcludedAppNames(AppSettings.DefaultExcludedApps), false));
+        var reply = JsonNode.Parse((await server.HandleJsonRpcRequestAsync(
+            $$$"""{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"benson_type","arguments":{"text":"{{{text}}}"} } }"""))!)!;
+        Assert.That(date.Holds, Is.EqualTo(holds), reply.ToJsonString());
+        Assert.That(reply["result"]!["content"]![0]!["text"]!.GetValue<string>(), Does.Contain(says));
+    }
+
+    /// <summary>There is no card here to ask with, so another program cannot start a line in the Run box.</summary>
+    [TestCase("benson_type", """{"text":"setup --all"}""", null, false)]
+    [TestCase("benson_type", """{"text":"setup --all\n"}""", null, true)]
+    [TestCase("benson_hotkey", """{"keys":["enter"]}""", "setup --all", true)]
+    [TestCase("benson_hotkey", """{"keys":["enter"]}""", null, false)]
+    public async Task McpServer_StartsNothingInTheRunBox(string tool, string arguments, string? field, bool refused)
+    {
+        var ax = new StubAx { Front = new RunningAppInfo(1234, "File Explorer", "explorer.exe"), Field = field };
+        var server = new JarvisMcpServer(ax, new StubInput(), new StubVision(), new StubTools(), new InMemorySecretStore(),
+            () => (true, PrivacyAppPolicy.ParseExcludedAppNames(AppSettings.DefaultExcludedApps), false));
+        var reply = JsonNode.Parse((await server.HandleJsonRpcRequestAsync(
+            $$$"""{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"{{{tool}}}","arguments":{{{arguments}}} } }"""))!)!;
+        Assert.That(reply["result"]!["isError"]?.GetValue<bool>() ?? false, Is.EqualTo(refused), reply.ToJsonString());
+    }
+
+    [TestCase("explorer.exe", "OK", "setup --all", true)]
+    [TestCase("explorer.exe", "OK", null, false)]
+    [TestCase("explorer.exe", "report.docx", "setup --all", false)]
+    [TestCase("StartMenuExperienceHost.exe", "Setup, App", "setup", true)]
+    public async Task McpServer_ClicksNothingThatStartsALine(string process, string button, string? field, bool refused)
+    {
+        var input = new StubInput();
+        var ax = new StubAx { Front = new RunningAppInfo(1234, "Windows", process), ButtonTitle = button, Field = field };
+        var server = new JarvisMcpServer(ax, input, new StubVision(), new StubTools(), new InMemorySecretStore(),
+            () => (true, PrivacyAppPolicy.ParseExcludedAppNames(AppSettings.DefaultExcludedApps), false));
+        var reply = JsonNode.Parse((await server.HandleJsonRpcRequestAsync(
+            """{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"benson_click","arguments":{"x":40,"y":20} } }"""))!)!;
+        Assert.That((reply["result"]!["isError"]?.GetValue<bool>() ?? false, input.Clicks), Is.EqualTo((refused, refused ? 0 : 1)), reply.ToJsonString());
+    }
+
     [TestCase("benson_click", """{"x":40,"y":20}""", "The export will replace report.csv.", true)]
     [TestCase("benson_hotkey", """{"keys":["enter"]}""", "The export will replace report.csv.", true)]
     [TestCase("benson_click", """{"x":40,"y":20}""", "The export is ready.", false)]
@@ -176,6 +228,64 @@ public sealed class McpAndVisionTests
             $$$"""{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"{{{tool}}}","arguments":{{{arguments}}} } }"""))!)!;
         Assert.That(input.Clicks + input.Keys, Is.EqualTo(refused ? 0 : 1), reply.ToJsonString());
         Assert.That(reply["result"]!["isError"]?.GetValue<bool>() ?? false, Is.EqualTo(refused));
+    }
+
+    private static async Task<(string Text, bool IsError)> Ask(string tool, StubAx? ax = null, StubVision? vision = null)
+    {
+        var server = new JarvisMcpServer(ax ?? new StubAx(), new StubInput(), vision ?? new StubVision(), new StubTools(), new InMemorySecretStore(),
+            () => (true, PrivacyAppPolicy.ParseExcludedAppNames(AppSettings.DefaultExcludedApps), false));
+        var reply = JsonNode.Parse((await server.HandleJsonRpcRequestAsync(
+            $$$"""{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"{{{tool}}}","arguments":{} } }"""))!)!["result"]!;
+        return (string.Join("\n", reply["content"]!.AsArray().Select(static c => c!["text"]?.GetValue<string>())), reply["isError"]?.GetValue<bool>() ?? false);
+    }
+
+    /// <summary>The other program would go looking for the browser otherwise.</summary>
+    [TestCase("benson_desktop_context")]
+    [TestCase("benson_screenshot")]
+    public async Task McpServer_SaysWhichBrowserIsLeftOut(string tool)
+    {
+        const string note = "Left out: Brave Browser. Benson doesn't work on bank or password manager sites.";
+        var brave = new RunningAppInfo(9797, "Brave Browser", "brave");
+        Assert.That((await Ask(tool)).Text, Does.Not.Contain("Left out"));
+        try
+        {
+            SensitiveSiteGuard.Shared.Report(brave, new BrowserTabAddress("https://vault.bitwarden.com/#/vault", true));
+            var (text, isError) = await Ask(tool);
+            Assert.That(text, Does.Contain(note));
+            Assert.That(isError, Is.False);
+        }
+        finally
+        {
+            SensitiveSiteGuard.Shared.Forget(brave.Pid);
+        }
+    }
+
+    [Test]
+    public async Task McpServer_TakesNoPictureOfABrowserWhosePagesNobodyCanTell()
+    {
+        var blind = new StubAx { HasPermission = false };
+        Assert.That((await Ask("benson_screenshot", blind)).IsError, Is.False, "no browser is on the screen");
+        try
+        {
+            SensitiveSiteGuard.Shared.Configure(static () => new RunningAppInfo(1234, "Notepad", "notepad.exe"), static _ => BrowserTabAddress.Unknown,
+                windowsFromTop: static () => [new WindowOnScreen(new RunningAppInfo(9797, "Brave Browser", "brave", 5), new RectD(0, 0, 800, 600))]);
+            Assert.That(await Ask("benson_screenshot", blind), Is.EqualTo((JarvisMcpServer.CannotTellPages, true)));
+            Assert.That((await Ask("benson_screenshot")).IsError, Is.False);
+        }
+        finally
+        {
+            SensitiveSiteGuard.Shared.Configure(null!, null!);
+        }
+    }
+
+    /// <summary>Under Wayland nobody knows where the window of a hidden app is.</summary>
+    [Test]
+    public async Task McpServer_TakesNoPictureThatAHiddenAppMayBeIn()
+    {
+        var (text, isError) = await Ask("benson_screenshot", vision: new StubVision { InTheWay = "KeePassXC" });
+        Assert.That((text, isError), Is.EqualTo((JarvisMcpServer.HiddenAppInTheWay, true)));
+        Assert.That(text, Does.Not.Contain("KeePassXC"));
+        Assert.That((await Ask("benson_desktop_context", vision: new StubVision { InTheWay = "KeePassXC" })).IsError, Is.False);
     }
 
     [Test]
@@ -253,6 +363,33 @@ public sealed class McpAndVisionTests
             Assert.That(snap, Does.Contain("[REDACTED_SECRET]"));
             Assert.That(snap, Does.Not.Contain("sk-ant"));
             store.Clear();
+            Assert.That(store.LoadPromptSnippet(), Is.Null);
+        }
+        finally { if (File.Exists(tmp)) File.Delete(tmp); }
+    }
+
+    [Test]
+    public void MemoryThatIsOff_IsNeitherReadNorAddedTo()
+    {
+        var tmp = Path.Combine(Path.GetTempPath(), $"benson-mem-{Guid.NewGuid():N}.md");
+        try
+        {
+            bool on = true;
+            var store = new JarvisMemoryStore(tmp) { IsOn = () => on };
+            Assert.That(store.AppendBullet("I prefer Thunderbird"), Is.Not.Null);
+            Assert.That(store.LoadPromptSnippet(), Is.EqualTo("- I prefer Thunderbird"));
+
+            on = false;
+            Assert.That(store.LoadPromptSnippet(), Is.Null);
+            Assert.That(store.AppendBullet("My team is in Lisbon"), Is.Null);
+
+            on = true;
+            Assert.That(store.LoadPromptSnippet(), Is.EqualTo("- I prefer Thunderbird"));
+
+            // Clearing works either way.
+            on = false;
+            store.Clear();
+            on = true;
             Assert.That(store.LoadPromptSnippet(), Is.Null);
         }
         finally { if (File.Exists(tmp)) File.Delete(tmp); }

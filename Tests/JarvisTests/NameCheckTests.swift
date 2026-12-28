@@ -54,6 +54,22 @@ final class NameCheckTests: XCTestCase {
         }
     }
 
+    /// "Tell them that Benson is booking the table" is an order and sounds like talk about Benson. Only when the model finds
+    /// nothing to do in it either, it was not said to Benson.
+    func testANameInTheMiddleIsSettledByWhatThereIsToDo() {
+        for said in ["Tell them that Benson is booking the table", "Write that Benson fixed it, and send it", "See you at five. Benson, open my email"] {
+            XCTAssertEqual(SpokenAddress(openMic: said, wakeWord: "benson")?.isInsideCommand, true, said)
+        }
+        XCTAssertEqual(SpokenAddress(openMic: "Benson, book the table", wakeWord: "benson")?.isInsideCommand, false)
+        XCTAssertFalse(SpokenAddress(live: "tell them that benson", wakeWord: "benson", wokeBenson: true).isInsideCommand, "a sleeping Benson was not spoken to")
+
+        XCTAssertTrue(IgnorePolicy.hasNothingToDo(ModelPlanResponse(say: "Thank you!")))
+        XCTAssertTrue(IgnorePolicy.hasNothingToDo(ModelPlanResponse(actions: [ActionStep(op: "say", text: "Thank you!")])))
+        XCTAssertFalse(IgnorePolicy.hasNothingToDo(ModelPlanResponse(say: "On it.", actions: [ActionStep(op: "type_text", text: "Benson is booking the table")])))
+        XCTAssertFalse(IgnorePolicy.hasNothingToDo(ModelPlanResponse(done: false, need_screenshot: true)), "it wants to see the screen first")
+        XCTAssertFalse(IgnorePolicy.hasNothingToDo(ModelPlanResponse(sleep_listening: true)))
+    }
+
     func testANameAtTheFrontIsTakenOff() {
         for (said, command) in [("Benson, open my email.", "open my email"), ("Hey Benson open my email", "open my email"),
                                 ("Okay, Benson, tell him Benson wrote this", "tell him Benson wrote this"), ("Benson", "")] {
@@ -135,8 +151,37 @@ final class StubJevServer: URLProtocol, @unchecked Sendable {
     /// "What should the message say?" "Say it's from you, Benson, as a test": an answer is never judged as talk about Benson.
     func testWhatIsSaidAfterBensonsOwnQuestionIsTheAnswer() {
         let asked = Date()
-        XCTAssertTrue(JarvisOrchestrator.isAnswer(askedAt: asked, now: asked.addingTimeInterval(7)))
-        XCTAssertFalse(JarvisOrchestrator.isAnswer(askedAt: asked, now: asked.addingTimeInterval(60)), "too long ago")
-        XCTAssertFalse(JarvisOrchestrator.isAnswer(askedAt: nil, now: asked), "nothing was asked")
+        var question = OpenQuestion()
+        XCTAssertFalse(question.isAnswered(at: asked), "nothing was asked")
+        question.ask(at: asked)
+        XCTAssertTrue(question.isAnswered(at: asked.addingTimeInterval(7)))
+        XCTAssertFalse(question.isAnswered(at: asked.addingTimeInterval(60)), "too long ago")
+    }
+
+    /// "The blue one," and after a breath "and tell Ana it's from you, Benson": both halves are the answer.
+    func testAnAnswerStillCountsWithItsSecondHalfJoined() {
+        let asked = Date(), first = UUID(), joined = UUID(), later = asked.addingTimeInterval(5)
+        var question = OpenQuestion()
+        question.ask(at: asked)
+        question.take(by: first)
+        XCTAssertFalse(question.isAnswered(at: later), "the next command is not an answer too")
+        question.giveBack(from: first)
+        XCTAssertTrue(question.isAnswered(at: later))
+        question.take(by: joined)
+        question.giveBack(from: joined)
+        XCTAssertTrue(question.isAnswered(at: later), "also with a third part")
+    }
+
+    /// The second half can come before the first command got as far as taking the question.
+    func testAnAnswerCountsWhenItIsJoinedAtOnce() {
+        let asked = Date(), earlier = UUID(), first = UUID()
+        var question = OpenQuestion()
+        question.take(by: earlier)
+        question.ask(at: asked)
+        question.giveBack(from: first)
+        XCTAssertTrue(question.isAnswered(at: asked.addingTimeInterval(5)))
+        question.close()
+        question.giveBack(from: earlier)
+        XCTAssertFalse(question.isAnswered(at: asked.addingTimeInterval(5)), "a new session has no open question")
     }
 }

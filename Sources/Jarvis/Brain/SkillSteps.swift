@@ -52,7 +52,7 @@ public enum SkillStepBuilder {
 
     private static let ignoredOps: Set<String> = lookupOps.union([
         "zoom", "screen_history", "annotate", "draw", "clear_drawings", "move_drawings", "list_tabs", "list_windows", "list_shortcuts",
-        "cancel_scheduled", "guide_steps", "save_skill", "new_session"
+        "cancel_scheduled", "guide_steps", "save_skill", "new_session", "mute_self"
     ])
 
     static let fieldRoles: Set<String> = ["textfield", "textarea", "searchfield", "combobox", "field", "input", "securetextfield"]
@@ -398,7 +398,11 @@ public enum SkillText {
         let low = layout.lowercased()
         if low.contains("center") || low.contains("centre") { return "Center the window" }
         guard let known = WindowArranger.Layout(layout) else { return "Arrange the window (\(layout))" }
-        return known == .maximize ? "Make the window fill the screen" : "Put the window \(side(known))"
+        switch known {
+        case .maximize: return "Make the window fill the screen"
+        case .fullScreen: return "Make the window full screen"
+        default: return "Put the window \(side(known))"
+        }
     }
 
     /// "on the left", "at the top", "in the top left corner".

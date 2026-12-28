@@ -29,7 +29,7 @@ struct PrivacySettingsPage: View {
     // MARK: - Privacy
 
     private var hiddenListDetail: String {
-        var text = "Left out of every screenshot, and Benson never acts in them. A site counts in any browser tab. Bank and password manager sites are always hidden."
+        var text = "Left out of every screenshot, and \(AssistantName.current) never acts in them. A site counts in any browser tab. Bank and password manager sites are always hidden."
         if appState.lastRedactionCount > 0 {
             text += " Last screenshot: \(appState.lastRedactionCount) item(s) masked."
         }
@@ -56,7 +56,7 @@ struct PrivacySettingsPage: View {
             .settingAnchor(SettingsIndex.hiddenApps)
 
             SettingsToggle(
-                title: "Hide Benson when sharing your screen",
+                title: "Hide \(AssistantName.current) when sharing your screen",
                 detail: "Keeps the top bar and drawings out of Zoom, Meet and Discord shares.",
                 isOn: $appState.stealthOnScreenShare,
                 entry: SettingsIndex.stealthOnScreenShare
@@ -64,10 +64,14 @@ struct PrivacySettingsPage: View {
 
             SettingsToggle(
                 title: "Remember conversations after a restart",
-                detail: "Your last 200 requests and Benson's answers, kept only on this Mac. New session in the menu clears them.",
+                detail: "Your last 200 requests and \(AssistantName.current)'s answers, kept only on this Mac. New session in the menu clears them.",
                 isOn: $appState.remembersConversation,
                 entry: SettingsIndex.remembersConversation
             )
+            SettingsRow(title: "\(AssistantName.current)\u{2019}s own browser", detail: "For tasks in the background. It is signed in only where you signed in there.", entry: SettingsIndex.ownBrowser) {
+                Button("Clear") { Task { await ErrandDesk.shared.clear() } }
+                    .help("Signs it out everywhere and forgets its cookies. Your own browser is not touched.")
+            }
         } header: {
             Text("Privacy")
         } footer: {
@@ -138,7 +142,7 @@ struct PrivacySettingsPage: View {
         } header: {
             Text("Safety")
         } footer: {
-            Text("After reading web or message content, Benson always asks first, also before opening a site you did not name.")
+            Text("After reading web or message content, \(AssistantName.current) always asks first, also before opening a site you did not name.")
                 .foregroundStyle(.secondary)
         }
     }
@@ -149,7 +153,7 @@ struct PrivacySettingsPage: View {
         Section("Automation") {
             SettingsToggle(
                 title: "Terminal and AppleScript commands",
-                detail: "Lets Benson run shell and AppleScript steps. Each one still asks first. Benson's own app and tab shortcuts work either way.",
+                detail: "Lets \(AssistantName.current) run shell and AppleScript steps. Each one still asks first. \(AssistantName.current)'s own app and tab shortcuts work either way.",
                 isOn: $appState.allowShellCommands,
                 entry: SettingsIndex.terminalCommands
             )

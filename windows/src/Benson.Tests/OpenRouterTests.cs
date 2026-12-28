@@ -56,11 +56,25 @@ public sealed class OpenRouterTests
         Assert.That(models[0].Matches("other"), Is.False);
     }
 
+    [TestCase("claude-haiku-5-5", "Claude Haiku 5.5")]
+    [TestCase("anthropic/claude-haiku-5.5", "Claude Haiku 5.5")]
+    [TestCase("claude-sonnet-4-5-20250929", "Claude Sonnet 4.5")]
+    [TestCase("gpt-6-luna", "GPT-6 Luna")]
+    [TestCase("openai/gpt-6.1-terra", "GPT-6.1 Terra")]
+    [TestCase("openai/gpt-4o", "GPT-4o")]
+    [TestCase("google/gemini-3-flash", "Gemini 3 Flash")]
+    [TestCase("qwen/qwen3.5-72b:free", "Qwen3.5 72B")]
+    [TestCase("deepseek/deepseek-v4.1-flash-1214", "DeepSeek V4.1 Flash")]
+    [TestCase("", "")]
+    public void AModelHasANameToRead(string id, string name) => Assert.That(OpenRouterCatalog.DisplayName(id), Is.EqualTo(name));
+
     [Test]
     public void ConstantsAndAnthropicMessagesApiRoutingDetection()
     {
         Assert.That(OpenRouterCatalog.BaseUrl, Is.EqualTo("https://openrouter.ai/api/v1"));
-        Assert.That(OpenRouterCatalog.DefaultModel, Is.EqualTo("anthropic/claude-haiku-5.5"));
+        Assert.That(OpenRouterCatalog.DefaultModel, Is.EqualTo("deepseek/deepseek-v4.1-flash-1214").And.EqualTo(OpenRouterCatalog.QuickPicks[0].Id));
+        Assert.That(OpenRouterCatalog.QuickPicks[0].Title, Does.Contain("recommended"));
+        Assert.That(OpenRouterCatalog.HaikuModel, Is.EqualTo("anthropic/claude-haiku-5.5"));
         Assert.That(OpenRouterCatalog.AppTitle, Is.EqualTo("Benson"));
         Assert.That(OpenRouterCatalog.AppReferer, Is.EqualTo("https://github.com/kenveroworks/benson"));
 
@@ -120,7 +134,7 @@ public sealed class OpenRouterTests
         var openRouterPayload = new LLMRequestPayload(
             SystemPrompt: "sys",
             Messages: [new ConversationMessage(ConversationRole.User, "USER COMMAND: check weather")],
-            ModelId: OpenRouterCatalog.DefaultModel,
+            ModelId: OpenRouterCatalog.HaikuModel,
             ApiKey: "sk-or-v1-secret",
             Tier: ModelTier.Fast,
             ReasoningEffort: ReasoningEffortLevel.Lowest,
@@ -232,6 +246,20 @@ public sealed class OpenRouterTests
         foreach (string field in new[] { "service_tier", "provider", "reasoning_effort" })
             Assert.That(body.TryGetProperty(field, out _), Is.False, field);
         Assert.That(body.GetProperty("max_tokens").GetInt32(), Is.EqualTo(4096));
+    }
+
+    /// <summary>Another model costs something else and sends what they say somewhere else, so nobody's changes by an update.</summary>
+    [Test]
+    public void ANewSetupStartsOnDeepSeek_AndASavedModelStays()
+    {
+        using var folder = new NameCheckTests.TempFolder();
+        string file = Path.Combine(folder.Path, "settings.json");
+        Assert.That(SettingsStore.Load(file).OpenRouterModelId, Is.EqualTo("deepseek/deepseek-v4.1-flash-1214"));
+        foreach (string saved in new[] { "anthropic/claude-haiku-5.5", "z-ai/glm-5.4" })
+        {
+            SettingsStore.Save(new AppSettings { OpenRouterModelId = saved }, file);
+            Assert.That(SettingsStore.Load(file).OpenRouterModelId, Is.EqualTo(saved));
+        }
     }
 
     [Test]

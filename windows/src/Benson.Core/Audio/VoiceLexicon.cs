@@ -135,14 +135,8 @@ public sealed record VoiceLexicon
         [JsonPropertyName("apple")]
         public required EngineEndpointConfig Apple { get; init; }
 
-        [JsonPropertyName("trailingContinuationMs")]
-        public required int TrailingContinuationMs { get; init; }
-
         [JsonPropertyName("pureScrollMs")]
         public required int PureScrollMs { get; init; }
-
-        [JsonPropertyName("steeringTrailingMs")]
-        public required int SteeringTrailingMs { get; init; }
 
         [JsonPropertyName("steeringShortMs")]
         public required int SteeringShortMs { get; init; }
@@ -180,9 +174,7 @@ public sealed record VoiceLexicon
             if (other is null) return false;
             return Equals(Earlybird, other.Earlybird)
                 && Equals(Apple, other.Apple)
-                && TrailingContinuationMs == other.TrailingContinuationMs
                 && PureScrollMs == other.PureScrollMs
-                && SteeringTrailingMs == other.SteeringTrailingMs
                 && SteeringShortMs == other.SteeringShortMs
                 && SteeringMs == other.SteeringMs
                 && PerceptionWarmupMs == other.PerceptionWarmupMs
@@ -200,7 +192,7 @@ public sealed record VoiceLexicon
             var hash = new HashCode();
             hash.Add(Earlybird);
             hash.Add(Apple);
-            hash.Add(TrailingContinuationMs);
+            hash.Add(FallbackTrailingMs);
             hash.Add(SteeringContinuationGraceMs);
             return hash.ToHashCode();
         }
@@ -230,9 +222,6 @@ public sealed record VoiceLexicon
         [JsonPropertyName("filler")]
         public required string[] Filler { get; init; }
 
-        [JsonPropertyName("continuation")]
-        public required string[] Continuation { get; init; }
-
         [JsonPropertyName("shortAnswers")]
         public required string[] ShortAnswers { get; init; }
 
@@ -247,7 +236,6 @@ public sealed record VoiceLexicon
                 && SequenceEquals(SleepPhrases, other.SleepPhrases)
                 && SequenceEquals(SleepExact, other.SleepExact)
                 && SequenceEquals(Filler, other.Filler)
-                && SequenceEquals(Continuation, other.Continuation)
                 && SequenceEquals(ShortAnswers, other.ShortAnswers);
         }
 
@@ -337,7 +325,6 @@ public sealed record VoiceLexicon
         public IReadOnlySet<string> DenyWords { get; }
         public IReadOnlySet<string> YesWords { get; }
         public IReadOnlySet<string> FillerWords { get; }
-        public IReadOnlySet<string> ContinuationWords { get; }
         public IReadOnlySet<string> ShortAnswerWords { get; }
         public IReadOnlySet<string> SleepExact { get; }
         public IReadOnlySet<string> FuzzyBlockedWords { get; }
@@ -393,7 +380,6 @@ public sealed record VoiceLexicon
             DenyWords = deny;
             YesWords = yes;
             FillerWords = new HashSet<string>(lexicon.English.Filler, StringComparer.Ordinal);
-            ContinuationWords = new HashSet<string>(lexicon.English.Continuation, StringComparer.Ordinal);
             ShortAnswerWords = new HashSet<string>(lexicon.English.ShortAnswers, StringComparer.Ordinal);
             SleepExact = new HashSet<string>(lexicon.English.SleepExact, StringComparer.Ordinal);
             FuzzyBlockedWords = new HashSet<string>(lexicon.Wake.FuzzyBlockedWords, StringComparer.Ordinal);
@@ -428,7 +414,6 @@ public sealed record VoiceLexicon
         && English.SleepExact is { Length: > 0 }
         && English.SleepPhrases is not null
         && English.Filler is not null
-        && English.Continuation is not null
         && English.ShortAnswers is not null
         && !string.IsNullOrWhiteSpace(Wake.DefaultWakeWord)
         && Wake.SelectablePhrases is not null
@@ -766,12 +751,10 @@ public sealed record VoiceLexicon
                 MinSinceTextMs = 160,
                 SpeculativeDraftMs = 180
             },
-            TrailingContinuationMs = 2200,
             PureScrollMs = 240,
-            SteeringTrailingMs = 1800,
             SteeringShortMs = 620,
             SteeringMs = 440,
-            PerceptionWarmupMs = 130,
+            PerceptionWarmupMs = 90,
             FallbackCompleteMs = 850,
             FallbackShortMs = 1100,
             FallbackTrailingMs = 2500,
@@ -808,7 +791,7 @@ public sealed record VoiceLexicon
                 "stop listening", "pause listening", "quit listening", "turn off listening",
                 "don't listen", "do not listen", "no more listening",
                 "go to sleep", "go sleep", "sleep now", "sleep mode",
-                "go dormant", "go on standby", "go standby", "mute yourself"
+                "go dormant", "go on standby", "go standby"
             ],
             SleepExact =
             [
@@ -816,21 +799,12 @@ public sealed record VoiceLexicon
                 "don't listen", "do not listen", "no more listening",
                 "sleep", "go to sleep", "go sleep", "sleep mode",
                 "dormant", "go dormant", "standby", "go standby", "go on standby",
-                "mute yourself", "be quiet"
+                "be quiet"
             ],
             Filler =
             [
                 "um", "umm", "uh", "uhh", "er", "erm", "hm", "hmm", "ah", "oh", "or", "and", "the", "a",
                 "ok", "okay", "yeah", "yep", "yes", "no", "nah", "hey", "hi", "yo", "so", "like", "well", "huh"
-            ],
-            Continuation =
-            [
-                "about", "and", "or", "to", "for", "with", "the", "a", "an",
-                "in", "on", "of", "which", "saying", "where", "from", "into", "like", "my",
-                "your", "our", "his", "her", "their", "then", "but", "so", "if", "at", "by",
-                "best", "top", "latest", "newest", "new", "first", "second", "last", "next", "most",
-                "some", "any", "good", "great", "cheapest", "fastest", "nearest",
-                "uh", "um", "umm", "er", "erm", "hmm"
             ],
             ShortAnswers =
             [

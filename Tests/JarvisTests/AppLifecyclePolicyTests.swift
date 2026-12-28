@@ -242,21 +242,35 @@ final class AppLifecyclePolicyTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(ThingsToTry.examples.count, 5)
         XCTAssertTrue(ThingsToTry.howToStop.contains("Esc twice"))
         XCTAssertTrue(ThingsToTry.howToStop.contains("stop"))
-        XCTAssertEqual(ThingsToTry.placeholder(forIndex: 0), "Ask Benson anything…")
+        XCTAssertEqual(ThingsToTry.placeholder(forIndex: 0, name: "Benson"), "Ask Benson anything…")
         XCTAssertEqual(
-            ThingsToTry.placeholder(forIndex: ThingsToTry.commandBarPlaceholders.count),
-            ThingsToTry.placeholder(forIndex: 0),
+            ThingsToTry.placeholder(forIndex: ThingsToTry.commandBarPlaceholders(name: "Benson").count, name: "Benson"),
+            ThingsToTry.placeholder(forIndex: 0, name: "Benson"),
             "Placeholders rotate"
         )
-        XCTAssertFalse(ThingsToTry.placeholder(forIndex: -1).isEmpty)
+        XCTAssertFalse(ThingsToTry.placeholder(forIndex: -1, name: "Benson").isEmpty)
     }
 
-    func testDiagnosticsRedactWatcherLabelsAndFollowUps() {
+    func testTheBarAsksForTheNameThePersonChose() {
+        for (wakeWord, name) in [
+            ("benson", "Benson"), ("hey benson", "Benson"), (" Hey  Athena ", "Athena"), ("mister smith", "Mister Smith"),
+            ("hey", "Hey"), ("heyward", "Heyward"), ("McKenzie", "McKenzie")
+        ] {
+            XCTAssertEqual(WakePhraseChoice.assistantName(wakeWord: wakeWord), name)
+        }
+        XCTAssertEqual(ThingsToTry.placeholder(forIndex: 0, name: "Athena"), "Ask Athena anything…")
+    }
+
+    func testDiagnosticsNeverIncludeWhatIsWatchedOrQuoted() {
         for (line, expected) in [
-            ("Local watcher armed ($0): private notes", "Local watcher armed ($0): [2 words]"),
-            ("Watcher triggered: private notes", "Watcher triggered: [2 words]"),
-            ("Watcher triggered -> running 'open private: notes'", "Watcher triggered -> running: [3 words]"),
-            ("Watcher expired after 30 minutes (private notes).", "Watcher expired after 30 minutes: [2 words]")
+            ("Watching (Safari): until the private download is done", "Watching (Safari): [6 words]"),
+            ("Watching, it has happened: Anna has answered.", "Watching, it has happened: [3 words]"),
+            ("Watching, not yet", "Watching, not yet"),
+            ("Scrolled while listening, left to do: open private notes", "Scrolled while listening, left to do: [3 words]"),
+            ("Heard \"private notes\": opened the closest name, Notes (12 ms)", "Heard [2 words]: opened the closest name, Notes (12 ms)"),
+            ("Voice: joined the speech after \"my private\" to the same command", "Voice: joined the speech after [2 words] to the same command"),
+            ("Skill \"private skill\" needs a look at step 2: no window \"My diary\"", "Skill [2 words] needs a look at step 2: no window [2 words]"),
+            ("  1. \"open private notes\": waited 5 ms, did it in 9 ms", "1. [3 words]: waited 5 ms, did it in 9 ms")
         ] {
             XCTAssertEqual(DiagnosticsReport.redactLogLine("[12:00:00] \(line)"), "[12:00:00] \(expected)")
         }
@@ -264,14 +278,12 @@ final class AppLifecyclePolicyTests: XCTestCase {
 
     func testDiagnosticsNeverIncludeWhatWasSaid() {
         for label in [
-            "Ignored side conversation", "Reminder", "Scheduled in 5 minutes", "Scheduled command due",
-            "Skipped scheduled command while screen is locked", "Deferred scheduled command because another task is active",
-            "Completion check"
+            "Ignored side conversation", "Reminder", "Scheduled in 5 minutes", "Timed command due", "Timed command missed",
+            "Completion check", "Jarvis (while working)", "Ignored, the last pass heard no words. The bar showed"
         ] {
             let line = "[12:00:00] \(label): \"private message\""
             XCTAssertEqual(DiagnosticsReport.redactLogLine(line), "[12:00:00] \(label): [2 words]")
         }
-        XCTAssertFalse(DiagnosticsReport.redactLogLine("Local click model: pressed return for \"private message\"").contains("private"))
         XCTAssertEqual(DiagnosticsReport.redactLogLine("[12:00:01] User: open my bank statement"), "[12:00:01] User: [4 words]")
         XCTAssertEqual(
             DiagnosticsReport.redactLogLine("[12:00:01] STT (Earlybird 97% -> Parakeet 95ms): email Sarah about the offer"),
@@ -282,6 +294,10 @@ final class AppLifecyclePolicyTests: XCTestCase {
             "[12:00:02] STT (kept Earlybird 96% — Parakeet clipped [text]): [4 words]"
         )
         XCTAssertEqual(DiagnosticsReport.redactLogLine("[12:00:03] Jarvis: Your balance is 4,200 dollars"), "[12:00:03] Jarvis: [5 words]")
+        XCTAssertEqual(
+            DiagnosticsReport.redactLogLine("[12:00:02] Cloud transcription: OpenRouter, 975 ms, also heard: a private sound"),
+            "[12:00:02] Cloud transcription: OpenRouter, 975 ms"
+        )
         // Lines that are not speech pass through.
         XCTAssertEqual(
             DiagnosticsReport.redactLogLine("[12:00:04] Timing: wake 5w: commit 460 ms, done 2.1 s"),

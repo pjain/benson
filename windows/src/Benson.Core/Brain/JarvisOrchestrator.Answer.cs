@@ -15,8 +15,11 @@ public sealed partial class JarvisOrchestrator
     private const int ControlDepth = 9;
     /// <summary>A reading that is no older than this is still what is on screen, and need not be taken again.</summary>
     private const int FreshMs = 150;
-    /// <summary>On a page that never rests, the answer after this many requests is used in any case.</summary>
-    private const int MaxAsksPerLook = 5;
+    /// <summary>
+    /// On a page that never rests, the answer after this many requests is used in any case. The first is given up at the
+    /// first change, and the second is waited for: see <see cref="IncomingAnswer.IsWaitedFor"/>.
+    /// </summary>
+    private const int MaxAsksPerLook = 2;
     /// <summary>What the last step brings has this long to show before "finished" is believed.</summary>
     private const int DoneSettleMs = 1200;
     /// <summary>Words that are read off the picture may hold up a request for this long.</summary>
@@ -69,9 +72,13 @@ public sealed partial class JarvisOrchestrator
     private static string? Notes(string? first, string? second) =>
         string.IsNullOrEmpty(first) ? second : string.IsNullOrEmpty(second) ? first : $"{first}\n{second}";
 
-    private IncomingAnswer OpenAnswer(CancellationToken ct)
+    /// <summary>Steps that name all they need. What is on screen makes no difference to them.</summary>
+    internal static bool NeedsTheScreen(ActionStep step) =>
+        step.Op is not ("open_app" or "open_url" or "web_search") && !(step.Op == "arrange_window" && !string.IsNullOrWhiteSpace(step.Target));
+
+    private IncomingAnswer OpenAnswer(CancellationToken ct, bool isWaitedFor = false)
     {
-        var answer = new IncomingAnswer(ct, closed => Interlocked.CompareExchange(ref _incoming, null, closed));
+        var answer = new IncomingAnswer(ct, closed => Interlocked.CompareExchange(ref _incoming, null, closed)) { IsWaitedFor = isWaitedFor };
         Volatile.Write(ref _incoming, answer);
         // Said between the look and now.
         if (HasPendingSteering()) answer.Drop();
@@ -91,6 +98,7 @@ public sealed partial class JarvisOrchestrator
         private readonly Action<IncomingAnswer> _onClose;
         private Task _watch = Task.CompletedTask, _take = Task.CompletedTask;
         private int _fate;
+        private volatile bool _isOutdated;
 
         public IncomingAnswer(CancellationToken task, Action<IncomingAnswer> onClose)
         {
@@ -105,19 +113,34 @@ public sealed partial class JarvisOrchestrator
 
         public bool IsDropped => Volatile.Read(ref _fate) == Dropped;
 
+        /// <summary>
+        /// The answer before this one was dropped because the screen changed, as on a page that is still filling up. Asking
+        /// again at each change would go on until the page rests. So this one may come, and its first step tells whether it
+        /// was about the screen at all.
+        /// </summary>
+        public bool IsWaitedFor { get; init; }
+
         /// <summary>Drops the answer as soon as the screen is another one than it was asked about.</summary>
-        public void Watch(ScreenWatch screen) => _watch = Task.Run(async () =>
+        /// <param name="forMs">What changes later than that does not count.</param>
+        public void Watch(ScreenWatch screen, int? forMs = null)
         {
-            try
+            _watch = Task.Run(async () =>
             {
-                if (await screen.OutdatedAsync(_watching.Token).ConfigureAwait(false)) Drop();
-            }
-            // An app that cannot be read right now is no reason to lose the answer.
-            catch { }
-        });
+                try
+                {
+                    using var until = CancellationTokenSource.CreateLinkedTokenSource(_watching.Token);
+                    if (forMs is { } ms) until.CancelAfter(ms);
+                    if (!await screen.OutdatedAsync(until.Token).ConfigureAwait(false) && (_watching.IsCancellationRequested || !screen.IsOutdated())) return;
+                    if (IsWaitedFor) _isOutdated = true;
+                    else Drop();
+                }
+                // An app that cannot be read right now is no reason to lose the answer.
+                catch { }
+            });
+        }
 
         /// <summary>Starts taking the steps. They come from <see cref="Add"/>.</summary>
-        public void Take(Func<ChannelReader<ActionStep>, Func<Task<bool>>, CancellationToken, Task> take)
+        public void Take(Func<ChannelReader<ActionStep>, Func<ActionStep, Task<bool>>, CancellationToken, Task> take)
         {
             var token = _taking.Token;
             _take = Task.Run(() => take(_steps.Reader, BeginAsync, token), CancellationToken.None);
@@ -126,8 +149,10 @@ public sealed partial class JarvisOrchestrator
         public void Add(ActionStep step) => _steps.Writer.TryWrite(step);
 
         /// <summary>To be called before anything of the answer is used. False when it has been dropped.</summary>
-        public bool Use()
+        /// <param name="first">The step that is about to be taken, when it is that.</param>
+        public bool Use(ActionStep? first = null)
         {
+            if (_isOutdated && (first is null || NeedsTheScreen(first))) Drop();
             if (Interlocked.CompareExchange(ref _fate, Used, Open) == Dropped) return false;
             _watching.Cancel();
             return true;
@@ -146,18 +171,19 @@ public sealed partial class JarvisOrchestrator
             Cancel(_request);
         }
 
-        private async Task<bool> BeginAsync()
+        private async Task<bool> BeginAsync(ActionStep step)
         {
-            if (!Use()) return false;
+            if (!Use(step)) return false;
             // The steps read the screen through the same object as the watch, so that has to be over first.
             await _watch.ConfigureAwait(false);
             return true;
         }
 
         /// <summary>The reply is complete, or none will come. Returns when the last step that arrived is dealt with.</summary>
-        public async Task FinishAsync()
+        /// <param name="first">The first step of the reply. A short one is there at once, and then that step has not begun yet.</param>
+        public async Task FinishAsync(ActionStep? first = null)
         {
-            Use();
+            Use(first);
             _steps.Writer.TryComplete();
             _watching.Cancel();
             await _watch.ConfigureAwait(false);

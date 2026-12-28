@@ -8,6 +8,10 @@ internal interface IInputBackend : IDisposable
     string Name { get; }
     bool IsAvailable { get; }
     PointD PointerPosition();
+    /// <summary>
+    /// Whether the pointer may go back there after a click. Never on Wayland, where nobody tells Benson where it was.
+    /// </summary>
+    bool MayGoBackTo(PointD home) => false;
     void MovePointer(PointD point);
     /// <summary>1 = left, 2 = middle, 3 = right.</summary>
     void Button(int button, bool down);
@@ -35,11 +39,19 @@ internal interface IInputMonitor : IDisposable
     event Action<MonitorKey, bool>? KeyChanged;
     event Action<PointD>? HumanPointerMoved;
     event Action<PointD>? HumanButtonPressed;
-    event Action<HotkeyId>? HotkeyPressed;
+    /// <summary>A person turned the wheel. Not every desktop tells.</summary>
+    event Action? HumanWheelTurned { add { } remove { } }
+    /// <summary>When a key, a button, the wheel or the pointer last moved, by a person or a program, in the time of <see cref="Environment.TickCount64"/>. 0 when nothing was seen.</summary>
+    long LastInputAt => 0;
+    /// <summary>How many times something was put on the clipboard. Null when the desktop does not tell.</summary>
+    long? ClipboardChanges => null;
+    event Action<ShortcutUse>? HotkeyPressed;
     void Start();
     void Stop();
     /// <summary>Registers the global shortcuts. Returns the ones the desktop refused (taken by another app).</summary>
-    IReadOnlyList<HotkeyId> SetHotkeys(IReadOnlyList<HotkeyBinding> bindings);
+    IReadOnlyList<ShortcutUse> SetHotkeys(IReadOnlyList<HotkeyBinding> bindings);
+    /// <summary>What the desktop refused, when it only answers later: it asks the user first.</summary>
+    event Action<IReadOnlyList<ShortcutUse>>? Refused { add { } remove { } }
 }
 
 internal enum MonitorKey
@@ -57,14 +69,8 @@ internal enum MonitorKey
     F13
 }
 
-internal enum HotkeyId
-{
-    CommandBar,
-    Abort
-}
-
 /// <summary>A global shortcut: one key plus exact modifiers.</summary>
-internal sealed record HotkeyBinding(HotkeyId Id, uint Keysym, bool Ctrl, bool Alt, bool Shift, bool Super)
+internal sealed record HotkeyBinding(ShortcutUse Use, uint Keysym, bool Ctrl, bool Alt, bool Shift, bool Super)
 {
     public string Display
     {
@@ -79,7 +85,7 @@ internal sealed record HotkeyBinding(HotkeyId Id, uint Keysym, bool Ctrl, bool A
             {
                 KeySyms.Space => "Space",
                 KeySyms.Escape => "Esc",
-                _ => Keysym is >= 0x20 and <= 0x7e ? ((char)Keysym).ToString().ToUpperInvariant() : $"0x{Keysym:x}"
+                _ => Keysym is >= 0x20 and <= 0x7e ? ((char)Keysym).ToString().ToUpperInvariant() : KeySyms.XkbName(Keysym)
             });
             return string.Join(" + ", parts);
         }

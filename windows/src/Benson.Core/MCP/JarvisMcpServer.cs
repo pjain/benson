@@ -4,6 +4,7 @@ using System.Text.Encodings.Web;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using Benson.Core.Abstractions;
+using Benson.Core.Brain;
 using Benson.Core.Browser;
 using Benson.Core.Models;
 using Benson.Core.Networking;
@@ -14,7 +15,7 @@ namespace Benson.Core.MCP;
 
 /// <summary>
 /// Zero-dependency native MCP (Model Context Protocol, 2024-11-05) stdio JSON-RPC 2.0 server.
-/// Launch via <c>Benson.exe --mcp</c> from Claude Code, Cursor, Codex, or Antigravity
+/// Launch via <c>Benson.exe --mcp</c> from Claude Code, Codex or Grok Build
 /// to give any coding agent safe, Privacy-Shield-protected native Windows eyes and hands.
 /// </summary>
 public sealed class JarvisMcpServer
@@ -428,8 +429,22 @@ public sealed class JarvisMcpServer
             return $"Cursor: ({(int)cursor.X}, {(int)cursor.Y})\nFrontmost window is protected by Privacy Shield.";
         }
 
-        return $"Cursor: ({(int)cursor.X}, {(int)cursor.Y})\n" + snap.CompactPromptSummary(prefs.Enabled);
+        return $"Cursor: ({(int)cursor.X}, {(int)cursor.Y})\n{(LeftOutNote(prefs.Enabled) is { } note ? note + "\n" : string.Empty)}" + snap.CompactPromptSummary(prefs.Enabled);
     }
+
+    /// <summary>Why a browser is missing from what the client gets, so that it does not go looking for it.</summary>
+    private static string? LeftOutNote(bool isPrivacyOn)
+    {
+        var hidden = isPrivacyOn ? SensitiveSiteGuard.Shared.HiddenBrowsers : [];
+        return hidden.Count == 0 ? null
+            : $"Left out: {string.Join(", ", hidden.Select(static b => b.AppName).Order(StringComparer.Ordinal))}. {SensitiveSites.Refusal(hidden[0].Match)}";
+    }
+
+    /// <summary>Without it nobody can tell what page a browser shows.</summary>
+    internal const string CannotTellPages = "Blocked: a browser is on the screen, and without the accessibility service of this system Benson can't tell whether it shows a bank or password manager site.";
+
+    /// <summary>Nobody knows where the window is, so it can't be painted over.</summary>
+    internal const string HiddenAppInTheWay = "Blocked by Benson Privacy Shield: a hidden app has a window open, and this desktop does not say where it is, so it can't be left out of a picture. The user has to close it first.";
 
     private async Task<JsonObject> CaptureScreenshotResultAsync(
         bool cropWindow,
@@ -437,6 +452,8 @@ public sealed class JarvisMcpServer
         string? extraText,
         CancellationToken ct)
     {
+        if (prefs.Enabled && !_accessibility.HasPermission && SensitiveSiteGuard.Shared.IsABrowserShowing) return TextContent(CannotTellPages, isError: true);
+        if (prefs.Enabled && _vision.InTheWayOfPictures(prefs.ExcludedApps) is not null) return TextContent(HiddenAppInTheWay, isError: true);
         var front = _accessibility.GetFrontmostApp();
         bool frontBlocked = IsProtectedOrPrivacyBlocked(front.AppName, front.ProcessName, front.Pid, prefs);
         if (frontBlocked && cropWindow)
@@ -474,7 +491,8 @@ public sealed class JarvisMcpServer
                 ct: ct).ConfigureAwait(false);
             var meta = $"Captured {(int)frame.EncodedSize.Width}x{(int)frame.EncodedSize.Height} px " +
                        $"(logical origin=({(int)frame.LogicalBounds.X},{(int)frame.LogicalBounds.Y}) " +
-                       $"size={(int)frame.LogicalBounds.Width}x{(int)frame.LogicalBounds.Height}, redacted={frame.RedactedCount})";
+                       $"size={(int)frame.LogicalBounds.Width}x{(int)frame.LogicalBounds.Height}, redacted={frame.RedactedCount})" +
+                       (string.IsNullOrEmpty(extraText) && LeftOutNote(prefs.Enabled) is { } note ? "\n" + note : string.Empty);
             var content = new JsonArray();
             if (!string.IsNullOrEmpty(extraText))
                 content.Add(new JsonObject { ["type"] = "text", ["text"] = extraText });
@@ -536,7 +554,7 @@ public sealed class JarvisMcpServer
                     var hit = _accessibility.HitTestElement(cached.Center);
                     var nodeTitle = cached.Title ?? string.Empty;
                     var step = new ActionStep { Op = "ax_press", Id = axId, Label = nodeTitle };
-                    var outbound = DialogContext(cached.Center, nodeTitle, hit?.Title);
+                    var outbound = DialogContext(cached.Center, hit, nodeTitle, hit?.Title);
                     var risk = SafetyGate.EvaluateRisk(
                         step,
                         front.AppName,
@@ -634,7 +652,7 @@ public sealed class JarvisMcpServer
                             frontmostPid: front.Pid,
                             targetPid: 0,
                             privacyShieldEnabled: prefs.Enabled,
-                            outbound: DialogContext(hitPt.Value, target, hit.LabelText));
+                            outbound: DialogContext(hitPt.Value, _accessibility.HitTestElement(hitPt.Value), target, hit.LabelText));
                         if (ocrRisk is not null) return TextContent($"Blocked by Benson SafetyGate: {ocrRisk.Reason}", isError: true);
                     }
                     return await PerformSafeClickAsync(hitPt.Value, bg, doubleClick, rightClick, prefs, ct).ConfigureAwait(false);
@@ -658,6 +676,7 @@ public sealed class JarvisMcpServer
                 var step = new ActionStep { Op = "type_text", Text = text };
                 var risk = SafetyGate.EvaluateRisk(step, front.AppName, front.ProcessName, excludedAppNames: prefs.ExcludedApps, webTainted: true, frontmostPid: front.Pid, privacyShieldEnabled: prefs.Enabled, outbound: DialogContext(step));
                 if (risk is not null) return TextContent($"Blocked by Benson SafetyGate: {risk.Reason}", isError: true);
+                if (await DateWriter.TypeAsync(_accessibility, _input, text, ct).ConfigureAwait(false) is { } date) return TextContent(date.Output, isError: !date.Ok);
                 await _input.TypeTextAsync(text, ct).ConfigureAwait(false);
                 return TextContent($"Typed {text.Length} chars");
             }
@@ -786,17 +805,38 @@ public sealed class JarvisMcpServer
         return false;
     }
 
-    /// <summary>The dialog a click on a plain "OK" would answer. There is no card here, so agreeing to something hard to take back is refused.</summary>
-    private SafetyOutboundContext DialogContext(PointD at, params ReadOnlySpan<string?> names)
+    /// <summary>
+    /// The dialog a click on a plain "OK" would answer, and the line that a click starts in a run box. There is no card here,
+    /// so agreeing to something hard to take back is refused.
+    /// </summary>
+    private SafetyOutboundContext DialogContext(PointD at, HitTestResult? hit, params ReadOnlySpan<string?> names)
     {
+        var outbound = new SafetyOutboundContext(Clicked: hit is null ? null : new ClickedThing(hit.Title, TargetResolver.IsTextField(hit.Role)));
         foreach (string? name in names)
-            if (DialogConsequencePolicy.IsBareAssent(name)) return new SafetyOutboundContext(Dialog: _accessibility.DialogAt(at));
-        return new SafetyOutboundContext();
+        {
+            if (!DialogConsequencePolicy.IsBareAssent(name)) continue;
+            outbound = outbound with { Dialog = _accessibility.DialogAt(at) };
+            break;
+        }
+        return WithLine(outbound, new ActionStep { Op = "click" }, names);
     }
 
-    private SafetyOutboundContext DialogContext(ActionStep keys) => SafetyGate.AnswersDialog(keys)
-        ? new SafetyOutboundContext(Dialog: _accessibility.DialogWithKeyboard(SafetyGate.IsSpaceAction(keys)))
-        : new SafetyOutboundContext();
+    /// <summary>What was typed there by an earlier call is started by this one.</summary>
+    private SafetyOutboundContext WithLine(SafetyOutboundContext outbound, ActionStep step, params ReadOnlySpan<string?> names)
+    {
+        var front = _accessibility.GetFrontmostApp();
+        return SafetyGate.MayStartThere(step, front.AppName, front.ProcessName, names)
+            ? outbound with { Message = _accessibility.ReadFocusedField()?.Value ?? string.Empty }
+            : outbound;
+    }
+
+    private SafetyOutboundContext DialogContext(ActionStep keys)
+    {
+        var outbound = SafetyGate.AnswersDialog(keys)
+            ? new SafetyOutboundContext(Dialog: _accessibility.DialogWithKeyboard(SafetyGate.IsSpaceAction(keys)))
+            : new SafetyOutboundContext();
+        return WithLine(outbound, keys);
+    }
 
     private async Task<JsonObject> PerformSafeClickAsync(
         PointD pt,
@@ -824,7 +864,7 @@ public sealed class JarvisMcpServer
             frontmostPid: front.Pid,
             targetPid: hit?.Pid ?? 0,
             privacyShieldEnabled: prefs.Enabled,
-            outbound: DialogContext(pt, hit?.Title));
+            outbound: DialogContext(pt, hit, hit?.Title));
         if (risk is not null) return TextContent($"Blocked by Benson SafetyGate: {risk.Reason}", isError: true);
 
         if (background && !rightClick && !doubleClick)

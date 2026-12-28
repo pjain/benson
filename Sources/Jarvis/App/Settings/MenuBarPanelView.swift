@@ -153,6 +153,9 @@ public struct MenuBarPanelView: View {
         input.anthropicModelID = appState.anthropicFastModel
         input.openAIModelID = appState.openAIFastModel
         input.openRouterModelID = appState.openRouterModelID
+        input.hasChatGPTSignIn = appState.hasChatGPTSignIn
+        input.chatGPTModelID = appState.chatGPTModelID
+        input.chatGPTModels = appState.chatGPTModels
         input.customBaseURL = appState.customBaseURL
         input.customModelID = appState.customModelID
         input.now = Date()
@@ -173,8 +176,8 @@ public struct MenuBarPanelView: View {
                 WakeAndSTTManager.shared.retryMicrophone()
             case .permissionsStale:
                 onOpenSettings?(.permissions)
-            case .update:
-                NSWorkspace.shared.open(UpdateChecker.releasesPageURL)
+            case .update(let tag):
+                Task { await UpdateNews.shared.showWhatIsOut(tag) }
             case .updateReady:
                 AppUpdater.shared.installNow()
             case .pausedForLock, .mediaHoldsOpenMic:
@@ -197,7 +200,7 @@ public struct MenuBarPanelView: View {
         case .clearDrawings:
             appState.clearDrawings()
         case .cancelWatcher:
-            LocalWatcherManager.shared.cancelAll()
+            WatchDesk.stopNow()
         case .effort:
             break
         case .model:
@@ -247,14 +250,21 @@ public struct MenuBarPanelView: View {
         menu.addItem(.sectionHeader(title: model.place))
         for choice in model.choices {
             let item = actions.item(choice.name, state: choice.isCurrent ? .on : .off) { [appState] in
-                guard !choice.isCurrent, model.provider == .openRouter else { return }
-                appState.openRouterModelID = choice.id
+                guard !choice.isCurrent else { return }
+                switch model.provider {
+                case .openRouter: appState.openRouterModelID = choice.id
+                case .chatGPT: appState.chatGPTModelID = choice.id
+                default: break
+                }
             }
             item.toolTip = choice.id
             menu.addItem(item)
         }
         menu.addItem(.separator())
-        menu.addItem(actions.item("More Models\u{2026}") { [onOpenSettings] in
+        if model.provider == .chatGPT {
+            menu.addItem(actions.item("Manage Usage\u{2026}") { NSWorkspace.shared.open(ChatGPTOAuth.usageURL) })
+        }
+        menu.addItem(actions.item(model.provider == .chatGPT ? "Model Settings\u{2026}" : "More Models\u{2026}") { [onOpenSettings] in
             onOpenSettings?(.modelAndKeys)
         })
         keyboard.menuActions = actions
@@ -266,7 +276,7 @@ public struct MenuBarPanelView: View {
     private func header(_ content: MenuBarPanelContent) -> some View {
         HStack(alignment: .center, spacing: 8) {
             VStack(alignment: .leading, spacing: 1) {
-                Text("Benson")
+                Text("\(AssistantName.current)")
                     .font(.system(size: 13, weight: .bold))
                 Text(content.statusLine)
                     .font(.system(size: 11))
@@ -285,7 +295,7 @@ public struct MenuBarPanelView: View {
                 .controlSize(.small)
                 .accessibilityLabel("Listening")
                 .accessibilityHint("Turns the microphone and wake word on or off")
-                .help("Turn the microphone and wake word on or off. Benson remembers this after a restart.")
+                .help("Turn the microphone and wake word on or off. \(AssistantName.current) remembers this after a restart.")
         }
         .padding(.horizontal, PanelMetrics.contentInset)
         .padding(.bottom, 4)
@@ -318,7 +328,8 @@ public struct MenuBarPanelView: View {
     private func setupSection(_ setup: MenuBarPanelContent.Setup) -> some View {
         VStack(alignment: .leading, spacing: 0) {
             PanelSectionHeader(title: "Finish Setting Up")
-            setupStep(.setupModel, symbol: "cpu", title: "Connect a model", action: "Add Key", done: setup.hasModel)
+            setupStep(.setupModel, symbol: "cpu", title: "Connect a model",
+                      action: appState.providerChoice == .chatGPT ? "Sign In" : "Add Key", done: setup.hasModel)
             setupStep(.setupAccessibility, symbol: "accessibility", title: ControlPermission.thisMac.title, action: "Allow", done: setup.hasAccessibility)
             setupStep(.setupScreenRecording, symbol: "rectangle.dashed.badge.record", title: "Screen Recording", action: "Allow", done: setup.hasScreenRecording)
             PanelActionRow(
@@ -369,8 +380,8 @@ public struct MenuBarPanelView: View {
                     row: .stop,
                     icon: PanelIcon(symbol: "stop.fill", tone: .danger),
                     title: "Stop",
-                    help: "Stop what Benson is doing",
-                    accessibilityHint: "Stops what Benson is doing"
+                    help: "Stop what \(AssistantName.current) is doing",
+                    accessibilityHint: "Stops what \(AssistantName.current) is doing"
                 ) { perform(.stop) }
             }
             PanelActionRow(
@@ -388,7 +399,7 @@ public struct MenuBarPanelView: View {
                     row: .clearDrawings,
                     icon: PanelIcon(symbol: "scribble", tone: .neutral),
                     title: "Clear Drawings",
-                    help: "Remove Benson\u{2019}s drawings from the screen"
+                    help: "Remove \(AssistantName.current)\u{2019}s drawings from the screen"
                 ) { perform(.clearDrawings) }
             }
             if let watcher = session.watcherSummary {
@@ -396,9 +407,9 @@ public struct MenuBarPanelView: View {
                     row: .cancelWatcher,
                     icon: PanelIcon(symbol: "eye.fill", tone: .accent),
                     title: watcher,
-                    trailing: .text("Cancel"),
-                    help: "Stop watching the screen",
-                    accessibilityLabel: "Cancel screen watcher",
+                    trailing: .text("Stop"),
+                    help: "Stop watching",
+                    accessibilityLabel: "Stop watching",
                     accessibilityValue: watcher
                 ) { perform(.cancelWatcher) }
             }
@@ -459,14 +470,14 @@ public struct MenuBarPanelView: View {
                 row: .settings,
                 title: "Settings\u{2026}",
                 trailing: .shortcut("\u{2318},"),
-                help: "Open Benson Settings"
+                help: "Open \(AssistantName.current) Settings"
             ) { perform(.settings) }
             .keyboardShortcut(",", modifiers: .command)
             PanelActionRow(
                 row: .quit,
-                title: "Quit Benson",
+                title: "Quit \(AssistantName.current)",
                 trailing: .shortcut("\u{2318}Q"),
-                help: "Quit Benson completely"
+                help: "Quit \(AssistantName.current) completely"
             ) { perform(.quit) }
             .keyboardShortcut("q", modifiers: .command)
         }

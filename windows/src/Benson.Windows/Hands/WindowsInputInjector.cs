@@ -6,6 +6,7 @@ using System.Runtime.InteropServices;
 using Benson.Core.Abstractions;
 using Benson.Core.Models;
 using Benson.Core.Security;
+using Benson.Core.State;
 using Benson.Windows.Native;
 using Forms = System.Windows.Forms;
 
@@ -58,6 +59,7 @@ public sealed class WindowsInputInjector : IInputInjector
 
     private readonly object _stateLock = new();
     private readonly object _lifecycleLock = new();
+    private readonly BorrowedPointer _borrowed;
     private volatile Func<bool> _secureInputProvider = static () => false;
 
     /// <summary>Changed only under the lock. Every movement of the mouse, in any app, waits for the hook that reads it.</summary>
@@ -67,8 +69,17 @@ public sealed class WindowsInputInjector : IInputInjector
     private long _lastSyntheticTickMs;
     private long _lastEscapeTickMs;
 
-    private CommandBarHotkey _commandBarHotkey = CommandBarHotkey.AltSpace;
-    private AbortHotkey _abortHotkey = AbortHotkey.AltEsc;
+    private Dictionary<ShortcutUse, (ushort Vk, KeyModifiers Modifiers)> _shortcuts = new()
+    {
+        [ShortcutUse.Talk] = (Win32.VK_SPACE, KeyModifiers.Alt),
+        [ShortcutUse.Stop] = (Win32.VK_ESCAPE, KeyModifiers.Alt)
+    };
+    private bool _isMuteKeyActive;
+    private readonly HeldKey _shortcutKey = new();
+    /// <summary>Gets the keys while the user chooses some in Settings.</summary>
+    private Action<KeyCombo>? _choosing;
+    /// <summary>The key that was pressed while choosing. It does nothing until it is up, or the new shortcut would go off at once.</summary>
+    private ushort _heldFromChoosing;
     private PushToTalkTrigger _pttTrigger = PushToTalkTrigger.Off;
     private bool _pttIsDown;
     private bool _rightCtrlHeld;
@@ -86,7 +97,7 @@ public sealed class WindowsInputInjector : IInputInjector
     private bool _disposed;
 
     public event Action? DoubleEscapeAbort;
-    public event Action? ManualWakeHotkey;
+    public event Action<ShortcutUse>? ShortcutPressed;
     public event Action? HumanMouseOverride;
     public event Action<PointD>? CursorGlideFrame;
     public event Action? PushToTalkDown;
@@ -95,9 +106,26 @@ public sealed class WindowsInputInjector : IInputInjector
 
     private long _lastHumanInputAt;
     public long LastHumanInputAt => Volatile.Read(ref _lastHumanInputAt);
+    private long _lastHumanScrollAt;
+    public long LastHumanScrollAt => Volatile.Read(ref _lastHumanScrollAt);
+    public long LastInputAt
+    {
+        get
+        {
+            var info = new Win32.LASTINPUTINFO { cbSize = (uint)Marshal.SizeOf<Win32.LASTINPUTINFO>() };
+            // Windows counts it in 32 bits, which start over after 49 days.
+            return Win32.GetLastInputInfo(ref info) ? Environment.TickCount64 - unchecked((uint)Environment.TickCount - info.dwTime) : Math.Max(LastHumanInputAt, LastHumanScrollAt);
+        }
+    }
+    /// <summary>Whole parts of the wheel at 100 pixels a click, so that nothing is lost by rounding.</summary>
+    public int SmallestScrollPixels => 5;
 
     public WindowsInputInjector()
     {
+        // Where a window gets the keyboard as soon as the pointer is over it, going back would send the next keys there.
+        _borrowed = new BorrowedPointer(
+            static () => !Win32.KeyboardFollowsPointer() && Win32.GetCursorPos(out var pt) ? new PointD(pt.X, pt.Y) : null,
+            MoveMouseImmediate);
     }
 
     public void SetSecureInputProvider(Func<bool> provider)
@@ -149,13 +177,14 @@ public sealed class WindowsInputInjector : IInputInjector
         }
     }
 
-    public void UpdateHotkeys(CommandBarHotkey commandBar, AbortHotkey abort, PushToTalkTrigger pushToTalk)
+    public void UpdateHotkeys(IReadOnlyDictionary<ShortcutUse, KeyCombo> shortcuts, PushToTalkTrigger pushToTalk)
     {
         bool emitPttUp = false;
         lock (_stateLock)
         {
-            _commandBarHotkey = commandBar;
-            _abortHotkey = abort;
+            _shortcuts = [];
+            foreach (var (use, combo) in shortcuts)
+                if (use != ShortcutUse.PushToTalk && KeysOf(combo) is { } keys) _shortcuts[use] = keys;
             _pttTrigger = pushToTalk;
             if (pushToTalk == PushToTalkTrigger.Off && _pttIsDown)
             {
@@ -167,6 +196,102 @@ public sealed class WindowsInputInjector : IInputInjector
             }
         }
         if (emitPttUp) DispatchEvent(PushToTalkUp);
+    }
+
+    public void SetMuteKeyActive(bool active)
+    {
+        lock (_stateLock) _isMuteKeyActive = active;
+    }
+
+    public bool ChooseKeys(Action<KeyCombo>? pressed)
+    {
+        lock (_lifecycleLock)
+        {
+            // Without the hook no key comes here.
+            if (pressed is not null && _kbdHook == IntPtr.Zero) return false;
+        }
+        lock (_stateLock) _choosing = pressed;
+        return pressed is not null;
+    }
+
+    public bool IsFree(KeyCombo keys)
+    {
+        if (KeysOf(keys) is not { } wanted) return false;
+        uint modifiers = (wanted.Modifiers.HasFlag(KeyModifiers.Alt) ? Win32.MOD_ALT : 0) | (wanted.Modifiers.HasFlag(KeyModifiers.Ctrl) ? Win32.MOD_CONTROL : 0) |
+                         (wanted.Modifiers.HasFlag(KeyModifiers.Shift) ? Win32.MOD_SHIFT : 0) | (wanted.Modifiers.HasFlag(KeyModifiers.Win) ? Win32.MOD_WIN : 0);
+        const int Id = 0x4A56;
+        if (!Win32.RegisterHotKey(IntPtr.Zero, Id, modifiers, wanted.Vk)) return false;
+        Win32.UnregisterHotKey(IntPtr.Zero, Id);
+        return true;
+    }
+
+    private static (ushort Vk, KeyModifiers Modifiers)? KeysOf(KeyCombo? combo)
+    {
+        if (combo is null) return null;
+        ushort vk = 0;
+        // Letters and digits have a code of their own. Any other character is wherever this keyboard has it.
+        if (combo.Key.Length == 1 && !char.IsAsciiLetterOrDigit(combo.Key[0]))
+        {
+            short scan = Win32.VkKeyScanExW(char.ToLowerInvariant(combo.Key[0]), Win32.GetKeyboardLayout(0));
+            if (scan != -1) vk = (ushort)(scan & 0xFF);
+        }
+        if (vk == 0 && !TryMapVirtualKey(combo.Key, out vk, out _)) return null;
+        return (vk, combo.Modifiers);
+    }
+
+    /// <summary>The name of a key, as <see cref="KeyCombo"/> has it. Null for the number pad and for keys that are only held.</summary>
+    private static string? NameOf(ushort vk)
+    {
+        if (vk is >= 'A' and <= 'Z' or >= '0' and <= '9') return ((char)vk).ToString();
+        if (vk is >= Win32.VK_F1 and <= Win32.VK_F24) return $"F{vk - Win32.VK_F1 + 1}";
+        switch (vk)
+        {
+            case Win32.VK_SPACE: return "Space";
+            case Win32.VK_RETURN: return "Enter";
+            case Win32.VK_TAB: return "Tab";
+            case Win32.VK_ESCAPE: return "Esc";
+            case Win32.VK_BACK: return "Backspace";
+            case Win32.VK_DELETE: return "Delete";
+            case Win32.VK_INSERT: return "Insert";
+            case Win32.VK_HOME: return "Home";
+            case Win32.VK_END: return "End";
+            case Win32.VK_PRIOR: return "PageUp";
+            case Win32.VK_NEXT: return "PageDown";
+            case Win32.VK_LEFT: return "Left";
+            case Win32.VK_RIGHT: return "Right";
+            case Win32.VK_UP: return "Up";
+            case Win32.VK_DOWN: return "Down";
+            case >= 0x60 and <= 0x6F: return null;
+        }
+        uint typed = Win32.MapVirtualKeyW(vk, Win32.MAPVK_VK_TO_CHAR) & 0xFFFF;
+        return typed > ' ' ? ((char)typed).ToString() : null;
+    }
+
+    private static bool IsModifierKey(ushort vk) =>
+        vk is Win32.VK_SHIFT or Win32.VK_CONTROL or Win32.VK_MENU or Win32.VK_LWIN or Win32.VK_RWIN or >= Win32.VK_LSHIFT and <= Win32.VK_RMENU or Win32.VK_CAPITAL;
+
+    /// <summary>
+    /// While the user chooses keys in Settings they come here before Windows or an app can take them. True when nobody else gets this one.
+    /// </summary>
+    private bool TakeForChoosing(ushort vk, bool isDown, KeyModifiers held)
+    {
+        Action<KeyCombo>? pressed;
+        lock (_stateLock)
+        {
+            if (!isDown)
+            {
+                if (_heldFromChoosing == vk) _heldFromChoosing = 0;
+                return false;
+            }
+            if (_heldFromChoosing == vk) return true;
+            pressed = _choosing;
+            if (pressed is null || IsModifierKey(vk)) return false;
+            _heldFromChoosing = vk;
+            // The first Esc ends the choosing, and twice still stops Benson.
+            if (vk == Win32.VK_ESCAPE) _lastEscapeTickMs = Environment.TickCount64;
+        }
+        if (KeyCombo.Of(held, NameOf(vk)) is { } keys) DispatchEvent(() => pressed(keys));
+        return true;
     }
 
     public void StartHardwareMonitor()
@@ -225,9 +350,14 @@ public sealed class WindowsInputInjector : IInputInjector
 
     public async Task ClickAsync(PointD point, bool rightClick = false, bool doubleClick = false, CancellationToken ct = default)
     {
-        await GlideMouseInternalAsync(point, maxDurationMs: 38, ct).ConfigureAwait(false);
-        await Task.Delay(6, ct).ConfigureAwait(false);
-        await PerformClickBurstAsync(point, rightClick, doubleClick, ct).ConfigureAwait(false);
+        _borrowed.Take();
+        try
+        {
+            await GlideMouseInternalAsync(point, maxDurationMs: 38, ct).ConfigureAwait(false);
+            await Task.Delay(6, ct).ConfigureAwait(false);
+            await PerformClickBurstAsync(point, rightClick, doubleClick, ct).ConfigureAwait(false);
+        }
+        finally { _borrowed.GiveBackSoon(point); }
     }
 
     public async Task ClickPreservingCursorAsync(PointD point, bool rightClick = false, bool doubleClick = false, CancellationToken ct = default)
@@ -253,7 +383,10 @@ public sealed class WindowsInputInjector : IInputInjector
             return;
         }
 
+        // It stays there, for what only shows under it. The next click takes it home.
+        _borrowed.Take();
         await GlideMouseInternalAsync(point, maxDurationMs: 38, ct).ConfigureAwait(false);
+        _borrowed.Leave(point);
     }
 
     public async Task DragAsync(PointD start, PointD end, bool preserveCursor = false, CancellationToken ct = default)
@@ -267,6 +400,7 @@ public sealed class WindowsInputInjector : IInputInjector
         }
         else
         {
+            _borrowed.Take();
             await GlideMouseInternalAsync(start, maxDurationMs: 80, ct).ConfigureAwait(false);
             await Task.Delay(18, ct).ConfigureAwait(false);
         }
@@ -310,6 +444,7 @@ public sealed class WindowsInputInjector : IInputInjector
                 }
                 catch { }
             }
+            if (!preserveCursor) _borrowed.GiveBackSoon(lastPoint);
         }
 
         if (preserveCursor)
@@ -331,6 +466,7 @@ public sealed class WindowsInputInjector : IInputInjector
                 EmitGlideFrame(pt);
                 moved = true;
             }
+            else _borrowed.Take();
             MoveMouseImmediate(pt);
             Thread.Sleep(8);
         }
@@ -351,6 +487,7 @@ public sealed class WindowsInputInjector : IInputInjector
             Thread.Sleep(15);
             MoveMouseImmediate(saved);
         }
+        else if (at is { } left) _borrowed.GiveBackSoon(left);
     }
 
     public Task ScrollSmoothAsync(int dxPixels, int dyPixels, int steps, PointD? at = null, CancellationToken ct = default) =>
@@ -367,6 +504,7 @@ public sealed class WindowsInputInjector : IInputInjector
                 saved = CurrentMouseLocation();
                 moved = true;
             }
+            else _borrowed.Take();
             MoveMouseImmediate(pt);
             try
             {
@@ -414,6 +552,7 @@ public sealed class WindowsInputInjector : IInputInjector
             {
                 MoveMouseImmediate(saved);
             }
+            else if (at is { } left) _borrowed.GiveBackSoon(left);
         }
     }
 
@@ -706,6 +845,11 @@ public sealed class WindowsInputInjector : IInputInjector
                         }
                     }
                 }
+                else if (msg is Win32.WM_MOUSEWHEEL or Win32.WM_MOUSEHWHEEL)
+                {
+                    if (Marshal.PtrToStructure<Win32.MSLLHOOKSTRUCT>(lParam).dwExtraInfo != SyntheticExtraInfo)
+                        Volatile.Write(ref _lastHumanScrollAt, Environment.TickCount64);
+                }
                 else if (msg is Win32.WM_LBUTTONDOWN or Win32.WM_RBUTTONDOWN or Win32.WM_MBUTTONDOWN or Win32.WM_XBUTTONDOWN)
                 {
                     var info = Marshal.PtrToStructure<Win32.MSLLHOOKSTRUCT>(lParam);
@@ -732,6 +876,19 @@ public sealed class WindowsInputInjector : IInputInjector
         return Win32.CallNextHookEx(IntPtr.Zero, nCode, wParam, lParam);
     }
 
+    /// <summary>What these keys are for, under the lock. With Esc, Stop is whatever else is held down.</summary>
+    private ShortcutUse? PressedShortcutLocked(ushort vk, KeyModifiers held, bool isRightAltDown)
+    {
+        foreach (var (use, keys) in _shortcuts)
+        {
+            if (vk != keys.Vk || (use == ShortcutUse.Mute && !_isMuteKeyActive)) continue;
+            if (KeyCombo.AreHeld(keys.Modifiers, held, isRightAltDown)) return use;
+        }
+        return vk == Win32.VK_ESCAPE && _shortcuts.TryGetValue(ShortcutUse.Stop, out var stop) && stop.Vk == vk && (held & stop.Modifiers) == stop.Modifiers
+            ? ShortcutUse.Stop
+            : null;
+    }
+
     private IntPtr KeyboardHookCallback(int nCode, IntPtr wParam, IntPtr lParam)
     {
         bool swallow = false;
@@ -750,21 +907,24 @@ public sealed class WindowsInputInjector : IInputInjector
                     {
                         if (isDown) Volatile.Write(ref _lastHumanInputAt, Environment.TickCount64);
                         ushort vk = (ushort)info.vkCode;
-                        bool altDown = (info.flags & Win32.LLKHF_ALTDOWN) != 0 || Win32.IsKeyDown(Win32.VK_LMENU) || Win32.IsKeyDown(Win32.VK_RMENU);
+                        bool rightAltDown = Win32.IsKeyDown(Win32.VK_RMENU);
+                        bool altDown = (info.flags & Win32.LLKHF_ALTDOWN) != 0 || Win32.IsKeyDown(Win32.VK_LMENU) || rightAltDown;
                         bool ctrlDown = Win32.IsKeyDown(Win32.VK_LCONTROL) || Win32.IsKeyDown(Win32.VK_RCONTROL);
                         bool shiftDown = Win32.IsKeyDown(Win32.VK_LSHIFT) || Win32.IsKeyDown(Win32.VK_RSHIFT);
                         bool winDown = Win32.IsKeyDown(Win32.VK_LWIN) || Win32.IsKeyDown(Win32.VK_RWIN);
+                        var held = (ctrlDown ? KeyModifiers.Ctrl : 0) | (altDown ? KeyModifiers.Alt : 0) | (shiftDown ? KeyModifiers.Shift : 0) | (winDown ? KeyModifiers.Win : 0);
+                        if (TakeForChoosing(vk, isDown, held)) return (IntPtr)1;
 
                         // Push-to-Talk state transitions
                         int pttTransition = 0;
-                        CommandBarHotkey cmdHot;
-                        AbortHotkey abortHot;
                         bool triggerAbort = false;
+                        ShortcutUse? use = null;
 
                         lock (_stateLock)
                         {
-                            cmdHot = _commandBarHotkey;
-                            abortHot = _abortHotkey;
+                            if (isUp) _shortcutKey.Up(vk);
+                            else if (_shortcutKey.Repeats(vk, Environment.TickCount64)) swallow = true;
+                            else if ((use = PressedShortcutLocked(vk, held, rightAltDown)) is not null) _shortcutKey.Down(vk, Environment.TickCount64);
 
                             if (vk == Win32.VK_RCONTROL) _rightCtrlHeld = isDown;
                             if (vk == Win32.VK_RMENU) _rightAltHeld = isDown;
@@ -772,7 +932,7 @@ public sealed class WindowsInputInjector : IInputInjector
 
                             if (_pttTrigger != PushToTalkTrigger.Off)
                             {
-                                bool desired = _pttTrigger switch
+                                bool desired = _choosing is null && _pttTrigger switch
                                 {
                                     PushToTalkTrigger.RightAlt => _rightAltHeld && !_rightCtrlHeld && !winDown,
                                     PushToTalkTrigger.RightCtrlAlt => _rightCtrlHeld && _rightAltHeld,
@@ -791,31 +951,21 @@ public sealed class WindowsInputInjector : IInputInjector
                                 }
                             }
 
-                            if (isDown && vk == Win32.VK_ESCAPE)
+                            if (use == ShortcutUse.Stop)
                             {
-                                bool singleAbort = abortHot switch
-                                {
-                                    AbortHotkey.AltEsc => altDown,
-                                    AbortHotkey.CtrlEsc => ctrlDown,
-                                    AbortHotkey.DoubleEscOnly => false,
-                                    _ => false
-                                };
-                                if (singleAbort)
+                                triggerAbort = true;
+                                _lastEscapeTickMs = 0;
+                                swallow = true;
+                            }
+                            else if (isDown && vk == Win32.VK_ESCAPE && use is null && !swallow)
+                            {
+                                long now = Environment.TickCount64;
+                                long prev = _lastEscapeTickMs;
+                                _lastEscapeTickMs = now;
+                                if (prev > 0 && now - prev < 350)
                                 {
                                     triggerAbort = true;
                                     _lastEscapeTickMs = 0;
-                                    swallow = true;
-                                }
-                                else
-                                {
-                                    long now = Environment.TickCount64;
-                                    long prev = _lastEscapeTickMs;
-                                    _lastEscapeTickMs = now;
-                                    if (prev > 0 && now - prev < 350)
-                                    {
-                                        triggerAbort = true;
-                                        _lastEscapeTickMs = 0;
-                                    }
                                 }
                             }
                         }
@@ -831,21 +981,10 @@ public sealed class WindowsInputInjector : IInputInjector
                                 try { DoubleEscapeAbort?.Invoke(); } catch { }
                             }, null);
                         }
-                        else if (isDown)
+                        else if (use is { } pressed)
                         {
-                            bool cmdTriggered = cmdHot switch
-                            {
-                                CommandBarHotkey.AltSpace => vk == Win32.VK_SPACE && altDown && !ctrlDown && !shiftDown && !winDown,
-                                CommandBarHotkey.CtrlShiftSpace => vk == Win32.VK_SPACE && ctrlDown && shiftDown && !altDown && !winDown,
-                                CommandBarHotkey.CtrlSpace => vk == Win32.VK_SPACE && ctrlDown && !shiftDown && !altDown && !winDown,
-                                CommandBarHotkey.AltJ => vk == (ushort)'J' && altDown && !ctrlDown && !shiftDown && !winDown,
-                                _ => false
-                            };
-                            if (cmdTriggered)
-                            {
-                                swallow = true;
-                                DispatchEvent(ManualWakeHotkey);
-                            }
+                            swallow = true;
+                            DispatchEvent(() => ShortcutPressed?.Invoke(pressed));
                         }
                     }
                 }
@@ -1454,7 +1593,8 @@ public sealed class WindowsInputInjector : IInputInjector
     {
         lock (_stateLock)
         {
-            _lastSyntheticPoint = pt;
+            // Only while Benson acts. An older point would make the user's next move look like taking over.
+            _lastSyntheticPoint = _isAgentActing ? pt : null;
             _lastSyntheticTickMs = Environment.TickCount64;
         }
     }

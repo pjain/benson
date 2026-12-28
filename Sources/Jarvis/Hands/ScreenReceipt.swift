@@ -6,8 +6,9 @@ import Foundation
 enum ScreenReceipt {
     static let heading = "WHAT CHANGED ON SCREEN AFTER THOSE STEPS (seen by Benson): "
 
-    /// `flashed`: names and texts that were there at some moment in between and are not there now.
-    static func write(_ change: ScreenDifference, flashed: [String] = []) -> String {
+    /// `flashed`: names and texts that were there at some moment in between and are not there now. `title`: what the window was
+    /// called and is called now. That is told when it is all that has changed, as after saving in some editors.
+    static func write(_ change: ScreenDifference, flashed: [String] = [], title: (was: String, now: String) = ("", "")) -> String {
         // What a person would notice first: words on screen, then the buttons that came with them.
         let appeared = unique(change.newText + change.appeared.map(name)), gone = unique(change.gone.map(name) + change.goneText)
         var parts: [String] = []
@@ -20,6 +21,7 @@ enum ScreenReceipt {
         if !cells.isEmpty {
             parts.append("cells: " + cells.prefix(8).map { "\($0.key) is now \($0.value.isEmpty ? "empty" : "\"\(cut($0.value))\"")" }.joined(separator: ", ") + (cells.count > 8 ? " and \(cells.count - 8) more" : ""))
         }
+        if parts.isEmpty, title.was != title.now, hasWords(title.now) { parts.append("only the window's title: it was \"\(cut(title.was))\" and is \"\(cut(title.now))\" now") }
         return heading + (parts.isEmpty ? "nothing yet" : parts.joined(separator: "; "))
     }
 

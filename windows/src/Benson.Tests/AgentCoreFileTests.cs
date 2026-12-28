@@ -201,6 +201,21 @@ public sealed class AgentCoreFileTests
         Assert.That(FileTools.IsListable(@"C:\Users\alice\AppData\Local\SomeApp\cache.txt", @"C:\Users\alice"), Is.False);
     }
 
+    /// <summary>Commands may not read these either, see <see cref="Benson.Core.Security.SafetyGate"/>.</summary>
+    [TestCase("/home/alice/.local/share/Benson/conversation.json")]
+    [TestCase("/home/alice/.local/share/Benson/settings.json")]
+    [TestCase("/home/alice/.config/benson/settings.json")]
+    [TestCase("/home/alice/.local/share/keyrings/login.keyring")]
+    [TestCase("/home/alice/.local/share/kwalletd/kdewallet.kwl")]
+    [TestCase("/home/alice/.config/google-chrome/Default/History")]
+    [TestCase("/home/alice/.config/chromium/Default/Bookmarks")]
+    [TestCase("/home/alice/.mozilla/firefox/abc.default/places.sqlite")]
+    public void OnLinux_KeyringsBrowserProfilesAndBensonsOwnDataAreNotRead(string path)
+    {
+        Assert.That(FileTools.ReadBlockReason(path), Is.Not.Null);
+        Assert.That(FileTools.ReadBlockReason("/home/alice/.local/share/notes/list.txt"), Is.Null);
+    }
+
     [Test]
     public void ReadFileAsync_AndFindFilesAsync_HonorCancellationToken()
     {
@@ -249,6 +264,111 @@ public sealed class AgentCoreFileTests
         Assert.That(formatted, Does.Contain("FILES matching \"invoice\""));
         Assert.That(formatted, Does.Contain("invoice-2026.txt"));
         Assert.That(FileTools.FormatResults([], "nothing"), Is.EqualTo("No files found for \"nothing\"."));
+    }
+
+    [Test]
+    public void AFolderIsMadeAndAFileMoved_NeverOverAnotherOne()
+    {
+        string folder = Path.Combine(_tempDir, "sub", "folder"), from = Path.Combine(_tempDir, "a.txt"), to = Path.Combine(folder, "b.txt");
+        var made = FileTools.CreateFolder(folder, _tempDir);
+        Assert.That(made.Ok, Is.True, made.Text);
+        Assert.That(Directory.Exists(folder), Is.True);
+        Assert.That(FileTools.CreateFolder("~/sub/folder", _tempDir).Text, Does.StartWith("Folder already exists at "));
+
+        File.WriteAllText(from, "hello");
+        var moved = FileTools.MoveFile(from, to, _tempDir);
+        Assert.That(moved.Ok, Is.True, moved.Text);
+        Assert.That((File.Exists(from), File.ReadAllText(to)), Is.EqualTo((false, "hello")));
+
+        File.WriteAllText(from, "other");
+        var over = FileTools.MoveFile(from, to, _tempDir);
+        Assert.That(over.Ok, Is.False);
+        Assert.That(over.Text, Does.Contain("overwrite"));
+        Assert.That(File.ReadAllText(to), Is.EqualTo("hello"));
+        Assert.That(FileTools.CreateFolder(to, _tempDir).Ok, Is.False, "there is a file of that name");
+        // Into a folder it keeps its name.
+        Assert.That(FileTools.MoveFile(from, folder, _tempDir).Ok, Is.True);
+        Assert.That(File.Exists(Path.Combine(folder, "a.txt")), Is.True);
+        Assert.That(FileTools.MoveFile(Path.Combine(_tempDir, "none.txt"), folder, _tempDir).Text, Does.StartWith("Source does not exist"));
+        Assert.That(FileTools.MoveFile("a.txt", "b.txt", _tempDir).Ok, Is.False);
+    }
+
+    [TestCase("/home/alice/Documents/Trips", true)]
+    [TestCase("/media/stick/Trips", true)]
+    [TestCase("C:/Users/alice/Documents/Trips", true)]
+    [TestCase("D:\\Trips", true)]
+    [TestCase("/home/alice", false)]
+    [TestCase("/", false)]
+    [TestCase("D:\\", false)]
+    [TestCase("/home/alice/.config/autostart/x.desktop", false)]
+    [TestCase("/home/alice/.bashrc", false)]
+    [TestCase("/home/alice/.ssh/id_rsa", false)]
+    [TestCase("/etc/hosts", false)]
+    [TestCase("/usr/bin/x", false)]
+    [TestCase("C:\\Windows\\System32\\x", false)]
+    [TestCase("C:\\Program Files\\App\\x", false)]
+    [TestCase("C:\\ProgramData\\x", false)]
+    [TestCase("", false)]
+    [TestCase(null, false)]
+    public void OnlyTheUsersOwnFoldersAreChanged(string? path, bool may) =>
+        Assert.That(FileTools.WriteBlockReason(path, "/home/alice") is null, Is.EqualTo(may), path);
+
+    [Test]
+    public void WhatStartsWithWindowsIsNotChanged() =>
+        Assert.That(FileTools.WriteBlockReason(@"C:\Users\alice\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup\x.lnk", @"C:\Users\alice"), Is.Not.Null);
+
+    [Test]
+    public async Task AScreenshotNeverGoesOverAnotherFile()
+    {
+        Task<byte[]?> Camera() => Task.FromResult<byte[]?>([1]);
+        var at = new DateTime(2026, 5, 4, 13, 2, 9);
+        foreach (string? name in new[] { "My page", "My page.png", "../../etc/x", null })
+            Assert.That((await FileTools.SaveScreenshotAsync(name, _tempDir, at, Camera)).Ok, Is.True, name);
+        Assert.That(Directory.GetFiles(_tempDir).Select(Path.GetFileName).Order(StringComparer.Ordinal),
+            Is.EqualTo(new[] { "My page 2.png", "My page.png", "Screenshot 2026-05-04 at 13.02.09.png", "etc x.png" }));
+        Assert.That(FileTools.ScreenshotPath("a:b|c", _tempDir, at), Does.EndWith("a b c.png"));
+
+        Assert.That((await FileTools.SaveScreenshotAsync(null, _tempDir, at, () => Task.FromResult<byte[]?>(null))).Ok, Is.False);
+        Assert.That((await FileTools.SaveScreenshotAsync(null, Path.Combine(_tempDir, "nowhere"), at, Camera)).Ok, Is.False);
+    }
+
+    [Test]
+    public void SafetyGate_RulesForMakingAndMovingFiles()
+    {
+        static SafetyRisk? Risk(string op, string path, string? to = null, bool webTainted = false) =>
+            SafetyGate.EvaluateRisk(new ActionStep { Op = op, Path = path, Destination = to }, webTainted: webTainted);
+
+        // Never over another file, so it can be moved back. The trash is for deleting.
+        Assert.That(Risk("move_file", "/data/photos/a.txt", "/data/trips/a.txt"), Is.Null);
+        Assert.That(Risk("move_file", "/data/a.txt", "/data/b.txt", webTainted: true), Is.Null);
+        var move = Risk("move_file", "/data/photos/a.txt", "/data/.Trash-1000/files/a.txt");
+        Assert.That((move?.HardBlocked, move?.Summary, move?.Preview), Is.EqualTo(((bool?)false, "Move a.txt", "/data/photos/a.txt -> /data/.Trash-1000/files/a.txt")));
+        Assert.That(SafetyGate.ShouldAsk(Risk("move_file", "/data/a.txt", "/data/$Recycle.Bin/a.txt", webTainted: true)!, confirmationsEnabled: false), Is.True);
+        Assert.That(Risk("create_folder", "/data/trips"), Is.Null);
+        Assert.That(Risk("create_folder", "/data/trips", webTainted: true), Is.Null);
+        Assert.That(Risk("show_in_folder", "/data/trips", webTainted: true), Is.Null);
+        Assert.That(SafetyGate.EvaluateRisk(new ActionStep { Op = "save_screenshot" }, webTainted: true), Is.Null);
+
+        Assert.That(Risk("move_file", "/home/alice/.ssh/id_rsa", "/data/stolen")?.HardBlocked, Is.True);
+        Assert.That(Risk("move_file", "/data/a.txt", "/home/alice/.ssh/authorized_keys")?.HardBlocked, Is.True);
+        Assert.That(Risk("move_file", "/data/a.txt")?.HardBlocked, Is.True);
+        Assert.That(Risk("create_folder", "Trips")?.HardBlocked, Is.True);
+        Assert.That(Risk("create_folder", "/etc/x")?.HardBlocked, Is.True);
+        Assert.That(Risk("show_in_folder", "/home/alice/.ssh/id_rsa")?.HardBlocked, Is.True);
+    }
+
+    [TestCase("what does my lease say about pets", false)]
+    [TestCase("summarize the PDF", false)]
+    [TestCase("read lease 2027", false)]
+    [TestCase("summarize this page", true)]
+    [TestCase("", true)]
+    public void AFileTheUserSpokeOfIsSimplyRead(string said, bool asks)
+    {
+        foreach (string path in new[] { @"C:\Users\alice\Documents\Lease 2027.pdf", "/home/alice/Documents/Lease 2027.pdf" })
+        {
+            var risk = SafetyGate.EvaluateRisk(new ActionStep { Op = "read_file", Path = path }, webTainted: true, outbound: new SafetyOutboundContext(UserCommand: said));
+            Assert.That(risk is not null, Is.EqualTo(asks), path);
+        }
     }
 
     [Test]

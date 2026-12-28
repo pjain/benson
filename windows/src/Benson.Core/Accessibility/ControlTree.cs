@@ -146,7 +146,7 @@ public static partial class ControlTree
             }
 
             if (n != root) List(n, at, isSecret);
-            if (n.Type == UiaType.Slider) return;
+            if (n.Type == UiaType.Slider || IsDate(n)) return;
             if (n.IsEntry) at = at with { Entry = n, InSecretRow = isSecretRow || at.InSecretRow };
             var opened = OpenedFrom(n);
             if (n.Type == UiaType.ComboBox && at.Page is not null && opened.Count > 0)
@@ -206,7 +206,7 @@ public static partial class ControlTree
             var (role, use) = RoleOf(n, at);
             if (use == Use.None || n.Box is not { } box || !IsLargeEnough(box)) return;
             // Of such a row only the name is told, and what can be pressed in it.
-            if (at.InSecretRow && (use == Use.Words || role is "Edit" or "ComboBox" or "Spinner" or "Document")) return;
+            if (at.InSecretRow && (use == Use.Words || role is "Edit" or "ComboBox" or "Spinner" or "Document" or DateField.Role)) return;
             string title = OwnName(n, role);
             if (use == Use.Words)
             {
@@ -217,8 +217,8 @@ public static partial class ControlTree
             // A row that can be renamed holds its name once more as a field.
             if (role == "Edit" && at.Entry is { } row && !n.HasFocus && Clean(n.Value ?? string.Empty) is { Length: > 0 } same && Clean(row.Name) == same) return;
             if (title.Length == 0) title = NameFor(n, role);
-            if (title.Length == 0 && role is not ("Edit" or "ComboBox" or "Document" or "CheckBox" or "RadioButton" or "Switch")) return;
-            if (!isSecret && role is "Edit" or "ComboBox" or "Spinner" && SensitiveFields.Suggests(title))
+            if (title.Length == 0 && role is not ("Edit" or "ComboBox" or "Document" or "CheckBox" or "RadioButton" or "Switch" or DateField.Role)) return;
+            if (!isSecret && role is "Edit" or "ComboBox" or "Spinner" or DateField.Role && SensitiveFields.Suggests(title))
             {
                 isSecret = true;
                 Secure.Add(box);
@@ -226,7 +226,7 @@ public static partial class ControlTree
             if (at.InTitleBar) InTitleBar.Add(n);
             All.Add(new Found(n, role, use, isSecret ? SensitiveFields.Title : title, isSecret ? null : ValueOf(n, role), isSecret, at.In, box)
             {
-                IsExpanded = role is "Edit" or "Spinner" ? null : n.IsExpanded
+                IsExpanded = role is "Edit" or "Spinner" or DateField.Role ? null : n.IsExpanded
             });
             for (var open = at.In; open is not null; open = open.Around) open.HasControls = true;
         }
@@ -319,7 +319,7 @@ public static partial class ControlTree
     private static AXNodeSnapshot Snapshot(Found f, int id, bool inPopup, bool isCovered) => new(
         id, f.Role, Safe(f.Title, LongestTitle), f.Value is { } v ? Safe(v, LongestValue) : null,
         (int)Math.Round(f.Box.X), (int)Math.Round(f.Box.Y), (int)Math.Round(f.Box.Width), (int)Math.Round(f.Box.Height),
-        f.Node.HasFocus, f.Node.IsEnabled, f.Role is "CheckBox" or "Button" ? null : f.Node.IsSelected, f.IsExpanded)
+        f.Node.HasFocus || (f.Role == DateField.Role && f.Node.All().Any(n => n.HasFocus)), f.Node.IsEnabled, f.Role is "CheckBox" or "Button" ? null : f.Node.IsSelected, f.IsExpanded)
     {
         Key = f.Node.Key, InPopup = inPopup, IsCovered = isCovered, NeedsEnter = f.Role == "Edit" && IsInToolBarList(f.Node)
     };
@@ -341,7 +341,7 @@ public static partial class ControlTree
             found[i] = found[i] with { Title = isSecret ? SensitiveFields.Title : label, Value = isSecret ? null : found[i].Value, IsSecret = isSecret };
         }
 
-        static bool IsNameless(Found f) => f is { Title.Length: 0, Role: "Edit" or "ComboBox" or "Spinner" or "Slider" };
+        static bool IsNameless(Found f) => f is { Title.Length: 0, Role: "Edit" or "ComboBox" or "Spinner" or "Slider" or DateField.Role };
     }
 
     /// <summary>A control read again on its own. What only its place in the window tells stays as it was. Null when it is not on screen any more.</summary>
@@ -356,27 +356,44 @@ public static partial class ControlTree
             // A row's value is what is in it, and that takes a full reading.
             Value = isSecret ? null : n.IsEntry && n.IsOn is null ? before.Value : ValueOf(n, before.Role) is { } value ? Safe(value, LongestValue) : null,
             X = (int)Math.Round(box.X), Y = (int)Math.Round(box.Y), W = (int)Math.Round(box.Width), H = (int)Math.Round(box.Height),
-            IsFocused = n.HasFocus,
+            IsFocused = n.HasFocus || (before.Role == DateField.Role && n.All().Any(c => c.HasFocus)),
             IsEnabled = n.IsEnabled,
             IsSelected = before.Role is "CheckBox" or "Button" ? null : n.IsSelected,
-            IsExpanded = before.Role is "Edit" or "Spinner" || before is { Role: "SplitButton", IsExpanded: null } ? null : n.IsExpanded
+            IsExpanded = before.Role is "Edit" or "Spinner" or DateField.Role || before is { Role: "SplitButton", IsExpanded: null } ? null : n.IsExpanded
         };
     }
 
-    /// <summary>The controls of a page that are below what can be seen of it, from top to bottom.</summary>
-    public static List<(AXNodeSnapshot Snapshot, ControlNode Node)> Below(IEnumerable<ControlNode> hidden, double bottom, int atMost)
+    /// <summary>The controls of a page that are outside what can be seen of it: those below from top to bottom, then those above, the nearest first.</summary>
+    public static List<(AXNodeSnapshot Snapshot, ControlNode Node)> OutsideView(IReadOnlyCollection<ControlNode> hidden, RectD view, int atMostBelow, int atMostAbove)
     {
-        var below = new List<(AXNodeSnapshot, ControlNode)>();
-        foreach (var n in hidden.Where(n => IsLargeEnough(n.Box) && n.Box!.Value.Y >= bottom - 6 && !n.IsPassword).OrderBy(n => n.Box!.Value.Y).ThenBy(n => n.Box!.Value.X))
+        var found = new List<(AXNodeSnapshot, ControlNode)>();
+        var named = hidden.Where(n => IsLargeEnough(n.Box) && !n.IsPassword).ToList();
+        Add(named.Where(n => IsBelow(n.Box!.Value, view)).OrderBy(n => n.Box!.Value.Y).ThenBy(n => n.Box!.Value.X), atMostBelow, isAbove: false);
+        Add(named.Where(n => IsAbove(n.Box!.Value, view)).OrderByDescending(n => n.Box!.Value.Bottom).ThenBy(n => n.Box!.Value.X), atMostAbove, isAbove: true);
+        return found;
+
+        void Add(IEnumerable<ControlNode> controls, int atMost, bool isAbove)
         {
-            var (role, use) = RoleOf(n, new Place(null, n, null, false));
-            string title = Clean(n.Name, n.Type == UiaType.MenuItem);
-            if (use != Use.Control || title.Length == 0 || SensitiveFields.Hides(role, n.Name, n.AutomationId, n.HelpText)) continue;
-            below.Add((Snapshot(new Found(n, role, use, title, ValueOf(n, role), false, null, n.Box!.Value), below.Count + 1, false, false), n));
-            if (below.Count >= atMost) break;
+            int left = atMost;
+            foreach (var n in controls)
+            {
+                if (left == 0) return;
+                var (role, use) = RoleOf(n, new Place(null, n, null, false));
+                string title = Clean(n.Name, n.Type == UiaType.MenuItem);
+                if (use != Use.Control || title.Length == 0 || SensitiveFields.Hides(role, n.Name, n.AutomationId, n.HelpText)) continue;
+                found.Add((Snapshot(new Found(n, role, use, title, ValueOf(n, role), false, null, n.Box!.Value), found.Count + 1, false, false) with { IsAbove = isAbove }, n));
+                left--;
+            }
         }
-        return below;
     }
+
+    /// <summary>Nothing can be done with a control of which no more than this many points show.</summary>
+    private const int Edge = 6;
+
+    public static bool IsBelow(RectD box, RectD view) => box.Y >= view.Bottom - Edge;
+
+    /// <summary>Links that only a screen reader finds are often kept far to the left, and no scrolling brings those into view.</summary>
+    public static bool IsAbove(RectD box, RectD view) => box.Bottom <= view.Y + Edge && box.Right > view.X && box.X < view.Right;
 
     // ---------------- what is told to nobody ----------------
 
@@ -430,6 +447,7 @@ public static partial class ControlTree
 
     private static (string Role, Use Use) RoleOf(ControlNode n, Place at)
     {
+        if (IsDate(n)) return (DateField.Role, Use.Control);
         bool canBeWritten = n.IsReadOnly == false && n.Value is not null;
         switch (n.Type)
         {
@@ -478,6 +496,7 @@ public static partial class ControlTree
     private static string? ValueOf(ControlNode n, string role)
     {
         if (role == "RadioButton") return (n.IsOn ?? n.IsSelected) is { } chosen ? chosen ? "on" : "off" : null;
+        if (role == DateField.Role) return DateOf(n) is { } date ? DateField.Shown(date) : null;
         if (role != "Edit" && n.IsOn is { } on) return on ? "on" : "off";
         string? says = role switch
         {
@@ -535,7 +554,7 @@ public static partial class ControlTree
         if (Clean(FirstLine(n.HelpText)) is { Length: > 0 } help) return help;
         if (n.Parent is { Type: UiaType.ComboBox or UiaType.Spinner } whole && Clean(whole.Name) is { Length: > 0 } name && name != Clean(n.Value ?? string.Empty)) return name;
         if (n.Parent is { Type: UiaType.ComboBox or UiaType.Spinner } part && NameFor(part, "ComboBox") is { Length: > 0 } around) return around;
-        bool isField = role is "Edit" or "ComboBox" or "Spinner" or "Slider" or "Document";
+        bool isField = role is "Edit" or "ComboBox" or "Spinner" or "Slider" or "Document" or DateField.Role;
         if (!isField && n.All().Skip(1).Where(c => c.Type is UiaType.Text or UiaType.Image).Select(c => Clean(c.Name)).FirstOrDefault(t => t.Length > 0) is { } inside) return inside;
         if (isField && LabelOf(n) is { Length: > 0 } label) return label;
         return MakersName().IsMatch(n.AutomationId) ? n.AutomationId : string.Empty;

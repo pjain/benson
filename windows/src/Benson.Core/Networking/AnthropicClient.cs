@@ -610,7 +610,7 @@ public sealed class AnthropicClient : IJarvisLLMClient
             {
                 ["name"] = JarvisPrompts.ExecuteBatchToolName,
                 ["description"] = JarvisPrompts.ExecuteBatchToolDescription,
-                ["input_schema"] = JarvisPrompts.GetExecuteBatchSchemaNode()
+                ["input_schema"] = JarvisPrompts.GetExecuteBatchSchemaNode(payload.SwitchedOff)
             }
         };
         if (offerServerSearch)
@@ -1112,7 +1112,7 @@ public sealed class AnthropicClient : IJarvisLLMClient
             totalSearches);
     }
 
-    private static HttpRequestMessage CreateRequest(
+    internal static HttpRequestMessage CreateRequest(
         string apiKey,
         HttpContent body,
         string? customBaseUrl,
@@ -1188,7 +1188,7 @@ public sealed class AnthropicClient : IJarvisLLMClient
         };
     }
 
-    private static LLMTokenUsage? ParseUsage(JsonElement root, string modelId, int serverWebSearches, Uri? endpointUri)
+    internal static LLMTokenUsage? ParseUsage(JsonElement root, string modelId, int serverWebSearches, Uri? endpointUri)
     {
         if (!root.TryGetProperty("usage", out var u) || u.ValueKind != JsonValueKind.Object)
             return null;

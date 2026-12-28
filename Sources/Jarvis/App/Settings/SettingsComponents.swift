@@ -11,6 +11,8 @@ extension SettingsPage {
         case .general: return Color(nsColor: .systemGray)
         case .voice: return Color(nsColor: .systemPink)
         case .skills: return Color(nsColor: .systemPurple)
+        case .miniApps: return Color(nsColor: .systemBrown)
+        case .schedule: return Color(nsColor: .systemRed)
         case .modelAndKeys: return Color(nsColor: .systemIndigo)
         case .permissions: return Color(nsColor: .systemBlue)
         case .privacy: return Color(nsColor: .systemTeal)

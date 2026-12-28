@@ -186,7 +186,6 @@ final class AppUpdaterTests: XCTestCase {
         XCTAssertEqual(UpdateText.statusTitle(.idle, automatic: true, updatedTo: "0.6.0"), "Updated to Benson 0.6.0")
         XCTAssertEqual(UpdateText.statusTitle(.idle, automatic: true), "Update check")
         XCTAssertTrue(UpdateText.statusDetail(.ready(version: "1"), automatic: true, current: "0.5.9").hasPrefix("You have 0.5.9. "))
-        XCTAssertTrue(UpdateText.statusDetail(.ready(version: "1"), automatic: true, hasReminders: true).contains("reminders"))
         XCTAssertTrue(UpdateText.statusDetail(.refused, automatic: true).contains("signature"))
         XCTAssertTrue(UpdateText.statusDetail(.manual, automatic: true).contains("cannot update itself"))
         XCTAssertTrue(UpdateText.statusDetail(.idle, automatic: false).contains("installs nothing"))

@@ -104,6 +104,10 @@ public struct ScreenDifference: Sendable, Equatable {
 
     var bringsAnything: Bool { !(appeared.isEmpty && newText.isEmpty) }
 
+    var withoutGone: ScreenDifference {
+        ScreenDifference(appeared: appeared, gone: [], newText: newText, goneText: [], updated: updated, cells: cells.filter { !$0.value.isEmpty })
+    }
+
     /// Without what stands where it stood and says the same with another sign.
     var withoutOtherSigns: ScreenDifference {
         func isIt(_ a: ScreenDigest.Item, _ b: ScreenDigest.Item) -> Bool { OwnMovement.sameSpot(a, b) && ScreenChange.saysTheSame(a.title, b.title) }

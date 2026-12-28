@@ -29,6 +29,27 @@ final class TerminalAndFollowUpTests: XCTestCase {
         XCTAssertEqual(TerminalInputPolicy.foregroundProgram(windowTitle: ""), .unknown)
     }
 
+    /// Two agents can be at work in two tabs, so the question says which one the text goes to.
+    func testTheQuestionNamesTheFolderOfTheAgent() {
+        let title = "website \u{2014} \u{2733} Fix the menu \u{2014} claude \u{2014} 90\u{00D7}41"
+        XCTAssertEqual(TerminalInputPolicy.folder(windowTitle: title), "website")
+        XCTAssertEqual(TerminalInputPolicy.foregroundProgram(windowTitle: title).sending(in: "Terminal", folder: "website"), "Send to Claude in website")
+        XCTAssertEqual(TerminalInputPolicy.Program.assistant("claude").sending(in: "Terminal"), "Send to Claude")
+        XCTAssertEqual(TerminalInputPolicy.Program.shell.sending(in: "Terminal", folder: "website"), "Run Terminal input")
+        for other in ["", "claude", "1. claude (node)", "website \u{2014} claude"] { XCTAssertNil(TerminalInputPolicy.folder(windowTitle: other), other) }
+    }
+
+    /// A tab shows the whole folder and no size, and the sign of an agent at work turns all the time.
+    func testATabIsFoundByTheTitleOfItsWindow() {
+        let tabs = ["~/Work/website \u{2014} \u{25D0} Fix the menu \u{2014} caffeinate \u{25C2} claude", "~/Work/garden \u{2014} -zsh", "~/Work/website \u{2014} -zsh"]
+        XCTAssertEqual(OpenWindows.index(of: "website \u{2014} \u{2733} Fix the menu \u{2014} claude \u{2014} 90\u{00D7}41", among: tabs), 0)
+        XCTAssertEqual(OpenWindows.index(of: "garden \u{2014} -zsh \u{2014} 80\u{00D7}24", among: tabs), 1)
+        XCTAssertEqual(OpenWindows.index(of: "website \u{2014} -zsh \u{2014} 80\u{00D7}24", among: tabs), 2, "the one with the fewest other words")
+        XCTAssertNil(OpenWindows.index(of: "kitchen \u{2014} -zsh", among: tabs))
+        XCTAssertNil(OpenWindows.index(of: "80\u{00D7}24", among: tabs))
+        XCTAssertNil(OpenWindows.index(of: "", among: tabs))
+    }
+
     func testQuestionTypedIntoGeminiCLIIsNotAShellCommand() {
         let question = "How long is it going to take to finish this if you had to guess?"
         XCTAssertNil(SafetyGate.evaluateRisk(
@@ -99,7 +120,7 @@ final class TerminalAndFollowUpTests: XCTestCase {
             }
         }
         XCTAssertEqual(card(context)?.title, ConfirmCopy.messageQuestion)
-        XCTAssertEqual(card(context)?.message, "Claude")
+        XCTAssertEqual(card(context)?.message, "Claude in notes")
         XCTAssertEqual(card(context)?.detail, "The build failed again")
         context.windowTitle = shell
         context.recentTypedText = "rm -rf old"

@@ -35,6 +35,22 @@ final class BorrowedPointerTests: XCTestCase {
         XCTAssertNil(pointer.giveBack(now: user))
     }
 
+    /// A menu that is only there while the pointer is over it. Nobody may take the pointer away before the next step.
+    func testItStaysOverWhatTheClickBroughtUp() {
+        var pointer = BorrowedPointer()
+        pointer.take(now: user)
+        let number = pointer.leave(at: button)
+        pointer.keep()
+        XCTAssertNil(pointer.giveBack(number, now: button), "the later moment does not take it either")
+        XCTAssertEqual(pointer.giveBack(now: button), user, "the task is over, or a step brought up nothing more")
+
+        pointer.take(now: user)
+        _ = pointer.leave(at: button)
+        pointer.keep()
+        pointer.take(now: button)
+        XCTAssertEqual(pointer.giveBack(pointer.leave(at: other), now: other), user, "the next click takes it home")
+    }
+
     func testItStaysWhenTheUserHasMovedIt() {
         var pointer = BorrowedPointer()
         pointer.take(now: user)

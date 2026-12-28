@@ -6,14 +6,25 @@
     python3 scripts/update_rehearsal.py mac         the Mac updater (Sparkle), in a signed app bundle
 
 It also offers updates that must be refused: tampered, signed with another key, unsigned, older, and ones that do not
-start. Everything is built and run in build/update-rehearsal inside the repository. The test copies hold only the
-updater (no microphone, hotkeys or windows), use their own bundle ID and data folder, and are closed at the end, so an
-installed Benson is never touched.
+start. Everything is built and run in one folder (see `work_folder`). The test copies hold only the updater (no
+microphone, hotkeys or windows), use their own bundle ID and data folder, and are closed at the end, so an installed
+Benson is never touched.
 """
-import base64, hashlib, http.server, json, os, pathlib, platform, shutil, signal, stat, subprocess, sys, tarfile, threading, time, zipfile
+import base64, hashlib, http.server, json, os, pathlib, platform, shutil, signal, stat, subprocess, sys, tarfile, tempfile, threading, time, zipfile
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
-ROOT = REPO / "build" / "update-rehearsal"
+
+
+def work_folder():
+    """build/update-rehearsal. On a Mac, an app that starts by itself has to ask before it may touch the Desktop, Documents
+    or Downloads, and the test copies would wait for the answer: a repository in one of them gets a temporary folder."""
+    asks = [pathlib.Path.home() / name for name in ("Desktop", "Documents", "Downloads")]
+    if sys.platform == "darwin" and any(folder in REPO.parents for folder in asks):
+        return pathlib.Path(tempfile.gettempdir()).resolve() / "benson-update-rehearsal"
+    return REPO / "build" / "update-rehearsal"
+
+
+ROOT = work_folder()
 WINDOWS = os.name == "nt"
 MAC_TEST_ID = "com.kenveroworks.benson.updatetest"
 if sys.platform == "darwin":
@@ -118,6 +129,9 @@ class Copy:
         except AssertionError:
             for pid in self.running():
                 os.kill(pid, signal.SIGTERM)
+        if sys.platform == "darwin" and self.app.suffix == ".app":
+            # Sparkle's helpers, when an update got stuck.
+            subprocess.run(["/usr/bin/pkill", "-f", f"^{self.app}/Contents/"], capture_output=True)
 
 
 def is_running(pid):
@@ -375,6 +389,47 @@ def rehearse_dotnet():
         assert run(c.program, "--update-self-check").strip() == "1.0.0"
         passed("turning the switch off throws a waiting update away")
 
+        print("Update now, with the switch off:")
+        c = copy("now")
+        c.ask("no")
+        c.ask("busy")
+        lab.feed.requests.clear()
+        c.start()
+        c.wait_for("] started")
+        time.sleep(4)
+        assert not lab.feed.requests, lab.feed.requests
+        c.ask("now")
+        c.wait_for("card Updating")
+        c.wait_for("status Ready 1.0.1")
+        time.sleep(4)
+        assert "1.0.1 [" not in c.log, c.log
+        passed("downloaded only after the button was pressed, and not installed in the middle of a task")
+        lab.feed.requests.clear()
+        c.stop_asking("busy")
+        c.wait_for("now running 1.0.1")
+        time.sleep(6)
+        assert not lab.feed.requests and c.running(), lab.feed.requests
+        passed("1.0.1 came back at once, and looks for nothing by itself")
+        c.quit()
+
+        for name, offer, card in [
+            ("now-tampered", lambda: lab.offer(good, "1.0.1", sent=flipped(data, len(data) // 2)), "Refused"),
+            ("now-nothing", lambda: lab.offer(lab.archive(old, "1.0.0"), "1.0.0"), "ByHand"),
+        ]:
+            c = copy(name)
+            before = contents(c.app)
+            c.ask("no")
+            offer()
+            c.start()
+            c.wait_for("] started")
+            c.ask("now")
+            c.wait_for(f"card {card}")
+            c.quit()
+            time.sleep(2)
+            assert contents(c.app) == before and "1.0.1 [" not in c.log, c.log
+            passed(f"{name}: nothing was installed, and the card says so")
+        lab.offer(good, "1.0.1")
+
         if not WINDOWS:
             c = copy("read-only")
             c.app.chmod(0o555)
@@ -440,7 +495,7 @@ class MacLab:
         print(f"  building {version}", flush=True)
         log = run("/bin/zsh", REPO / "scripts/build_app.sh", version, cwd=REPO, env={
             **os.environ, "BENSON_UPDATE_REHEARSAL_DIR": str(ROOT), "BENSON_UPDATE_REHEARSAL_FEED": f"{self.feed.url}/appcast.xml",
-            "BENSON_SKIP_LLAMA_SERVER": "1", "BENSON_SIGN_IDENTITY": os.environ.get("BENSON_SIGN_IDENTITY", "-")})
+            "BENSON_SIGN_IDENTITY": os.environ.get("BENSON_SIGN_IDENTITY", "-")})
         (ROOT / f"build-{version}.log").write_text(log)
         folder = ROOT / "published" / version
         folder.mkdir(parents=True)
@@ -459,8 +514,10 @@ class MacLab:
         key = ROOT / "feed-key.txt"
         key.write_text(self.feeds("public-key", secret))
         folder = ROOT / "archives" / version
+        notes = ROOT / "whats-new.json"
+        notes.write_text(json.dumps({"version": version, "important": "", "mac": ["A"], "windows": ["B"], "linux": ["C"]}))
         self.feeds("make", secret, "--version", version, "--archives", folder, "--download-url", self.feed.url, "--out", ROOT / "feeds",
-                   "--public-key-file", key, "--bundle-id", MAC_TEST_ID,
+                   "--public-key-file", key, "--bundle-id", MAC_TEST_ID, "--notes", notes,
                    # The script itself refuses to sign for an app that has another key. Here the app has to notice.
                    *(["--dry-run"] if secret != self.secret else []))
         name = f"Benson-v{version}-macos-arm64.zip"
@@ -623,6 +680,48 @@ def rehearse_mac():
         c.quit()
         wait(lambda: version_of(c) == "1.0.1", c)
         passed("turning it on again brings the update back")
+
+        print("Update now, with the switch off:")
+        c = copy("now")
+        c.ask("no")
+        c.ask("busy")
+        c.ask("working")
+        lab.offer("1.0.1")
+        lab.feed.requests.clear()
+        c.start()
+        c.wait_for("] started")
+        time.sleep(4)
+        assert not lab.feed.requests, lab.feed.requests
+        c.ask("now")
+        c.wait_for("update now: true")
+        c.wait_for('status ready(version: "1.0.1")')
+        time.sleep(4)
+        assert version_of(c) == "1.0.0", c.log
+        passed("downloaded only after the button was pressed, and not installed in the middle of a task")
+        lab.feed.requests.clear()
+        c.stop_asking("working")
+        c.wait_for("1.0.1 [")
+        assert version_of(c) == "1.0.1"
+        time.sleep(6)
+        assert not lab.feed.requests and c.running(), lab.feed.requests
+        passed("1.0.1 came back at once, although Benson was open, and looks for nothing by itself")
+        c.quit()
+
+        for name, offer, refused in [
+            ("now-tampered", lambda: lab.offer("1.0.1", archive=flipped(good, len(good) // 2)), "true"),
+            ("now-nothing", lambda: lab.offer("1.0.0"), "false"),
+        ]:
+            c = copy(name)
+            c.ask("no")
+            offer()
+            c.start()
+            c.wait_for("] started")
+            c.ask("now")
+            c.wait_for(f"update now failed, refused: {refused}")
+            c.quit()
+            time.sleep(2)
+            assert version_of(c) == "1.0.0" and not c.running(), c.log
+            passed(f"{name}: nothing was installed, and the app heard about it")
     finally:
         for c in copies:
             c.close()
@@ -637,6 +736,8 @@ def main():
         shutil.rmtree(ROOT, onerror=lambda f, p, _: (os.chmod(p, stat.S_IRWXU), f(p)))
     ROOT.mkdir(parents=True)
     modes[sys.argv[1]]()
+    if REPO not in ROOT.parents:
+        shutil.rmtree(ROOT, ignore_errors=True)
     print("All of it worked.")
 
 

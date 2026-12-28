@@ -2,7 +2,9 @@ import Foundation
 
 public enum OpenRouterCatalog {
     public static let baseURL = "https://openrouter.ai/api/v1"
-    public static let defaultModel = "anthropic/claude-haiku-5.5"
+    /// For everybody who sets up OpenRouter: the fastest, and only at services that keep nothing.
+    public static let defaultModel = deepSeekFlashDecModel
+    public static let haikuModel = "anthropic/claude-haiku-5.5"
     public static let appTitle = "Benson"
     public static let appReferer = "https://github.com/kenveroworks/benson"
     private static let cacheURL = URL.cachesDirectory.appending(path: "Benson/openrouter-models-v1.json")
@@ -28,14 +30,18 @@ public enum OpenRouterCatalog {
     }
 
     public static let quickPicks: [QuickPick] = [
-        QuickPick(id: defaultModel, title: "Claude Haiku 5.5 (cheapest)"),
         QuickPick(
             id: deepSeekFlashDecModel,
-            title: "DeepSeek V4.1 Flash (fastest)",
+            title: "DeepSeek V4.1 Flash (recommended)",
             prefersFastestProvider: true,
             fastestPrice: Pricing(promptPerToken: 0.375e-6, completionPerToken: 1.50e-6)
-        )
+        ),
+        QuickPick(id: haikuModel, title: "Claude Haiku 5.5 (cheapest)")
     ]
+
+    /// The model at the start. Haiku was the default until 1.1.1, and whoever worked with it without ever choosing keeps it:
+    /// another model costs something else and sends what they say somewhere else.
+    static func startingModel(saved: String?, workedWithOpenRouter: Bool) -> String { saved ?? (workedWithOpenRouter ? haikuModel : defaultModel) }
 
     public static func usesAnthropicMessagesAPI(modelID: String) -> Bool {
         modelID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().hasPrefix("anthropic/")

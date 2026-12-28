@@ -2,6 +2,8 @@ using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Layout;
 using Avalonia.Media;
+using Avalonia.Threading;
+using Benson.Core.Models;
 using Benson.Linux.Platform.X11;
 
 namespace Benson.Linux.UI;
@@ -22,6 +24,7 @@ internal static class UiKit
     public static readonly IBrush ErrorText = Hex("#FFFFB4B7");
     public static readonly IBrush ErrorBorder = Hex("#66FF5A5F");
     public static readonly IBrush AmberBorder = Hex("#66FFB340");
+    public static readonly IBrush NotedBorder = Hex("#D94DDB8A");
     public static readonly IBrush PanelBg = Hex("#FF16171B");
     public static readonly IBrush CardBg = Hex("#FF1E2026");
     public static readonly IBrush FieldBg = Hex("#FF262931");
@@ -155,6 +158,25 @@ internal static unsafe class WindowHints
         }
     }
 
+    /// <summary>
+    /// Shows the window on every virtual desktop. The window manager forgets it each time the window is hidden, so it is
+    /// told each time the window opens, and once more when it is sure to have taken note of the window.
+    /// </summary>
+    public static void KeepOnEveryDesktop(Window w)
+    {
+        w.Opened += (_, _) =>
+        {
+            Tell();
+            DispatcherTimer.RunOnce(() => { if (w.IsVisible) Tell(); }, TimeSpan.FromMilliseconds(200));
+        };
+
+        void Tell()
+        {
+            // 0xFFFFFFFF stands for all of them, 1 for "an ordinary app asks".
+            if (Conn.Value is { } c && Xid(w) is var xid and not 0) c.SendClientMessage(xid, "_NET_WM_DESKTOP", unchecked((nint)0xFFFFFFFF), 1);
+        }
+    }
+
     /// <summary>Lets every click pass through the window (an empty XShape input region), or restores normal input.</summary>
     public static void SetClickThrough(Window w, bool clickThrough)
     {
@@ -208,13 +230,14 @@ internal static unsafe class WindowHints
     /// <summary>True when a compositing manager runs, which transparent overlays need (otherwise they would cover the screen in black).</summary>
     public static bool HasCompositor()
     {
-        var c = Conn.Value;
-        if (c is null) return false;
-        lock (c.Sync)
-        {
-            nuint sel = c.Atom($"_NET_WM_CM_S{c.Screen}");
-            return Xlib.XGetSelectionOwner(c.Display, sel) != 0;
-        }
+        return Conn.Value is { } c && c.HasCompositor();
+    }
+
+    /// <summary>Where the pointer is, in pixels. On Wayland only known while it is on one of Benson's windows.</summary>
+    public static PointD? PointerPosition()
+    {
+        try { return Conn.Value?.PointerPosition(out _); }
+        catch { return null; }
     }
 
     public static nuint ActiveWindow()

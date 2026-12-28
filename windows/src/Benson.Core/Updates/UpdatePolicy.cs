@@ -25,11 +25,12 @@ public readonly record struct UpdateStatus(UpdateState State, string? Version = 
 /// <summary>What keeps an update from relaunching Benson.</summary>
 /// <param name="Work">What Esc twice would stop: a task, a question, speech, the open command bar, a guide or a recording.</param>
 /// <param name="IsSessionAwake">The microphone is open for follow-ups.</param>
-/// <param name="IsWatching">A screen watcher is running.</param>
+/// <param name="IsWatching">It keeps an eye on a window for the user.</param>
 /// <param name="IsDownloading">A voice pack is downloading.</param>
 /// <param name="IsWindowInUse">Setup is open, or Settings is being used.</param>
 /// <param name="IsSettingsLeftOpen">Settings is open behind other apps, with nothing half-typed in it.</param>
 /// <param name="HasConversation">Something was said since Benson started. It lives in memory, so a restart loses it.</param>
+/// <param name="HasScheduledItems">A reminder or a timed command is due soon.</param>
 /// <param name="IsLocked">The screen is locked. A fresh launch would not know that and would open the microphone.</param>
 public sealed record UpdateActivity(
     KeyboardAbortActivity Work,
@@ -39,7 +40,8 @@ public sealed record UpdateActivity(
     bool IsWindowInUse = false,
     bool IsSettingsLeftOpen = false,
     bool HasConversation = false,
-    bool IsLocked = false);
+    bool IsLocked = false,
+    bool HasScheduledItems = false);
 
 /// <summary>When a downloaded update may install and relaunch Benson by itself. Never while it is doing anything.</summary>
 public static class UpdateInstallPolicy
@@ -60,6 +62,7 @@ public static class UpdateInstallPolicy
         !KeyboardAbortPolicy.ShouldAct(activity.Work)
         && !activity.IsSessionAwake
         && !activity.IsWatching
+        && !activity.HasScheduledItems
         && !activity.IsDownloading
         && !activity.IsWindowInUse
         && !activity.IsLocked;
@@ -102,31 +105,40 @@ public static class UpdateText
 {
     public const string SwitchTitle = "Update automatically";
     public const string Restart = "Restart to update";
+    public const string UpdateNow = "Update now";
+    public const string Download = "Download";
+
+    public static string Available(string? tag) => $"Update available: {tag}";
+    public static string AvailableDetail(bool canUpdate) => canUpdate
+        ? "Downloads it, checks its signature and restarts Benson."
+        : "Opens the release on GitHub, for you to download.";
 
     public const string UsedByAnother = "Another app, such as a code editor, is using Benson right now. Close it, then press \"Restart to update\" again.";
 
-    /// <summary>Shown once after an update, because Benson restarts by itself for one.</summary>
+    /// <summary>Shown once after an update to someone who saw its card before, because Benson restarts by itself for one.</summary>
     public static string Updated(string version) => $"Benson is now on {version}.";
 
     /// <summary>Asked once: in setup, or the first time someone who already did setup runs a version that has it.</summary>
-    public const string Question = "Keep Benson up to date automatically?";
-    public const string QuestionDetail = "Updates are signed and install when you're not using it.";
-    public const string Yes = "Yes, keep it updated";
-    public const string No = "No, just tell me";
+    public const string Question = "Keep Benson up to date";
+    public static string QuestionDetail(bool installsWhenIdle) => installsWhenIdle
+        ? "Updates are signed and install when you're not using it."
+        : "Updates are signed. Benson tells you when one is ready, and installs it when you quit or restart Benson.";
+    /// <summary>The switch is on already. It counts only once they go on with it.</summary>
+    public const string GoOn = "Continue";
 
     public static string SwitchDetail(bool installsWhenIdle) => installsWhenIdle
         ? "Downloads new releases from GitHub and installs them when you're not using Benson, or when you quit. Never while it is listening or working."
-        : "Downloads new releases from GitHub and installs them when you quit.";
+        : "Downloads new releases from GitHub, tells you when one is ready, and installs it when you quit or restart Benson.";
 
-    public static string Describe(UpdateStatus status, bool automatic, string? availableTag, bool installsWhenIdle)
+    /// <param name="automatic">What the switch says. "Update now" does its work whatever it says.</param>
+    public static string Describe(UpdateStatus status, bool automatic, bool installsWhenIdle)
     {
-        if (!string.IsNullOrWhiteSpace(availableTag)) return $"Update available: {availableTag}. Download it from GitHub Releases.";
-        if (!automatic) return "Benson looks for a newer release every hour and tells you here. It installs nothing.";
+        if (!automatic && status.State is UpdateState.Idle or UpdateState.Manual) return "Benson looks for a newer release every hour and tells you. It installs nothing by itself.";
         return status.State switch
         {
             UpdateState.Downloading => $"Downloading Benson {status.Version}\u2026 You can keep using Benson.",
             UpdateState.Ready when installsWhenIdle => $"Benson {status.Version} is ready to install. It also installs by itself when you're not using Benson, or when you quit.",
-            UpdateState.Ready => $"Benson {status.Version} is ready to install. It also installs when you quit.",
+            UpdateState.Ready => $"Benson {status.Version} is ready. It installs when you quit or restart Benson.",
             UpdateState.Installing => $"Restarting for Benson {status.Version}\u2026 It will be back in a few seconds.",
             UpdateState.Refused => "The last update did not pass its signature check, so Benson did not install it.",
             UpdateState.Manual => "This copy of Benson cannot update itself. New releases are shown here with a link.",

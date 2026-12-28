@@ -15,11 +15,16 @@ internal static class WindowsBrowserAddressReader
     private static readonly string[] AddressBarAutomationIds = ["urlbar-input", "addressEditBox", "view_1012", "view_1022"];
 
     /// <summary>The front tab's address in browser <paramref name="app"/>, or unknown when UI Automation cannot tell.</summary>
-    public static BrowserTabAddress Read(RunningAppInfo app)
+    public static BrowserTabAddress Read(RunningAppInfo app) => ReadIn(() => WindowFor(app));
+
+    /// <summary>The address of the page that one window of a browser shows, also when it is not in front.</summary>
+    public static BrowserTabAddress Read(OpenWindow window) => ReadIn(() => window.App.MainWindowHandle);
+
+    private static BrowserTabAddress ReadIn(Func<IntPtr> window)
     {
         try
         {
-            IntPtr hwnd = WindowFor(app);
+            IntPtr hwnd = window();
             if (hwnd == IntPtr.Zero) return BrowserTabAddress.Unknown;
             if (Uia.Window(hwnd) is not { } root) return BrowserTabAddress.Unknown;
 

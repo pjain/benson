@@ -43,7 +43,9 @@ internal static class Win32
     internal const uint WM_RBUTTONDOWN = 0x0204;
     internal const uint WM_RBUTTONUP = 0x0205;
     internal const uint WM_MBUTTONDOWN = 0x0207;
+    internal const uint WM_MOUSEWHEEL = 0x020A;
     internal const uint WM_XBUTTONDOWN = 0x020B;
+    internal const uint WM_MOUSEHWHEEL = 0x020E;
 
     internal const uint LLKHF_EXTENDED = 0x01;
     internal const uint LLKHF_INJECTED = 0x10;
@@ -79,6 +81,13 @@ internal static class Win32
     internal const uint KEYEVENTF_UNICODE = 0x0004;
     internal const uint KEYEVENTF_SCANCODE = 0x0008;
     internal const uint MAPVK_VK_TO_VSC = 0;
+    internal const uint MAPVK_VK_TO_CHAR = 2;
+
+    // RegisterHotKey modifiers
+    internal const uint MOD_ALT = 0x0001;
+    internal const uint MOD_CONTROL = 0x0002;
+    internal const uint MOD_SHIFT = 0x0004;
+    internal const uint MOD_WIN = 0x0008;
 
     // Virtual keys
     internal const ushort VK_BACK = 0x08;
@@ -161,6 +170,8 @@ internal static class Win32
     internal const uint WS_EX_NOACTIVATE = 0x08000000;
     internal const uint WS_EX_TRANSPARENT = 0x00000020;
     internal const uint WS_EX_LAYERED = 0x00080000;
+    internal const uint WS_EX_NOREDIRECTIONBITMAP = 0x00200000;
+    internal const uint LWA_ALPHA = 0x00000002;
     internal const uint WS_CHILD = 0x40000000;
     internal const uint WS_DISABLED = 0x08000000;
 
@@ -405,6 +416,14 @@ internal static class Win32
     [DllImport(User32)]
     internal static extern uint MapVirtualKeyW(uint uCode, uint uMapType);
 
+    [DllImport(User32)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    internal static extern bool RegisterHotKey(IntPtr hWnd, int id, uint fsModifiers, uint vk);
+
+    [DllImport(User32)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    internal static extern bool UnregisterHotKey(IntPtr hWnd, int id);
+
     // user32.dll — Windows & cursor
     [DllImport(User32)]
     internal static extern IntPtr GetForegroundWindow();
@@ -420,6 +439,11 @@ internal static class Win32
     [DllImport(User32)]
     [return: MarshalAs(UnmanagedType.Bool)]
     internal static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+
+    /// <summary>Does not wait for the app the window belongs to, which may hang.</summary>
+    [DllImport(User32)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    internal static extern bool ShowWindowAsync(IntPtr hWnd, int nCmdShow);
 
     [DllImport(User32)]
     [return: MarshalAs(UnmanagedType.Bool)]
@@ -477,6 +501,30 @@ internal static class Win32
     /// <summary>The dialog of a window that was used last; the window itself when it has none.</summary>
     [DllImport(User32)]
     internal static extern IntPtr GetLastActivePopup(IntPtr hWnd);
+
+    /// <summary>Also what a window draws through the graphics card.</summary>
+    internal const uint PW_RENDERFULLCONTENT = 0x00000002;
+
+    /// <summary>Draws a window into a picture of its own, with whatever lies over it left out.</summary>
+    [DllImport(User32, SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    internal static extern bool PrintWindow(IntPtr hWnd, IntPtr hdcBlt, uint nFlags);
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct LASTINPUTINFO
+    {
+        public uint cbSize;
+        public uint dwTime;
+    }
+
+    /// <summary>When the keyboard or the mouse was last used, by a person or a program.</summary>
+    [DllImport(User32)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    internal static extern bool GetLastInputInfo(ref LASTINPUTINFO info);
+
+    /// <summary>2 and 3: something has the whole screen. 4: the user is presenting.</summary>
+    [DllImport("shell32.dll")]
+    internal static extern int SHQueryUserNotificationState(out int state);
 
     /// <summary>True when the window has not taken a message for five seconds.</summary>
     [DllImport(User32)]
@@ -560,6 +608,15 @@ internal static class Win32
     [return: MarshalAs(UnmanagedType.Bool)]
     internal static extern bool GetCursorPos(out POINT lpPoint);
 
+    private const uint SPI_GETACTIVEWINDOWTRACKING = 0x1000;
+
+    [DllImport(User32, SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool SystemParametersInfoW(uint uiAction, uint uiParam, out int pvParam, uint fWinIni);
+
+    /// <summary>"Activate a window by hovering over it with the mouse" is on in the accessibility settings.</summary>
+    internal static bool KeyboardFollowsPointer() => SystemParametersInfoW(SPI_GETACTIVEWINDOWTRACKING, 0, out int on, 0) && on != 0;
+
     [DllImport(User32, SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     internal static extern bool SetCursorPos(int x, int y);
@@ -578,6 +635,24 @@ internal static class Win32
     [DllImport(User32, SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     internal static extern bool GetWindowDisplayAffinity(IntPtr hWnd, out uint dwAffinity);
+
+    [DllImport(User32)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetLayeredWindowAttributes(IntPtr hwnd, out uint colorKey, out byte alpha, out uint flags);
+
+    [DllImport(User32)]
+    private static extern int GetWindowRgnBox(IntPtr hWnd, out RECT rect);
+
+    /// <summary>
+    /// Whether nothing of what is behind a window shows through it. One that draws itself in a way that can be see-through, or
+    /// has a shape of its own, counts as one that may let something through.
+    /// </summary>
+    internal static bool HidesWhatIsBehind(IntPtr window)
+    {
+        uint style = unchecked((uint)GetWindowLongW(window, GWL_EXSTYLE));
+        if ((style & (WS_EX_TRANSPARENT | WS_EX_NOREDIRECTIONBITMAP)) != 0 || GetWindowRgnBox(window, out _) != 0) return false;
+        return (style & WS_EX_LAYERED) == 0 || GetLayeredWindowAttributes(window, out _, out byte alpha, out uint uses) && uses == LWA_ALPHA && alpha == 255;
+    }
 
     [DllImport(User32, SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]

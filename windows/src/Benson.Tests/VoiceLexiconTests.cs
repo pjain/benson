@@ -59,33 +59,6 @@ public sealed class VoiceLexiconTests
     }
 
     [Test]
-    public void SentenceFinalContinuationList_DropsPronounsAndVerbs()
-    {
-        var english = new VoiceLexicon.Resolved(VoiceLexicon.BuiltIn, ["en-US"]);
-        var words = english.ContinuationWords;
-
-        foreach (var kept in new[] { "and", "or", "to", "of", "the", "my", "best", "um", "uh" })
-        {
-            Assert.That(words.Contains(kept), Is.True, $"{kept} still means the speaker is mid-thought.");
-        }
-
-        foreach (var removed in new[]
-        {
-            "this", "that", "these", "those", "open", "play", "check", "show", "tell",
-            "go", "find", "click", "type", "send", "search"
-        })
-        {
-            Assert.That(words.Contains(removed), Is.False, $"{removed} can end a complete command.");
-        }
-
-        Assert.That(VoiceEndpointPolicy.HasTrailingContinuationWord("what is this", english), Is.False);
-        Assert.That(VoiceEndpointPolicy.HasTrailingContinuationWord("explain that", english), Is.False);
-        Assert.That(VoiceEndpointPolicy.HasTrailingContinuationWord("press play", english), Is.False);
-        Assert.That(VoiceEndpointPolicy.HasTrailingContinuationWord("open youtube and", english), Is.True);
-        Assert.That(VoiceEndpointPolicy.HasTrailingContinuationWord("find the best", english), Is.True);
-    }
-
-    [Test]
     public void LocalePacks_ActivateForPreferredLanguagesOnly()
     {
         var english = new VoiceLexicon.Resolved(VoiceLexicon.BuiltIn, ["en-US"]);

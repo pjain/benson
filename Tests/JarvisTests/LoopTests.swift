@@ -57,6 +57,10 @@ final class LoopTests: XCTestCase {
         /// What a command comes to within its first second.
         var whenRun: ((ActionStep) -> ToolExecResult)?
         var commandMs = 1_300
+        /// Windows that Benson has put in their place before the first step.
+        var doneFirst: Set<String> = []
+        private(set) var arranged: [String] = []
+        func wasDoneFirst(_ step: ActionStep) async -> Bool { doneFirst.contains(step.target ?? "") }
         private let commands = LeftCommands(), task = UUID()
 
         init(_ model: @escaping (Int) -> Reply) {
@@ -218,6 +222,12 @@ final class LoopTests: XCTestCase {
                 watch.beforeInput(.nothing)
                 app.change(step.target ?? "", value: option)
                 return done(true, "\(DropdownPolicy.chose)\(option)\"", box)
+            }
+            if step.op == "arrange_window" {
+                watch.beforeInput(StepExpectation.of(step))
+                arranged.append(step.target ?? "")
+                app.change("Front", value: step.target ?? "")
+                return done(true, "\(step.target ?? "") is on the \(step.layout ?? "") half now (checked)")
             }
             if step.op == "open_app" {
                 watch.beforeInput(.window)
@@ -1097,6 +1107,23 @@ final class LoopTests: XCTestCase {
         await desk.do()
         XCTAssertEqual(desk.app.pressed, ["Save", "Close"])
         XCTAssertTrue(desk.asked[1].contains("OK press: pressed Save") && desk.asked[1].contains("'Save done'"), desk.asked[1])
+    }
+
+    /// "The terminal on the right and the browser on the left": the terminal went there first, so it isn't fetched to the front
+    /// once more, unless the next step needs it there.
+    func testAWindowThatWentFirstIsNotFetchedAgain() async {
+        let browser = ActionStep(op: "arrange_window", target: "Browser", layout: "left"), terminal = ActionStep(op: "arrange_window", target: "Terminal", layout: "right")
+        for (doneFirst, more, arranged) in [
+            (true, [], ["Browser"]), (false, [], ["Browser", "Terminal"]),
+            (true, [ActionStep(op: "arrange_window", target: "Notes", layout: "top")], ["Browser", "Notes"]),
+            (true, [Self.press("Front")], ["Browser", "Terminal"])
+        ] as [(Bool, [ActionStep], [String])] {
+            let desk = Desk { $0 == 1 ? Reply(pieces: [(0, [browser]), (40, [terminal]), (40, more)], done: true) : Self.finished }
+            if doneFirst { desk.doneFirst = ["Terminal"] }
+            desk.app.set(App.field("Front", 100, 100))
+            await desk.do()
+            XCTAssertEqual(desk.arranged, arranged, "\(doneFirst) \(more.map(\.op))")
+        }
     }
 
     // MARK: Small parts

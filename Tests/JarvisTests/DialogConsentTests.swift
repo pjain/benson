@@ -51,6 +51,26 @@ final class DialogConsentTests: XCTestCase {
         XCTAssertFalse(asked.hardBlocked)
     }
 
+    /// Closing an app is no question. Throwing away what was not saved is one, unless the user said so.
+    func testWhatWouldBeLostIsAskedAbout() throws {
+        for button in ["Don't Save", "Don\u{2019}t Save", "Close Without Saving", "Discard Changes", "Discard", "Terminate", "Terminate Processes"] {
+            for op in ["press", "click", "ax_press"] {
+                XCTAssertNotNil(press(button, in: nil, command: "close this and open the news", op: op, app: "TextEdit"), button)
+                XCTAssertNotNil(press(button, in: nil, command: "", op: op, app: "TextEdit", tainted: true), button)
+            }
+        }
+        XCTAssertFalse(try XCTUnwrap(press("Don't Save", in: nil, app: "TextEdit")).canAlwaysAllow)
+        for (button, said) in [("Don't Save", "close it and don't save"), ("Don\u{2019}t Save", "close that without saving it"), ("Discard Changes", "discard the changes"), ("Terminate", "press Terminate"),
+                               ("Don't Save", "throw the draft away"), ("Terminate", "close the terminal and kill what runs in it")] {
+            XCTAssertNil(press(button, in: nil, command: said, app: "TextEdit"), said)
+        }
+        for (button, said) in [("Don't Save", "close this"), ("Don't Save", "cancel that and close it"), ("Don't Save", "delete the last line and close the document"), ("Don't Save", "close it but don't forget to save"),
+                               ("Don't Save", "don't close it without saving"), ("Discard Changes", "don't discard anything, just close it"), ("Terminate", "close the terminal without saving")] {
+            XCTAssertNotNil(press(button, in: nil, command: said, app: "TextEdit"), said)
+        }
+        for button in ["Save", "Cancel", "Save Changes", "Close", "Keep Editing"] { XCTAssertNil(press(button, in: nil, command: "close this", app: "TextEdit"), button) }
+    }
+
     func testWithoutTheDialogNothingAsked() {
         // What the gate knew before: only the name of the button.
         XCTAssertNil(press("OK", in: nil))

@@ -4,7 +4,6 @@ import SwiftUI
 /// Version, links, credits and licences.
 struct AboutSettingsPage: View {
     private static let repositoryURL = URL(string: "https://github.com/kenveroworks/benson")!
-    private static let issuesURL = URL(string: "https://github.com/kenveroworks/benson/issues")!
 
     private var version: String {
         (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "dev"
@@ -46,8 +45,13 @@ struct AboutSettingsPage: View {
 
             Section("Links") {
                 linkRow("Source code", detail: "Benson is open source on GitHub.", url: Self.repositoryURL, entry: SettingsIndex.links)
+                SettingsRow(title: "What\u{2019}s new in \(version)", detail: "The card that shows after an update.") {
+                    Button("Show") { UpdateNews.shared.showAgain(version) }
+                }
                 linkRow("Releases", detail: "Release notes and downloads.", url: UpdateChecker.releasesPageURL)
-                linkRow("Report a problem", detail: "Copy diagnostics on the Activity page and paste them into an issue.", url: Self.issuesURL)
+                feedbackRow("Report a bug", detail: "Opens a form on GitHub. Copy Diagnostics on the Activity page helps a lot.", .bug)
+                feedbackRow("Send feedback", detail: "An idea, a wish, or what you think of Benson.", .feedback)
+                linkRow("Write to us", detail: Feedback.address, url: Feedback.mail(about: version))
             }
 
             Section {
@@ -56,11 +60,6 @@ struct AboutSettingsPage: View {
                 creditRow("Sparkle", detail: "Signed updates, by the Sparkle Project.", licence: "MIT")
                 creditRow("Paradee", detail: "Spoken reply voices by Sahil Mahendrakar, distilled from Kokoro.", licence: "Apache 2.0")
                 creditRow("Darian voices", detail: "Spoken reply voices by Austin Way, with the CMU Pronouncing Dictionary.", licence: "MIT")
-                if LocalClickModelSlot.creditLine != nil {
-                    ForEach(LocalClickModelSlot.credits, id: \.name) { credit in
-                        creditRow(credit.name, detail: credit.detail, licence: credit.licence)
-                    }
-                }
                 SettingsRow(title: "Licence texts", detail: "The full licences ship inside Benson.app.") {
                     Button("Show in Finder") {
                         if let folder = licensesFolder {
@@ -84,6 +83,14 @@ struct AboutSettingsPage: View {
             }
             .accessibilityLabel("Open \(title)")
             .help(url.absoluteString)
+        }
+    }
+
+    private func feedbackRow(_ title: String, detail: String, _ kind: Feedback) -> some View {
+        SettingsRow(title: title, detail: detail) {
+            Button { kind.open() } label: { Label("Open", systemImage: "arrow.up.right").labelStyle(.titleAndIcon) }
+                .buttonStyle(.link)
+                .accessibilityLabel("\(title) on GitHub")
         }
     }
 

@@ -181,9 +181,13 @@ public enum VoiceEndpointPolicy {
             low = String(low.dropLast(" please".count)).trimmingCharacters(in: edgeTrim)
         }
         if lexicon.instantCommands.contains(low) { return true }
-        // "Scroll down", "scroll up a bit", "scroll down, scroll down"; after "scroll down and" more is coming.
-        if !WakeAndSTTManager.hasTrailingContinuationWord(low),
-           WakeAndSTTManager.parseLiveScroll(from: low, lastDirection: nil, inScrollFlow: false)?.isPureScroll == true { return true }
+        // "Scroll down", "scroll up a bit", "scroll down, scroll down". A last word that adds nothing to the scrolling
+        // ("scroll down and") leads on to something else.
+        func scroll(_ text: some StringProtocol) -> LiveScrollParseResult? {
+            WakeAndSTTManager.parseLiveScroll(from: String(text), lastDirection: nil, inScrollFlow: false)
+        }
+        if let all = scroll(low), all.isPureScroll,
+           low.lastIndex(of: " ").flatMap({ scroll(low[..<$0]) })?.steps != all.steps { return true }
 
         for prefix in lexicon.lexicon.endpoint.instantNavigationPrefixes where low.hasPrefix(prefix) {
             var target = String(low.dropFirst(prefix.count)).trimmingCharacters(in: edgeTrim)
@@ -234,17 +238,14 @@ public enum VoiceEndpointPolicy {
     ) -> Int {
         let endpoint = lexicon.endpoint
         let engine = context.usingEarlybird ? endpoint.earlybird : endpoint.apple
-        let isTrailing = WakeAndSTTManager.hasTrailingContinuationWord(partial)
         let wordCount = partial.split(separator: " ").count
 
         if context.isPureLiveScroll { return endpoint.pureScrollMs }
         if context.isSteering {
-            if isTrailing { return endpoint.steeringTrailingMs }
             let base = wordCount <= 2 ? endpoint.steeringShortMs : endpoint.steeringMs
             return endsOnMidThoughtPause(partial) ? max(base, midThoughtPauseMs) : base
         }
         if context.isLiveDictating { return engine.liveDictationMs }
-        if isTrailing { return endpoint.trailingContinuationMs }
         if endsOnMidThoughtPause(partial) {
             return max(midThoughtPauseMs, wordCount <= 2 ? engine.shortMs : engine.fourPlusWordsMs)
         }
@@ -254,6 +255,20 @@ public enum VoiceEndpointPolicy {
         return engine.fourPlusWordsMs
     }
 
+    /// How much longer the fallback timer waits when it runs out: nil ends the turn now. It is there for rooms too loud
+    /// to hear a pause in. While pauses are heard, `targetSilenceMs` decides and the timer stands back: a pause that is
+    /// still too short is left to run on, and speech that went on without new words yet is not cut
+    /// ("translate the selected text, [pause] into Spanish").
+    /// In a room where sounds come and go it still ends the turn, about two seconds after the last new word.
+    public static func fallbackExtensionMs(
+        pauseMs: Int, msSincePauseHeard: Int, targetMs: Int, msSinceResumed: Int?, msSinceText: Int, fallbackMs: Int
+    ) -> Int? {
+        guard msSinceText < fallbackMs + max(targetMs, 1_000) else { return nil }
+        if pauseMs > 0, msSincePauseHeard < 250, pauseMs < targetMs { return targetMs - pauseMs + 100 }
+        if let msSinceResumed, msSinceResumed < fallbackMs { return fallbackMs - msSinceResumed }
+        return nil
+    }
+
     /// Fallback commit timer for when room noise keeps the VAD open and no silence is reported. Speech that
     /// stopped mid-thought gets the long one: the live transcript can lag a second behind a speaker who goes on.
     public static func fallbackSilenceMs(
@@ -261,9 +276,7 @@ public enum VoiceEndpointPolicy {
         lexicon: VoiceLexicon.Resolved = VoiceLexicon.active
     ) -> Int {
         let endpoint = lexicon.endpoint
-        if WakeAndSTTManager.hasTrailingContinuationWord(partial) || endsOnMidThoughtPause(partial) {
-            return endpoint.fallbackTrailingMs
-        }
+        if endsOnMidThoughtPause(partial) { return endpoint.fallbackTrailingMs }
         let wordCount = partial.split(separator: " ").count
         return wordCount <= 3 ? endpoint.fallbackShortMs : endpoint.fallbackCompleteMs
     }
@@ -770,6 +783,7 @@ public enum VoiceIntentClassifier {
         let low = text.lowercased()
         guard !text.trimmingCharacters(in: trimChars).isEmpty else { return Result(intent: .none) }
         let hypothetical = WakeAndSTTManager.looksLikeThirdPersonOrHypothetical(text)
+            && !(WakeAndSTTManager.stripLeadingWakeWord(in: text, wakeWord: wakeWord).map { JarvisShortcutStore.isOrder($0, wakeWord: wakeWord) } ?? false)
 
         switch context {
         case .confirming:

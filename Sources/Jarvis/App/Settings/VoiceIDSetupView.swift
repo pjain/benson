@@ -51,7 +51,7 @@ final class VoiceIDSetup: ObservableObject, Identifiable {
     func record() {
         guard !isClosed, meter == nil else { return }
         guard tools.begin() else {
-            step = .problem("Benson can\u{2019}t hear you. Turn on listening and allow the microphone, then try again.")
+            step = .problem("\(AssistantName.current) can\u{2019}t hear you. Turn on listening and allow the microphone, then try again.")
             return
         }
         levels = [Double](repeating: 0, count: Self.barCount)
@@ -188,7 +188,7 @@ struct VoiceIDSetupView: View {
         Group {
             Image(systemName: "checkmark.circle.fill").font(.system(size: 40)).foregroundStyle(.green)
             VStack(spacing: 6) {
-                Text("Benson knows your voice").font(.headline)
+                Text("\(AssistantName.current) knows your voice").font(.headline)
                 Text(setup.count < setup.most
                     ? "\(setup.count) of up to \(setup.most) recordings. A few more help, most of all when they sound different."
                     : "All \(setup.most) recordings are done.")

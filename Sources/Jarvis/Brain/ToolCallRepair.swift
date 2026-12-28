@@ -457,7 +457,7 @@ public enum ToolCallRepair {
     }
 }
 
-private extension ModelPlanResponse {
+extension ModelPlanResponse {
     func with(say: String?, actions: [ActionStep]) -> ModelPlanResponse {
         ModelPlanResponse(
             say: say, annotate: annotate, actions: actions, done: done, need_screenshot: need_screenshot, ignore: ignore,

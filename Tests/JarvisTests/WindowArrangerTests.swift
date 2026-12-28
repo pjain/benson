@@ -129,6 +129,54 @@ final class WindowArrangerTests: XCTestCase {
         XCTAssertFalse(window.log.contains("place"))
     }
 
+    // MARK: - Full screen
+
+    func testAWindowGoesIntoFullScreenAndStaysThere() async {
+        let window = FakeWindow(CGRect(x: 200, y: 150, width: 900, height: 600), area: area)
+        window.goesFullAfter = 7
+        let outcome = await WindowArranger.run(.fullScreen, on: window)
+        XCTAssertEqual(outcome, .arranged(leftFullScreen: false))
+        XCTAssertEqual(outcome.detail(.fullScreen, app: "Preview"), "Preview is in full screen now (checked)")
+        XCTAssertEqual(window.log, ["enter"])
+        // Asked for once more, it is not taken out of it.
+        let again = await WindowArranger.run(.fullScreen, on: window)
+        XCTAssertEqual(again, .arranged(leftFullScreen: false))
+        XCTAssertEqual(window.log, ["enter"])
+    }
+
+    func testItAsksAgainWhenTheFirstRequestForFullScreenWasIgnored() async {
+        let window = FakeWindow(CGRect(x: 200, y: 150, width: 900, height: 600), area: area)
+        window.goesFullAfter = 2
+        window.ignoresEntering = 1
+        let outcome = await WindowArranger.run(.fullScreen, on: window)
+        XCTAssertEqual(outcome, .arranged(leftFullScreen: false))
+        XCTAssertEqual(window.log, ["enter", "enter"])
+    }
+
+    /// The Calculator has no full screen.
+    func testAWindowWithoutFullScreenFillsTheScreenAndSaysSo() async {
+        let window = FakeWindow(CGRect(x: 200, y: 150, width: 900, height: 600), area: area)
+        window.hasFullScreen = false
+        let outcome = await WindowArranger.run(.fullScreen, on: window)
+        XCTAssertEqual(outcome, .onlyFills)
+        XCTAssertTrue(outcome.worked)
+        XCTAssertEqual(window.frame, area)
+        XCTAssertEqual(outcome.reply(app: "Notes"), "Notes can't go full screen, so its window fills the screen.")
+        let stuck = FakeWindow(CGRect(x: 200, y: 150, width: 900, height: 600), area: area)
+        (stuck.hasFullScreen, stuck.obeys) = (false, false)
+        let none = await WindowArranger.run(.fullScreen, on: stuck)
+        XCTAssertFalse(none.worked)
+    }
+
+    func testOnlyTheWordsFullScreenMeanFullScreen() {
+        for said in ["full screen", "full_screen", "Full-Screen", "fullscreen", "make it full screen", "you didn't make it full screen"] {
+            XCTAssertTrue(WindowArranger.Layout.isFullScreen(said), said)
+        }
+        for said in ["fill the screen", "make it full", "maximize it", "not full screen, just maximize it", "the screen is full", "zoom it to full screen size"] {
+            XCTAssertFalse(WindowArranger.Layout.isFullScreen(said), said)
+        }
+    }
+
     // MARK: - In the Dock
 
     func testAMinimizedWindowComesBackBeforeItIsArranged() async {
@@ -149,7 +197,8 @@ final class WindowArrangerTests: XCTestCase {
     func testTheSideMayBeWrittenInAnyUsualWay() {
         for said in ["left", "Left half", "left_half", "tile left", " LEFT ", "left side", "half", "half screen"] { XCTAssertEqual(WindowArranger.Layout(said), .left, said) }
         for said in ["right", "right_half", "snap right"] { XCTAssertEqual(WindowArranger.Layout(said), .right, said) }
-        for said in ["maximize", "maximise", "full", "fill"] { XCTAssertEqual(WindowArranger.Layout(said), .maximize, said) }
+        for said in ["maximize", "maximise", "full", "fill", "fill the screen"] { XCTAssertEqual(WindowArranger.Layout(said), .maximize, said) }
+        for said in ["full_screen", "full screen", "Fullscreen"] { XCTAssertEqual(WindowArranger.Layout(said), .fullScreen, said) }
         for said in ["top", "top half", "upper half"] { XCTAssertEqual(WindowArranger.Layout(said), .top, said) }
         for said in ["bottom", "lower half", "bottom_half"] { XCTAssertEqual(WindowArranger.Layout(said), .bottom, said) }
         for (said, corner) in [("top left", WindowArranger.Layout.topLeft), ("top_right", .topRight), ("Bottom-left corner", .bottomLeft), ("the lower right quarter", .bottomRight), ("right top", .topRight)] {
@@ -161,7 +210,7 @@ final class WindowArrangerTests: XCTestCase {
 
     /// The name of an app or a page may have such a word in it.
     func testANameWithAPlaceInItIsAName() {
-        for place in ["left", "right_half", "top right corner", "the bottom of the screen", "maximize"] { XCTAssertTrue(WindowArranger.Layout.isOnlyAPlace(place), place) }
+        for place in ["left", "right_half", "top right corner", "the bottom of the screen", "maximize", "fullscreen", "full_screen"] { XCTAssertTrue(WindowArranger.Layout.isOnlyAPlace(place), place) }
         for name in ["Top stories", "Left 4 Dead", "1Password right", "Full Moon", "Slack", ""] { XCTAssertFalse(WindowArranger.Layout.isOnlyAPlace(name), name) }
         XCTAssertEqual(SafetyGate.evaluateRisk(for: ActionStep(op: "arrange_window", target: "1Password right"), webTainted: false) == nil, false)
     }
@@ -179,7 +228,7 @@ final class WindowArrangerTests: XCTestCase {
     }
 
     func testAWindowGoesToAnyHalfOrCorner() async {
-        for layout in WindowArranger.Layout.allCases {
+        for layout in WindowArranger.Layout.allCases where layout != .fullScreen {
             let window = FakeWindow(CGRect(x: 200, y: 150, width: 900, height: 600), area: area)
             let outcome = await WindowArranger.run(layout, on: window)
             XCTAssertEqual(outcome, .arranged(leftFullScreen: false), "\(layout)")
@@ -302,6 +351,11 @@ private final class FakeWindow: WindowActing {
     var minimized = false
     var comesBackAfter = 0
     private var comingBack = false
+    var hasFullScreen = true
+    /// How many polls it takes to go into full screen, and how many requests for it are lost.
+    var goesFullAfter = 0
+    var ignoresEntering = 0
+    private var entering = false
     private(set) var log: [String] = []
     private(set) var waited = 0.0
     private var leaving = false
@@ -324,7 +378,16 @@ private final class FakeWindow: WindowActing {
             if pollsSinceLeaving > polls { isFull = false }
         }
         if comingBack { if comesBackAfter > 0 { comesBackAfter -= 1 } else { minimized = false } }
-        return .init(frame: frame, isFullScreen: isFull, isMinimized: minimized)
+        if entering { goesFullAfter -= 1 }
+        let hasOwnSpace = entering && goesFullAfter < 0
+        return .init(frame: frame, isFullScreen: isFull || hasOwnSpace, isMinimized: minimized, hasOwnSpace: hasOwnSpace)
+    }
+
+    func enterFullScreen() async -> Bool {
+        log.append("enter")
+        guard hasFullScreen else { return false }
+        if ignoresEntering > 0 { ignoresEntering -= 1 } else { entering = true }
+        return true
     }
 
     func bringBack() async {

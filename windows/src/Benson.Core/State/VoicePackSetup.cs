@@ -30,8 +30,8 @@ public static class VoicePackSetup
     }
 
     /// <summary>Shown when a download that setup handed to the background stops with setup closed.</summary>
-    public const string DownloadStoppedReply =
-        "The voice pack download stopped. Voice still works with the built-in engine, and Benson tries again next time it starts.";
+    public static string DownloadStoppedReply =>
+        $"The voice pack download stopped. Voice still works with the built-in engine, and {AssistantName.Current} tries again next time it starts.";
 
     private static string Sentence(string raw)
     {

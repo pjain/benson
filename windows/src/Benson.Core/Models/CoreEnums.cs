@@ -42,7 +42,8 @@ public enum HUDDrawingKind
     Line,
     Highlight,
     Label,
-    Ripple
+    Ripple,
+    Underline
 }
 
 [JsonConverter(typeof(JsonStringEnumConverter))]
@@ -59,23 +60,6 @@ public enum PushToTalkMode
 {
     Command,
     SmartDictation
-}
-
-[JsonConverter(typeof(JsonStringEnumConverter))]
-public enum CommandBarHotkey
-{
-    AltSpace,
-    CtrlShiftSpace,
-    CtrlSpace,
-    AltJ
-}
-
-[JsonConverter(typeof(JsonStringEnumConverter))]
-public enum AbortHotkey
-{
-    AltEsc,
-    CtrlEsc,
-    DoubleEscOnly
 }
 
 /// <summary>
@@ -157,6 +141,12 @@ public enum WindowTileLayout
 {
     LeftHalf,
     RightHalf,
+    TopHalf,
+    BottomHalf,
+    TopLeft,
+    TopRight,
+    BottomLeft,
+    BottomRight,
     Maximize
 }
 
@@ -243,23 +233,6 @@ public static class CoreEnumExtensions
         PushToTalkMode.Command => "Voice Command",
         PushToTalkMode.SmartDictation => "Smart Dictation",
         _ => mode.ToString()
-    };
-
-    public static string DisplayName(this CommandBarHotkey hk) => hk switch
-    {
-        CommandBarHotkey.AltSpace => "Alt + Space",
-        CommandBarHotkey.CtrlShiftSpace => "Ctrl + Shift + Space",
-        CommandBarHotkey.CtrlSpace => "Ctrl + Space",
-        CommandBarHotkey.AltJ => "Alt + J",
-        _ => hk.ToString()
-    };
-
-    public static string DisplayName(this AbortHotkey hk) => hk switch
-    {
-        AbortHotkey.AltEsc => "Alt + Esc / Esc\u00d72",
-        AbortHotkey.CtrlEsc => "Ctrl + Esc / Esc\u00d72",
-        AbortHotkey.DoubleEscOnly => "Esc\u00d72 only",
-        _ => hk.ToString()
     };
 
     public static string ShortLabel(this STTProviderMode mode) => mode switch

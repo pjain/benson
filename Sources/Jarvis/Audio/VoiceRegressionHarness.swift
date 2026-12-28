@@ -98,6 +98,8 @@ public enum VoiceRegressionHarness {
 
     // MARK: - Endpoint replay
 
+    public static let joinsWithinMs = Int(WakeAndSTTManager.continuationMergeWindowSeconds * 1000)
+
     public struct EndpointOutcome: Equatable, Sendable {
         public let id: String
         public let kind: String
@@ -115,11 +117,13 @@ public enum VoiceRegressionHarness {
     }
 
     /// Replays one utterance against the endpoint policy: after each word, would the pause that
-    /// follows it have ended the utterance?
+    /// follows it have ended the utterance? What follows within `joinsWithinMs` joins the command, so nothing is cut there.
+    /// Not after an instant command, which has run by then.
     public static func replayEndpoint(
         _ utterance: Corpus.Utterance,
         usingEarlybird: Bool,
         lexicon: VoiceLexicon.Resolved,
+        joinsWithinMs: Int = Self.joinsWithinMs,
         remainderDelaySeconds: Double = 2.5
     ) -> EndpointOutcome {
         let words = utterance.text.split(whereSeparator: { $0.isWhitespace }).map(String.init)
@@ -133,9 +137,10 @@ public enum VoiceRegressionHarness {
                 let gap = idx < utterance.gapsMs.count ? utterance.gapsMs[idx] : 0
                 let target = VoiceEndpointPolicy.targetSilenceMs(for: partial, context: context, lexicon: lexicon)
                 guard gap >= target else { continue }
+                cutPrefixWasInstant = VoiceEndpointPolicy.isCompleteInstantCommand(partial, lexicon: lexicon)
+                if !cutPrefixWasInstant, gap - target <= joinsWithinMs { continue }
                 cutAfter = idx
                 let remainder = words[(idx + 1)...].joined(separator: " ")
-                cutPrefixWasInstant = VoiceEndpointPolicy.isCompleteInstantCommand(partial, lexicon: lexicon)
                 if cutPrefixWasInstant {
                     // The instant command has already finished: the rest is an idle follow-up.
                     remainderKept = !WakeAndSTTManager.shouldDropOpenMicCommand(
@@ -389,7 +394,8 @@ public enum VoiceRegressionHarness {
     public static func run(
         _ corpus: Corpus,
         usingEarlybird: Bool = true,
-        lexicon: VoiceLexicon.Resolved = VoiceLexicon.Resolved(.builtIn, preferredLanguages: ["en-US"])
+        lexicon: VoiceLexicon.Resolved = VoiceLexicon.Resolved(.builtIn, preferredLanguages: ["en-US"]),
+        joinsWithinMs: Int = Self.joinsWithinMs
     ) -> Report {
         func normalized(_ text: String) -> String {
             WakeAndSTTManager.normalizeForTimerComparison(text)
@@ -426,7 +432,7 @@ public enum VoiceRegressionHarness {
         var cutIDs: [String] = []
         var lostIDs: [String] = []
         for utterance in corpus.utterances {
-            let outcome = replayEndpoint(utterance, usingEarlybird: usingEarlybird, lexicon: lexicon)
+            let outcome = replayEndpoint(utterance, usingEarlybird: usingEarlybird, lexicon: lexicon, joinsWithinMs: joinsWithinMs)
             byKind[outcome.kind, default: []].append(outcome)
             if outcome.cutAfterWord != nil { cutIDs.append(outcome.id) }
             if outcome.remainderKept == false { lostIDs.append(outcome.id) }
@@ -756,8 +762,9 @@ public enum VoiceRegressionHarness {
         public var minSideConversationDropped: Int = 12
         public var maxCommandsWronglyDropped: Int = 0
         /// Kinds where a pause must never end the utterance early.
-        public var kindsWithNoEarlyCuts: [String] = ["complete", "deictic", "instant", "thinkingPause"]
-        public var maxMidPauseEarlyCuts: Int = 1
+        public var kindsWithNoEarlyCuts: [String] = ["complete", "deictic", "instant"]
+        public var maxThinkingPauseEarlyCuts: Int = 0
+        public var maxMidPauseEarlyCuts: Int = 0
         public var maxMidPauseInstantSplits: Int = 2
         public var maxLostRemainders: Int = 0
         public var maxDelayP50Ms: [String: Int] = ["complete": 460, "instant": 300, "deictic": 700]
@@ -787,6 +794,10 @@ public enum VoiceRegressionHarness {
             if let stats = report.endpointByKind[kind], stats.earlyCuts + stats.instantSplits > 0 {
                 problems.append("\(kind) utterances cut early: \(stats.earlyCuts + stats.instantSplits)")
             }
+        }
+        if let thinking = report.endpointByKind["thinkingPause"],
+           thinking.earlyCuts > limits.maxThinkingPauseEarlyCuts || thinking.instantSplits > 0 {
+            problems.append("thinkingPause utterances cut early: \(thinking.earlyCuts + thinking.instantSplits) (limit \(limits.maxThinkingPauseEarlyCuts))")
         }
         if let mid = report.endpointByKind["midPause"] {
             if mid.earlyCuts > limits.maxMidPauseEarlyCuts {

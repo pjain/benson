@@ -166,7 +166,7 @@ public enum UpdateText {
 
     /// - Parameter updatedTo: the version this copy was just updated to, until it is started again.
     public static func statusTitle(_ status: UpdateStatus, automatic: Bool, updatedTo: String? = nil) -> String {
-        guard automatic else { return "Update check" }
+        guard automatic || isUnderway(status) else { return updatedTo.map { "Updated to Benson \($0)" } ?? "Update check" }
         switch status {
         case .downloading(let version): return "Downloading Benson \(version)\u{2026}"
         case .ready(let version): return "Benson \(version) is ready to install"
@@ -177,18 +177,20 @@ public enum UpdateText {
         }
     }
 
-    /// - Parameters:
-    ///   - current: the version that is running, which an update line leaves no other room for.
-    ///   - hasReminders: reminders and timers live in memory, so a restart ends them.
-    public static func statusDetail(
-        _ status: UpdateStatus, automatic: Bool, current: String = "", hasReminders: Bool = false
-    ) -> String {
+    /// "Update now" was pressed, whatever the switch says.
+    private static func isUnderway(_ status: UpdateStatus) -> Bool {
+        switch status {
+        case .downloading, .ready, .installing, .refused: true
+        case .idle, .manual: false
+        }
+    }
+
+    /// - Parameter current: the version that is running, which an update line leaves no other room for.
+    public static func statusDetail(_ status: UpdateStatus, automatic: Bool, current: String = "") -> String {
         let have = current.isEmpty ? "" : "You have \(current). "
-        guard automatic else { return "Benson looks for a newer release every hour and tells you here. It installs nothing." }
+        guard automatic || isUnderway(status) else { return "Benson looks for a newer release every hour and tells you. It installs nothing by itself." }
         switch status {
         case .downloading: return "\(have)You can keep using Benson."
-        case .ready where hasReminders:
-            return "\(have)Restarting now ends the reminders and timers you set. It installs by itself once they are done."
         case .ready: return "\(have)It also installs by itself when you're not using Benson, or when you quit."
         case .installing: return "Benson will be back in a few seconds."
         case .refused: return "The last update did not pass its signature check, so Benson did not install it."

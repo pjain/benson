@@ -9,52 +9,28 @@ namespace Benson.Tests;
 [TestFixture]
 public sealed class UnfinishedSentenceTests
 {
-    [TestCase("the main problem with the design is")]
-    [TestCase("tell Marcus that")]
-    [TestCase("let the team know that")]
-    [TestCase("write to Priya and say that")]
-    [TestCase("my two favourite colours are")]
-    [TestCase("the reason it failed was that")]
-    [TestCase("I moved the meeting because")]
-    [TestCase("the old one was faster than.")]
-    [TestCase("message Dana and mention that.")]
-    [TestCase("what I like about it most is that")]
-    [TestCase("how they explained it was that")]
-    [TestCase("what you should know is")]
-    [TestCase("I'd like a playlist called")]
-    [TestCase("make a new folder and have it named")]
-    public void SentencesThatNeedMoreAreOpen(string text)
-    {
-        Assert.That(UnfinishedSentence.EndsOpen(text), Is.True);
-        var context = new VoiceEndpointPolicy.Context(UsingEarlybird: true);
-        Assert.That(VoiceEndpointPolicy.TargetSilenceMs(text, context),
-            Is.GreaterThan(VoiceEndpointPolicy.TargetSilenceMs("tell Marcus the build is ready", context)));
-    }
-
-    [TestCase("what is that")]
-    [TestCase("show me where it is")]
-    [TestCase("yes it is")]
-    [TestCase("don't say that")]
-    [TestCase("why did you say that")]
-    [TestCase("explain that")]
-    [TestCase("what kind of dog is that")]
-    [TestCase("how they did that")]
-    [TestCase("what it is")]
-    [TestCase("click on that")]
-    [TestCase("did he say that")]
-    [TestCase("tell me what the weather is")]
-    [TestCase("remind me who these people are")]
-    [TestCase("what is that song called")]
-    public void CompleteSentencesAreNot(string text) => Assert.That(UnfinishedSentence.EndsOpen(text), Is.False);
+    /// <summary>
+    /// It reads like talk about someone or something else, because it is what the message says. So it goes by who says it
+    /// and how soon, never by the words before it or its own.
+    /// </summary>
+    [TestCase(0.0, true, true)]
+    [TestCase(1.6, true, true)]
+    [TestCase(2.8, true, true)]
+    [TestCase(12.0, true, false)]
+    [TestCase(0.5, false, false)]
+    public void TheRestOfAMessageNeedsNoName(double gap, bool isTheCaller, bool isTheRest) =>
+        Assert.That(CommandJoining.IsTheRest(gap, isTheCaller), Is.EqualTo(isTheRest));
 
     [Test]
-    public void TheRestOfAMessageNeedsNoName()
+    public void OnlyAVoiceThatIsKnownIsTheCallers()
     {
-        Assert.That(UnfinishedSentence.IsRest("Send Leo a message saying the demo went well", 2.0), Is.True);
-        Assert.That(UnfinishedSentence.IsRest("the thing I noticed is that", 5.0), Is.True);
-        Assert.That(UnfinishedSentence.IsRest("open Spotify", 0.5), Is.False);
-        Assert.That(UnfinishedSentence.IsRest("tell the group I'm on my way", 12.0), Is.False);
-        Assert.That(UnfinishedSentence.IsRest("the thing I noticed is that", 12.0), Is.False);
+        var caller = new CallerVoice();
+        var own = new CallerVoice.Heard([1, 0, 0], 2);
+        Assert.That(caller.IsTheCaller(own), Is.False, "nobody called yet");
+        caller.Took(own, called: true);
+        Assert.That(caller.IsTheCaller(own), Is.True);
+        Assert.That(caller.IsTheCaller(new CallerVoice.Heard([0, 1, 0], 2)), Is.False);
+        Assert.That(caller.IsTheCaller(null), Is.False, "too little was said to know it");
     }
 
     private static SafetyRisk? AfterReading(ActionStep step, SafetyOutboundContext context) =>

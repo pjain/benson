@@ -408,4 +408,38 @@ public class WindowReaderTests
         Assert.That((arrow.RoleName, arrow.PartOf), Is.EqualTo(("toggle button", (AtspiNode?)null)));
         Assert.That((alone.RoleName, alone.PartOf), Is.EqualTo(("toggle button", (AtspiNode?)null)));
     }
+
+    // ---------------- what has the keyboard in a browser ----------------
+
+    private static AtspiRef At(string path) => new(":1.9", path);
+
+    /// <summary>A window of Chromium in its order. More than one of its parts can say that it has the keyboard.</summary>
+    private static async Task<string?> Keyboard(string[] says, bool hasBeenRead = false, bool isDialogInUse = false)
+    {
+        string[] window = ["/bars", "/bars/address", "/page", "/page/search", "/dialog", "/dialog/save", "/note", "/note/restore"];
+        var found = await LinuxAccessibilityEngine.KeyboardInBrowserAsync(
+            At(""), [At("/bars"), At("/page"), At("/dialog"), At("/note")],
+            hasBeenRead ? [At("/bars/address"), At("/page"), At("/page/search"), At("/note/restore")] : [],
+            at => Task.FromResult((says.Contains(at.Path) ? 1UL << AtspiState.Focused : 0) | (isDialogInUse && at.Path == "/dialog" ? 1UL << AtspiState.Active : 0)),
+            at => Task.FromResult(at.Path == "/dialog"),
+            (part, atMost) => Task.FromResult<List<AtspiRef>?>([.. window.Where(p => says.Contains(p) && p.StartsWith(part.Path + "/", StringComparison.Ordinal)).Take(atMost).Select(At)]));
+        return found?.Path;
+    }
+
+    /// <summary>After a press in a page the field there goes on saying that it has the keyboard, and typing into the address bar was refused.</summary>
+    [TestCase(true), TestCase(false)]
+    public async Task TheAddressBarHasTheKeyboardAfterAPressInThePage(bool hasBeenRead)
+    {
+        Assert.That(await Keyboard(["/bars/address", "/page", "/page/search"], hasBeenRead), Is.EqualTo("/bars/address"));
+        Assert.That(await Keyboard(["/page/search", "/note/restore"], hasBeenRead), Is.EqualTo("/page/search"), "a note beside the page says it too");
+        Assert.That(await Keyboard([], hasBeenRead), Is.Null);
+    }
+
+    [Test]
+    public async Task ADialogInUseHasTheKeyboard()
+    {
+        Assert.That(await Keyboard(["/bars/address", "/dialog/save"], isDialogInUse: true), Is.EqualTo("/dialog/save"));
+        Assert.That(await Keyboard(["/bars/address"], hasBeenRead: true, isDialogInUse: true), Is.EqualTo("/dialog"), "nothing in it says so");
+        Assert.That(await Keyboard(["/bars/address", "/dialog/save"]), Is.EqualTo("/bars/address"), "it is not in use");
+    }
 }

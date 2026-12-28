@@ -52,7 +52,7 @@ public sealed class WindowsSoundCuePlayer : ISoundCuePlayer
         _appState = appState ?? throw new ArgumentNullException(nameof(appState));
     }
 
-    public void Play(SoundCue cue) => Play(MapCue(cue));
+    public void Play(SoundCue cue, bool isAwaited = false) => Play(MapCue(cue), isAwaited);
 
     public void PlayError() => Play(ExtendedSoundCue.Error);
     public void PlaySessionClosed() => Play(ExtendedSoundCue.SessionClosed);
@@ -60,9 +60,9 @@ public sealed class WindowsSoundCuePlayer : ISoundCuePlayer
     public void PlayNoted() => Play(ExtendedSoundCue.Noted);
     public void PlayTick() => Play(ExtendedSoundCue.Tick);
 
-    public void Play(ExtendedSoundCue cue)
+    public void Play(ExtendedSoundCue cue, bool isAwaited = false)
     {
-        if (!_appState.EnableChimes) return;
+        if (!isAwaited && !_appState.EnableChimes) return;
 
         byte[] wav;
         WaveOutEvent? oldOut;

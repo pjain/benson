@@ -30,7 +30,13 @@ struct FinishGate {
 
     /// A step that was taken to find something out. A command that worked and wrote nothing leaves nothing to read.
     static func hasToBeRead(_ one: StepOutcome) -> Bool {
-        outputOps.contains(one.step.op) && !(one.ok && ["shell", "applescript"].contains(one.step.op) && one.detail == CommandRun.nothing)
+        let step = one.step
+        switch step.op {
+        case "shell", "applescript": return !(one.ok && one.detail == CommandRun.nothing)
+        case "mcp_call": return SafetyGate.isLookUpTool(step.tool ?? step.target ?? "")
+        case "background": return step.kind == "show"
+        default: return outputOps.contains(step.op)
+        }
     }
 
     struct Facts {
@@ -39,6 +45,8 @@ struct FinishGate {
         let now: ScreenDigest?
         /// Everything the reply did on screen was to open an app or a page.
         let onlyWentSomewhere: Bool
+        /// The last step closed something, and what shows now was behind it. Nothing there was opened by a step.
+        var showsWhatWasBehind = false
         let executed: Int
         /// A press that was left out, in words for the model.
         let leftOut: String?
@@ -80,7 +88,7 @@ struct FinishGate {
 
     /// Why the task goes on, in words for the model, empty when they have been told already. nil when it is finished.
     mutating func objection(_ facts: Facts) -> String? {
-        if let seen = facts.seen, let now = facts.now, let open = gate.stillOpen(seen: seen, now: now, arrivedOnly: facts.onlyWentSomewhere || facts.isSaved == true) { return open }
+        if let seen = facts.seen, let now = facts.now, let open = gate.stillOpen(seen: seen, now: now, arrivedOnly: facts.onlyWentSomewhere || facts.showsWhatWasBehind || facts.isSaved == true) { return open }
         if let leftOut = facts.leftOut { return "NOT DONE YET: \(leftOut). If the request is complete, reply more_steps:false with no actions." }
         if facts.isWorking, !toldWorking {
             toldWorking = true
@@ -117,10 +125,18 @@ extension StepRun {
     /// What the finish gate goes by. To be asked once the screen is at rest after the last step.
     func facts(severalParts: Bool, sent: Bool = false, isStillInBox: Bool = false, saveCommand: String? = nil) async -> FinishGate.Facts {
         FinishGate.Facts(
-            seen: watch.seenDigest, now: watch.nowDigest, onlyWentSomewhere: touchedScreen && onlyWentSomewhere, executed: executed, leftOut: leftOut,
+            seen: watch.seenDigest, now: watch.nowDigest, onlyWentSomewhere: touchedScreen && onlyWentSomewhere,
+            showsWhatWasBehind: Self.showsWhatWasBehind(after: last?.step, seen: watch.seenDigest, now: watch.nowDigest), executed: executed, leftOut: leftOut,
             missed: lastStepMissed && !sent, isWorking: watch.isWorkingOnIt, isSaved: watch.document != nil && saves(saveCommand) ? watch.isSaved : nil,
             staysOpen: await staysOpen(saveCommand), isStillInBox: isStillInBox, severalParts: severalParts
         )
+    }
+
+    /// Another window or tab is in front since the step that closed one. A question of the thing itself ("Save the draft?")
+    /// comes in the same window.
+    nonisolated static func showsWhatWasBehind(after step: ActionStep?, seen: ScreenDigest?, now: ScreenDigest?) -> Bool {
+        guard let step, StepExpectation.closes(step), let seen, let now else { return false }
+        return seen.app != now.app || seen.window != now.window
     }
 
     private func staysOpen(_ saveCommand: String?) async -> (dialog: String, tookSave: Bool)? {

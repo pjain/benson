@@ -123,6 +123,40 @@ public static class KeySyms
         return false;
     }
 
+    /// <summary>The name that X and the desktop portal have for a key, such as "F5", "Page_Up" or "semicolon".</summary>
+    public static string XkbName(uint keysym) => keysym switch
+    {
+        >= 'a' and <= 'z' or >= 'A' and <= 'Z' or >= '0' and <= '9' => ((char)keysym).ToString(),
+        >= 0xffbe and <= 0xffd5 => $"F{keysym - 0xffbe + 1}",
+        Space => "space",
+        Escape => "Escape",
+        Return => "Return",
+        0xff09 => "Tab",
+        0xff08 => "BackSpace",
+        0xffff => "Delete",
+        0xff63 => "Insert",
+        0xff50 => "Home",
+        0xff57 => "End",
+        0xff55 => "Page_Up",
+        0xff56 => "Page_Down",
+        0xff51 => "Left",
+        0xff52 => "Up",
+        0xff53 => "Right",
+        0xff54 => "Down",
+        '-' => "minus",
+        '=' => "equal",
+        '[' => "bracketleft",
+        ']' => "bracketright",
+        '\\' => "backslash",
+        ';' => "semicolon",
+        '\'' => "apostrophe",
+        ',' => "comma",
+        '.' => "period",
+        '/' => "slash",
+        '`' => "grave",
+        _ => $"U{(keysym >= 0x01000000 ? keysym - 0x01000000 : keysym):X4}"
+    };
+
     /// <summary>
     /// Keysym for a Unicode code point: Latin-1 printable characters use their code point,
     /// newline and tab use Return and Tab, everything else uses the Unicode keysym range (0x01000000 + code point).

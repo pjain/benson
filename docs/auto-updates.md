@@ -27,6 +27,10 @@ Run these on your Mac, in the repository folder.
 
 That is all. Tag a release as you always do. If the public key or the secret is missing, or the two do not belong together, the release stops in its first minute and says so.
 
+## Say what is new
+
+Before you tag a release, write its lines in `Resources/Shared/whats-new.json`: the version, and one to four short lines for each system. Leave `important` empty, or say in one sentence what the update mends if nobody should wait with it. A release whose lines are missing, or are still about the last version, stops in its first minute too.
+
 ## Keep the key safe
 
 - **If you lose it,** no installed copy accepts another update. Everyone has to download the next version by hand once.
@@ -37,14 +41,16 @@ That is all. Tag a release as you always do. If the public key or the secret is 
 ## What people see
 
 - v0.5.12 and earlier only show a link. People install the next version by hand once.
-- That version asks. On the Mac it shows a switch, **Update automatically**, which is already on and counts once they press Continue. On Windows and Linux it asks "Keep Benson up to date automatically?" New people see it as a step in setup. People who already did setup see it once in a small window, when Benson is idle.
-- Until they agree, nothing is downloaded or installed, and new releases show the link as before. Turning the switch off, "No, just tell me" and closing the question are the same. Benson does not ask again.
+- That version asks. It shows a switch, **Update automatically**, which is already on and counts once they press Continue (in setup on Linux, Finish setup). New people see it as a step in setup. People who already did setup see it once in a small window, when Benson is idle.
+- Until they agree, nothing is downloaded or installed by itself, and a new release only shows its card and a line in the menu. Turning the switch off and closing the question are the same. Benson does not ask again.
 - Settings has one switch, **Update automatically**. It shows their answer and can change it. Turning it off also throws away an update that was waiting.
 - An update downloads in the background, and Settings says so. Once it is ready, **Restart to update** installs it right away.
 - Otherwise it installs when Benson quits, or by itself when nobody is using Benson: after one minute if nothing was said since Benson started, and after ten minutes if a restart would cost something (the conversation, or a Settings window left open). It never does so while Benson is listening, working, recording or asking something, while someone is using its Settings, or while the screen is locked.
-- After an update, Benson says once which version it is now on.
+- After an update, a small card under Benson's bar says once what is new, with a button to write to us. It waits until Benson is not in use and someone is at the computer, and goes away by itself.
+- With automatic updates off, the card comes before the update instead, with **Update now**. That downloads, checks and installs this one version, whatever the switch says. Nobody sees two cards for one version.
+- An update that should not wait says why on its card, and asks everybody, also people with automatic updates on. "Later" brings it back the next day.
 - On Windows and Linux an update also waits while another app, such as an editor, has Benson's MCP server open. Replacing the files under it would break that server.
-- On Linux with Wayland it installs only on quit, because a restart could make the desktop ask for screen access again.
+- On Linux with Wayland it installs only on quit, because a restart could make the desktop ask for screen access again. So a card says that it is ready, with **Restart to update**. It goes away by itself, and comes back once a day until the update is in.
 - Copies in a read-only folder, or from a package manager, show the link.
 - A copy you build yourself asks too. Turn it off if you want to keep it: otherwise it is replaced with the next release.
 

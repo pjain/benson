@@ -11,14 +11,16 @@ namespace Benson.Core.Networking;
 public static class OpenRouterCatalog
 {
     public const string BaseUrl = "https://openrouter.ai/api/v1";
-    public const string DefaultModel = "anthropic/claude-haiku-5.5";
+    /// <summary>For everybody who sets up OpenRouter: the fastest, and only at services that keep nothing. Until 1.1.1 it was
+    /// Haiku. Settings from then name it and keep it: another model costs something else and sends what they say somewhere else.</summary>
+    public const string DefaultModel = DeepSeekFlashModel;
+    public const string HaikuModel = "anthropic/claude-haiku-5.5";
     /// <summary>DeepSeek V4.1 Flash of 14 December 2026. It takes pictures and calls tools.</summary>
     public const string DeepSeekFlashModel = "deepseek/deepseek-v4.1-flash-1214";
     public const string AppTitle = "Benson";
     public const string AppReferer = "https://github.com/kenveroworks/benson";
 
     private const int MaxCatalogBytes = 16 * 1024 * 1024;
-    private static readonly Uri ModelsEndpointUri = new($"{BaseUrl}/models");
 
     /// <summary>A model that Settings offers with one press.</summary>
     /// <param name="OnFastestService">OpenRouter is asked for the fastest service that runs the model, which costs more, and only among those that keep no data.</param>
@@ -27,18 +29,38 @@ public static class OpenRouterCatalog
 
     public static IReadOnlyList<QuickPick> QuickPicks { get; } =
     [
-        new(DefaultModel, "Claude Haiku 5.5 (cheapest)"),
-        new(DeepSeekFlashModel, "DeepSeek V4.1 Flash (fastest)", OnFastestService: true, FastestPrice: new(0.375e-6, 1.50e-6))
+        new(DeepSeekFlashModel, "DeepSeek V4.1 Flash (recommended)", OnFastestService: true, FastestPrice: new(0.375e-6, 1.50e-6)),
+        new(HaikuModel, "Claude Haiku 5.5 (cheapest)")
     ];
 
     /// <summary>The only companies that may run the DeepSeek quick pick. OpenRouter's lists of 25 December 2026 (GET /providers,
     /// GET /endpoints/zdr) name each of them as American, and as keeping no data. DeepSeek itself is not among them.</summary>
     public static IReadOnlyList<string> FastestServices { get; } = ["fireworks", "baseten", "inference-net", "modal", "morph", "together"];
 
-    public const string QuickPickNote = "DeepSeek costs more per task. Zero data retention: it runs only at American companies that store nothing, never at DeepSeek itself.";
+    public const string QuickPickNote = "DeepSeek runs on OpenRouter’s ultrafast tier, so it is the fastest and costs a little more per task. Zero data retention: it runs only at American companies that store nothing, never at DeepSeek itself.";
 
-    public static bool RunsOnFastestService(string? modelId) =>
-        QuickPicks.Any(p => p.OnFastestService && p.Id.Equals(modelId?.Trim(), StringComparison.OrdinalIgnoreCase));
+    /// <summary>A readable name for a model ID: "claude-haiku-5-5" is "Claude Haiku 5.5", "openai/gpt-6.1-terra" is "GPT-6.1 Terra".</summary>
+    public static string DisplayName(string modelId)
+    {
+        if (QuickPicks.FirstOrDefault(p => p.Id.Equals(modelId.Trim(), StringComparison.OrdinalIgnoreCase)) is { } pick) return pick.Title.Split(" (")[0];
+        string id = modelId.Trim();
+        id = id[(id.LastIndexOf('/') + 1)..].Split(':')[0];
+        var words = new List<string>();
+        foreach (string token in id.Split(['-', '_', ' '], StringSplitOptions.RemoveEmptyEntries))
+        {
+            // Dated snapshots ("20250929") say nothing to a person.
+            if (token.Length >= 6 && token.All(char.IsAsciiDigit)) continue;
+            bool startsWithDigit = char.IsAsciiDigit(token[0]);
+            string? last = words.LastOrDefault();
+            if (last == "GPT" && startsWithDigit) words[^1] = $"GPT-{token}";
+            else if (token.Length <= 2 && token.All(char.IsAsciiDigit) && last is { Length: <= 2 } && last.All(char.IsAsciiDigit)) words[^1] = $"{last}.{token}";
+            else if (token.Equals("gpt", StringComparison.OrdinalIgnoreCase)) words.Add("GPT");
+            // How many parameters: "72b" is "72B".
+            else if (startsWithDigit && token[^1] is 'b' or 'B') words.Add(token.ToUpperInvariant());
+            else words.Add(char.ToUpperInvariant(token[0]) + token[1..]);
+        }
+        return words.Count == 0 ? modelId : string.Join(' ', words);
+    }
 
     public static bool IsOpenRouter(Uri? endpointUri) =>
         endpointUri is { IsAbsoluteUri: true } uri &&
@@ -212,9 +234,9 @@ public static class OpenRouterCatalog
     /// <summary>
     /// Builds the read-only catalog discovery GET request (sends ranking headers, never sends an API key).
     /// </summary>
-    public static HttpRequestMessage BuildFetchRequest()
+    public static HttpRequestMessage BuildFetchRequest(string list = "models")
     {
-        var req = new HttpRequestMessage(HttpMethod.Get, ModelsEndpointUri)
+        var req = new HttpRequestMessage(HttpMethod.Get, $"{BaseUrl}/{list}")
         {
             Version = HttpVersion.Version20,
             VersionPolicy = HttpVersionPolicy.RequestVersionOrLower
@@ -233,7 +255,16 @@ public static class OpenRouterCatalog
     public static async Task<Catalog> FetchCatalogAsync(HttpClient httpClient, CancellationToken ct = default)
     {
         ArgumentNullException.ThrowIfNull(httpClient);
-        using var req = BuildFetchRequest();
+        var catalog = ParseCatalog(await FetchListAsync(httpClient, "models", ct).ConfigureAwait(false));
+        if (catalog.ChatModels.Count == 0)
+            throw new InvalidOperationException("OpenRouter catalog returned no compatible vision tool-calling models.");
+
+        return catalog;
+    }
+
+    internal static async Task<ReadOnlyMemory<byte>> FetchListAsync(HttpClient httpClient, string list, CancellationToken ct = default)
+    {
+        using var req = BuildFetchRequest(list);
         using var resp = await httpClient.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
         if (resp.StatusCode != HttpStatusCode.OK)
             throw new HttpRequestException($"OpenRouter catalog request failed with HTTP {(int)resp.StatusCode}.", null, resp.StatusCode);
@@ -254,11 +285,7 @@ public static class OpenRouterCatalog
             ms.Write(buffer, 0, read);
         }
 
-        var catalog = ParseCatalog(ms.GetBuffer().AsMemory(0, (int)ms.Length));
-        if (catalog.ChatModels.Count == 0)
-            throw new InvalidOperationException("OpenRouter catalog returned no compatible vision tool-calling models.");
-
-        return catalog;
+        return ms.GetBuffer().AsMemory(0, (int)ms.Length);
     }
 
     public static async Task<IReadOnlyList<Model>> FetchAsync(CancellationToken ct = default) =>
@@ -297,10 +324,10 @@ public static class OpenRouterCatalog
         return null;
     }
 
-    private static string? TryGetString(JsonElement obj, string name) =>
+    internal static string? TryGetString(JsonElement obj, string name) =>
         obj.TryGetProperty(name, out var prop) && prop.ValueKind == JsonValueKind.String ? prop.GetString() : null;
 
-    private static bool JsonArrayContainsString(JsonElement obj, string propertyName, string expected)
+    internal static bool JsonArrayContainsString(JsonElement obj, string propertyName, string expected)
     {
         if (!obj.TryGetProperty(propertyName, out var arr) || arr.ValueKind != JsonValueKind.Array)
             return false;

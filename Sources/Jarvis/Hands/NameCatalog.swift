@@ -138,13 +138,19 @@ public enum NameCatalog {
         return out
     }
 
+    /// The names a title is made of: "Home / X", "work — caffeinate ◂ claude — 80×24" (a terminal, with what runs in it).
+    static func names(inTitle title: String) -> [String] {
+        var parts = title.components(separatedBy: CharacterSet(charactersIn: "|·—–◂▸"))
+        for mark in [" - ", " / "] { parts = parts.flatMap { $0.components(separatedBy: mark) } }
+        return parts.flatMap(NameMatcher.names(in:))
+    }
+
     /// Open tabs, by site and by title.
     static func tabs(_ tabs: [(title: String, url: String)]) -> [NamedThing] {
         tabs.flatMap { tab -> [NamedThing] in
             let host = host(of: tab.url)
             guard !host.isEmpty else { return [] }
-            let titles = tab.title.components(separatedBy: CharacterSet(charactersIn: "|·—–")).flatMap { $0.components(separatedBy: " - ") }
-            return (NameMatcher.names(in: host).filter { $0 != host } + titles.flatMap(NameMatcher.names(in:))).map {
+            return (NameMatcher.names(in: host).filter { $0 != host } + names(inTitle: tab.title)).map {
                 NamedThing(name: $0, shown: tab.title.isEmpty ? host : tab.title, place: .tab, target: .tab(tab.title.isEmpty ? host : tab.title))
             }
         }
@@ -158,8 +164,7 @@ public enum NameCatalog {
                 return [NamedThing(name: window.appName, shown: window.appName, place: .tab, target: .window(window.appName))]
             }
             let shown = window.title.isEmpty ? window.appName : "\(window.title.prefix(48)), \(window.appName)"
-            let titles = window.title.components(separatedBy: CharacterSet(charactersIn: "|·—–")).flatMap { $0.components(separatedBy: " - ") }
-            return ([window.appName] + titles.flatMap(NameMatcher.names(in:))).filter { !$0.isEmpty }.map {
+            return ([window.appName] + names(inTitle: window.title)).filter { !$0.isEmpty }.map {
                 NamedThing(name: $0, shown: shown, place: .tab, target: .window(shown))
             }
         }
@@ -177,6 +182,7 @@ public enum NameCatalog {
             case .window: kind = "open window"
             case .app: kind = "app"
             case .site: kind = "site"
+            case .miniApp: kind = "mini app"
             }
             return "\"\(thing.shown.prefix(60))\" (\(kind))"
         }.joined(separator: ", ")

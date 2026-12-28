@@ -361,6 +361,15 @@ public class ScreenWatchTests
     }
 
     [Test]
+    public async Task AControlFurtherUpIsScrolledToAsWell()
+    {
+        _app.Below.AddRange([Button("Help", 40, 2400), Button("Filters", 40, -900) with { IsAbove = true }]);
+        var w = _app.Watch();
+        Assert.That((await Find(w, "Filters")).Node?.Y, Is.EqualTo(300));
+        Assert.That(_app.Scrolled, Is.EqualTo(new[] { "Filters" }));
+    }
+
+    [Test]
     public async Task WhatTheAppDoesNotListIsLookedForInThePicture()
     {
         var w = _app.Watch();
@@ -1490,6 +1499,47 @@ public class ScreenWatchTests
         Assert.That(w.IsOutdated(), Is.True);
     }
 
+    /// <summary>A terminal turns a mark in its title and on its tabs while something works in it.</summary>
+    [TestCase("\u25D0", "\u25D1")]
+    [TestCase("\u2802", "\u2733")]
+    [TestCase("", "\u2022")]
+    [TestCase("|", "/")]
+    public void AnotherSignWithTheSameWordsIsNoNewScreen(string was, string now)
+    {
+        void Draw(string sign, string words)
+        {
+            _app.Title = $"code {sign} {words}";
+            _app.Set(Button($"~/code {sign} {words}", 100, 10) with { Role = "TabItem" }, Button($"~/notes {sign} Notes", 300, 10) with { Role = "TabItem" }, Text($"code {sign} {words}, 80 by 24", 100, 60));
+        }
+        foreach (bool afterAStep in new[] { false, true })
+        {
+            Draw(was, "Fix the bug");
+            var w = afterAStep ? WatchAfterAPress() : _app.Watch();
+            Draw(now, "Fix the bug");
+            Assert.That(w.IsOutdated(), Is.False, $"after a step: {afterAStep}");
+            if (!afterAStep) continue;
+            Draw(now, "Write the tests");
+            Assert.That(w.IsOutdated(), Is.True, "other words");
+        }
+    }
+
+    [TestCase("letter.txt", "\u2022 letter.txt", true)]
+    [TestCase("Inbox (2)", "Inbox (3)", false)]
+    [TestCase("+", "-", false, Description = "without words the sign is the name")]
+    [TestCase("", "\u2022", false)]
+    public void OnlyTheWordsOfATitleCount(string a, string b, bool isSame) => Assert.That(ScreenChange.SaysTheSame(a, b), Is.EqualTo(isSame));
+
+    [Test]
+    public void TheModelIsStillToldOfAnotherSign()
+    {
+        var w = _app.Watch();
+        _app.Set(Button("\u2606 Star", 100, 100));
+        w.Show(_app.CaptureFrontmostSnapshot(120), [], 120);
+        _app.Set(Button("\u2605 Star", 100, 100));
+        w.EnsureFresh(-1);
+        Assert.That(w.ChangeSinceLook().IsEmpty, Is.False);
+    }
+
     // ---------------- lists to choose from ----------------
 
     private static AXNodeSnapshot Choice(string name, int y) => Button(name, 100, y) with { Role = "MenuItem", InPopup = true };
@@ -1640,7 +1690,6 @@ public class ScreenWatchTests
     [TestCase("Size 1", 20, 53, -1, 34, Description = "14 show above")]
     [TestCase("Size 13", 30, 53, 0, 30, Description = "enough shows")]
     [TestCase("Size 13", 10, 0, 1, 10, Description = "the list does not move: it is as it is")]
-    [TestCase("13", 10, 53, 1, 34, Description = "the only one in view that holds the words")]
     public async Task AnOptionThatIsCutOff_IsBroughtIntoViewBeforeItIsChosen(string words, int further, int perClick, int turn, int shows)
     {
         var w = _app.Watch();
@@ -1669,10 +1718,15 @@ public class ScreenWatchTests
     [TestCase("German", null)]
     [TestCase("Dutch", "Dutch (Belgium)")]
     [TestCase("German (Germany)", "German (Germany)")]
+    [TestCase("Zell", "Zell", Description = "'Upper Zell' is in view")]
+    [TestCase("Berg", null, Description = "'Upper Berg' is in view, and 'Lower Berg' is not")]
+    [TestCase("Moor", "Upper Moor")]
+    [TestCase("13", "Size 13")]
     public async Task AnOptionThatOnlyHoldsTheWordsIsTakenWhenThereIsNoOther(string words, string? chosen)
     {
         var names = Sizes;
         (names[14], names[25], names[55]) = ("Dutch (Belgium)", "German (Austria)", "German (Germany)");
+        (names[2], names[40], names[3], names[41], names[4]) = ("Upper Zell", "Zell", "Upper Berg", "Lower Berg", "Upper Moor");
         var w = _app.Watch();
         w.BeforeInput(Expected.Nothing, w.Seen.Nodes[0]);
         var list = new ScrolledList(_app, names);
@@ -1681,6 +1735,23 @@ public class ScreenWatchTests
 
         Assert.That(found.Option?.Title, Is.EqualTo(chosen));
         if (chosen is null) Assert.That(found.Offered, Is.EqualTo(names));
+    }
+
+    /// <summary>Here the app tells the whole list, also what is out of view, so nothing has to be scrolled.</summary>
+    [TestCase("Zell", "Zell")]
+    [TestCase("Berg", null)]
+    [TestCase("Moor", "Upper Moor")]
+    [TestCase("Friday", "Friday 8 January", Description = "it begins with the words, and the next one is not in view")]
+    [TestCase("4", "4", Description = "'4 guests' is in view")]
+    public async Task AnOptionOfTheVeryNameComesBeforeALongerOneInView(string words, string? chosen)
+    {
+        var w = _app.Watch();
+        w.BeforeInput(Expected.Nothing, w.Seen.Nodes[0]);
+        _app.Add(Choice("Upper Zell", 40), Choice("Upper Berg", 60), Choice("Upper Moor", 80), Choice("Friday 8 January", 100), Choice("4 guests", 120));
+        _app.Below.AddRange([ScriptedApp.Unseen("Lower Berg"), ScriptedApp.Unseen("Zell"), ScriptedApp.Unseen("Friday 15 January"), ScriptedApp.Unseen("4")]);
+        var found = await w.FindOptionAsync(words, 1500, CancellationToken.None, wheel: (_, _) => Assert.Fail("scrolled"));
+        Assert.That(found.Option?.Title, Is.EqualTo(chosen));
+        if (chosen is null) Assert.That(found.Offered, Does.Contain("Upper Berg").And.Contain("Lower Berg"));
     }
 
     [Test]
@@ -1694,19 +1765,21 @@ public class ScreenWatchTests
         Assert.That(found.Offered, Is.EqualTo(new[] { "Small", "Medium", "Large" }));
     }
 
-    [Test]
-    public async Task WhenTheWheelMovesThePageAndNotTheList_ItIsTurnedBack()
+    [TestCase("Huge", null)]
+    [TestCase("Berg", "Upper Berg")]
+    public async Task WhenTheWheelMovesThePageAndNotTheList_ItIsTurnedBack(string words, string? chosen)
     {
         var w = _app.Watch();
         w.BeforeInput(Expected.Nothing, w.Seen.Nodes[0]);
-        _app.Add(Choice("Small", 100), Choice("Medium", 120), Choice("Large", 140));
+        _app.Add(Choice("Small", 100), Choice("Upper Berg", 120), Choice("Large", 140));
         var turns = new List<int>();
-        var found = await w.FindOptionAsync("Huge", 1500, CancellationToken.None, wheel: (_, clicks) =>
+        var found = await w.FindOptionAsync(words, 1500, CancellationToken.None, wheel: (_, clicks) =>
         {
             turns.Add(clicks);
             _app.In(20, () => _app.Set([.. _app.Controls.Select(c => c with { Y = c.Y - clicks * 10 })]));
         });
-        Assert.That(found.Option, Is.Null);
+        Assert.That(found.Option?.Title, Is.EqualTo(chosen));
+        Assert.That(found.Option?.Y, Is.EqualTo(chosen is null ? null : 120));
         Assert.That(turns, Has.Count.EqualTo(2));
         Assert.That(turns.Sum(), Is.Zero);
     }
@@ -1777,16 +1850,27 @@ public class ScreenWatchTests
     // ---------------- what is told afterwards ----------------
 
     [Test]
-    public void WhatIsFurtherDownIsNamedOnceAndNotWithoutEnd()
+    public void WhatIsOutsideThePictureIsNamedOnceAndNotWithoutEnd()
     {
-        Assert.That(ScreenReceipt.Below([]), Is.Null);
-        Assert.That(ScreenReceipt.Below([Button("", 0, 0), Button("•", 0, 0)]), Is.Null, "nothing the model could name");
-        Assert.That(ScreenReceipt.Below([Button("Terms", 0, 900), Button("Terms", 0, 940), Button("Help", 0, 980)]), Is.EqualTo(
-            "FURTHER DOWN THE PAGE, not in the picture (3 controls; `press` scrolls to them): 'Terms', 'Help'"));
-        string many = ScreenReceipt.Below([.. Enumerable.Range(0, 80).Select(i => Button($"Link {i}", 0, 900 + i))])!;
-        Assert.That(many.Split("'Link ").Length - 1, Is.EqualTo(30));
+        static List<AXNodeSnapshot> Below(int count) => [.. Enumerable.Range(0, count).Select(i => Button($"Link {i}", 0, 900 + i))];
+        static List<AXNodeSnapshot> Above(int count) => [.. Enumerable.Range(0, count).Select(i => Button($"Row {i}", 0, -40 - i) with { IsAbove = true })];
+        static (int Below, int Above) Named(params AXNodeSnapshot[] rest)
+        {
+            string told = ScreenReceipt.OutsideThePicture(rest)!;
+            return (told.Split("'Link ").Length - 1, told.Split("'Row ").Length - 1);
+        }
 
-        string all = ScreenReceipt.Below([.. Enumerable.Range(0, 269).Select(i => ScriptedApp.Unseen($"Language {i}"))])!;
+        Assert.That(ScreenReceipt.OutsideThePicture([]), Is.Null);
+        Assert.That(ScreenReceipt.OutsideThePicture([Button("", 0, 0), Button("•", 0, 0)]), Is.Null, "nothing the model could name");
+        Assert.That(ScreenReceipt.OutsideThePicture([Button("Terms", 0, 900), Button("Terms", 0, 940), Button("Help", 0, 980)]), Is.EqualTo(
+            "FURTHER DOWN THE PAGE, not in the picture (3 controls; `press` scrolls to them): 'Terms', 'Help'"));
+        Assert.That(ScreenReceipt.OutsideThePicture([Button("Help", 0, 980), Button("Filters", 0, -20) with { IsAbove = true }, Button("Sort", 0, -60) with { IsAbove = true }]), Is.EqualTo(
+            "FURTHER DOWN THE PAGE, not in the picture (1 controls; `press` scrolls to them): 'Help'\nFURTHER UP THE PAGE, not in the picture (2 controls; `press` scrolls to them): 'Filters', 'Sort'"));
+        Assert.That(ScreenReceipt.OutsideThePicture([Button("Filters", 0, -20) with { IsAbove = true }]), Does.StartWith("FURTHER UP THE PAGE"));
+        Assert.That(Named([.. Below(80), .. Above(80)]), Is.EqualTo((30, 10)));
+        Assert.That(Named([.. Below(5), .. Above(80)]), Is.EqualTo((5, 25)), "there is room for more of what is above");
+
+        string all = ScreenReceipt.OutsideThePicture([.. Enumerable.Range(0, 269).Select(i => ScriptedApp.Unseen($"Language {i}"))])!;
         Assert.That(all, Does.StartWith("MORE IN THE OPEN LIST, by name only (269 entries; `press` chooses one, also when it is out of view): 'Language 0', "));
         Assert.That(all, Does.EndWith("'Language 268'"), "a list to choose from is told whole");
     }

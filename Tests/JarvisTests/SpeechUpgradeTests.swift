@@ -155,16 +155,49 @@ final class SpeechUpgradeTests: XCTestCase {
     // MARK: - Transcription modes
 
     func testModeTextIsPlain() {
-        XCTAssertEqual(TranscriptionMode.allCases.map(\.title), ["On this Mac", "Hybrid", "Cloud"])
+        XCTAssertEqual(TranscriptionMode.allCases.map(\.title), ["On this Mac", "Hybrid"])
         XCTAssertEqual(TranscriptionMode.local.detail, "Free and private.")
         XCTAssertEqual(TranscriptionMode.hybrid.detail, "Sends only unclear speech to the cloud.")
-        XCTAssertEqual(TranscriptionMode.cloud.detail, "Most accurate. Sends all your speech.")
         for mode in TranscriptionMode.allCases {
             XCTAssertFalse((mode.title + mode.detail).contains("\u{2014}"), "no em dashes in UI text")
         }
         XCTAssertEqual(SettingsIndex.entry(withID: "voice.transcription")?.page, .voice)
         XCTAssertTrue(SettingsSearch.results(for: "cloud").contains(SettingsIndex.transcription))
         XCTAssertTrue(SettingsSearch.results(for: "groq").isEmpty, "the old Groq key stays out of Settings")
+    }
+
+    func testTheOldCloudChoiceBecomesHybrid() {
+        XCTAssertEqual(TranscriptionMode(saved: "cloud"), .hybrid)
+        XCTAssertEqual(TranscriptionMode(saved: "hybrid"), .hybrid)
+        XCTAssertEqual(TranscriptionMode(saved: "local"), .local)
+        XCTAssertEqual(TranscriptionMode(saved: nil), .local)
+        XCTAssertEqual(TranscriptionMode(saved: "something else"), .local)
+    }
+
+    /// "[keyboard clacking] Hey, Benson" was typed as it stood.
+    func testSoundsAreTakenOutOfTheWords() {
+        func heard(_ raw: String) -> CloudTranscriptionClient.Response? {
+            CloudTranscriptionClient.parseResponse(try! JSONSerialization.data(withJSONObject: ["text": raw]))
+        }
+        var reply = heard("[keyboard clacking] Hey, Benson, can you hear me?")
+        XCTAssertEqual(reply?.text, "Hey, Benson, can you hear me?")
+        XCTAssertEqual(reply?.sounds, ["keyboard clacking"])
+        reply = heard("Tell Sam [door slams] I am late [sighs].")
+        XCTAssertEqual(reply?.text, "Tell Sam I am late.")
+        XCTAssertEqual(reply?.sounds, ["door slams", "sighs"])
+        reply = heard("[music], play the next one")
+        XCTAssertEqual(reply?.text, "play the next one")
+        // Only sounds, or sounds and one of the phrases Whisper makes of silence: nothing was said.
+        XCTAssertEqual(heard("[keyboard clacking]")?.text, "")
+        XCTAssertEqual(heard("[music] Thank you.")?.text, "")
+        // What people dictate stays as it is.
+        XCTAssertEqual(heard("[music] [laughs] open the .env file")?.text, "open the .env file")
+        for said in ["Open YouTube.", "Meet Sam (the tall one) at 5", "...and then?", "open .env , please", "set array[0] to 4", "tick [x] and [ ]"] {
+            XCTAssertEqual(heard(said)?.text, said)
+            XCTAssertEqual(heard(said)?.sounds, [])
+        }
+        XCTAssertNil(HeardSounds.note([]))
+        XCTAssertEqual(HeardSounds.note(["rain", "a dog"])?.contains("rain, a dog"), true)
     }
 
     func testProviderOrderIsOpenRouterThenOpenAIThenGroq() {
@@ -178,7 +211,7 @@ final class SpeechUpgradeTests: XCTestCase {
     }
 
     func testWhenAudioMayLeaveTheMac() {
-        func decide(_ mode: TranscriptionMode, provider: CloudTranscriptionProvider? = .openRouter, conf: Float? = 0.9,
+        func decide(_ mode: TranscriptionMode, conf: Float? = 0.9, provider: CloudTranscriptionProvider? = .openRouter,
                     text: Bool = true, samples: Int = 32_000, secure: Bool = false, overLimit: Bool = false) -> CloudTranscriptionPolicy.Decision {
             CloudTranscriptionPolicy.decide(mode: mode, provider: provider, localConfidence: conf, localHasText: text,
                                             audioSamples: samples, secureFieldFocused: secure, overDailyLimit: overLimit)
@@ -187,12 +220,10 @@ final class SpeechUpgradeTests: XCTestCase {
         XCTAssertEqual(decide(.hybrid, conf: 0.69), .send(.openRouter, .hybridLowConfidence(0.69)))
         XCTAssertEqual(decide(.hybrid, conf: 0.70), .keepLocal(.confident))
         XCTAssertEqual(decide(.hybrid, conf: nil), .send(.openRouter, .hybridNoLocalResult))
-        XCTAssertEqual(decide(.cloud, conf: 0.99), .send(.openRouter, .cloudMode))
-        XCTAssertEqual(decide(.cloud, provider: nil), .keepLocal(.noKey))
-        XCTAssertEqual(decide(.cloud, secure: true), .keepLocal(.secureField), "never while a password field is in use")
-        XCTAssertEqual(decide(.hybrid, conf: 0.2, secure: true), .keepLocal(.secureField))
-        XCTAssertEqual(decide(.cloud, overLimit: true), .keepLocal(.dailyLimit))
-        XCTAssertEqual(decide(.cloud, samples: 1_000), .keepLocal(.tooShort))
+        XCTAssertEqual(decide(.hybrid, conf: 0.2, provider: nil), .keepLocal(.noKey))
+        XCTAssertEqual(decide(.hybrid, conf: 0.2, secure: true), .keepLocal(.secureField), "never while a password field is in use")
+        XCTAssertEqual(decide(.hybrid, conf: 0.2, overLimit: true), .keepLocal(.dailyLimit))
+        XCTAssertEqual(decide(.hybrid, conf: 0.2, samples: 1_000), .keepLocal(.tooShort))
     }
 
     // MARK: - Requests and replies
@@ -240,7 +271,7 @@ final class SpeechUpgradeTests: XCTestCase {
     // MARK: - Mode behaviour end to end (stubbed network, no real key)
 
     @MainActor
-    func testHybridSendsOnlyUnclearSpeechAndCloudSendsEverythingWithLocalFallback() async throws {
+    func testHybridSendsOnlyUnclearSpeechAndFallsBackToThisMac() async throws {
         let state = AppState.shared
         let savedMode = state.transcriptionMode
         let savedKey = state.hasOpenRouterKey
@@ -288,24 +319,26 @@ final class SpeechUpgradeTests: XCTestCase {
         XCTAssertEqual(result.text, "Switch to Slack and open the design channel.")
         XCTAssertEqual(StubTranscriptionProtocol.requests, 1)
 
-        state.transcriptionMode = .cloud
-        result = await run(pass(0.99))
-        XCTAssertTrue(result.usedCloud)
+        // Sounds stay out of the words and travel beside them.
+        StubTranscriptionProtocol.reply = (200, #"{"text":"[door slams] Switch to Slack."}"#, 0)
+        result = await run(pass(0.4))
+        XCTAssertEqual(result.text, "Switch to Slack.")
+        XCTAssertEqual(result.sounds, ["door slams"])
         XCTAssertEqual(StubTranscriptionProtocol.requests, 2)
         // A password field: nothing is sent.
         CommandTranscriber.isSecureFieldFocused = { true }
-        result = await run(pass(0.99))
+        result = await run(pass(0.4))
         XCTAssertFalse(result.usedCloud)
         XCTAssertEqual(StubTranscriptionProtocol.requests, 2)
         CommandTranscriber.isSecureFieldFocused = { false }
         // Errors and timeouts fall back to this Mac's text.
         StubTranscriptionProtocol.reply = (500, #"{"error":"x"}"#, 0)
-        result = await run(pass(0.99))
+        result = await run(pass(0.4))
         XCTAssertFalse(result.usedCloud)
         XCTAssertEqual(result.text, "switch to slack and open the design tunnel")
         StubTranscriptionProtocol.reply = (200, #"{"text":"late"}"#, 3.2)
         let began = Date()
-        result = await run(pass(0.99))
+        result = await run(pass(0.4))
         XCTAssertFalse(result.usedCloud)
         XCTAssertLessThan(Date().timeIntervalSince(began), 3.0, "waits at most the timeout")
         XCTAssertEqual(result.text, "switch to slack and open the design tunnel")
@@ -314,7 +347,7 @@ final class SpeechUpgradeTests: XCTestCase {
         state.dailySpendLimitUSD = 0.0000001
         let before = StubTranscriptionProtocol.requests
         state.recordUsage(inputTokens: 0, cachedReadTokens: 0, outputTokens: 0, estimatedUSD: 0.000001)
-        result = await run(pass(0.99))
+        result = await run(pass(0.4))
         XCTAssertFalse(result.usedCloud)
         XCTAssertEqual(StubTranscriptionProtocol.requests, before)
     }
@@ -335,7 +368,7 @@ final class SpeechUpgradeTests: XCTestCase {
             CommandTranscriber.client = savedClient
             StubTranscriptionProtocol.reset()
         }
-        state.transcriptionMode = .cloud
+        state.transcriptionMode = .hybrid
         state.hasOpenRouterKey = true
         state.dailySpendLimitUSD = 10_000
         CommandTranscriber.loadKey = { _ in "stub-key" }
@@ -344,7 +377,7 @@ final class SpeechUpgradeTests: XCTestCase {
         StubTranscriptionProtocol.reply = (200, #"{"text":"Open Figma.","usage":{"cost":0.25}}"#, 0)
         let spentBefore = state.usageStats.totalEstimatedUSD
         let audio = [Int16](repeating: 0, count: 32_000)
-        let local = LocalCommandPass(status: .text, text: "open figment", minConfidence: 0.99, latencyMs: 40,
+        let local = LocalCommandPass(status: .text, text: "open figment", minConfidence: 0.31, latencyMs: 40,
                                      engine: "Parakeet v2", audio: audio, wakeCutSamples: nil, windowSamples: audio.count)
         let result = await CommandTranscriber.finalize(local: local, fallbackText: "", fallbackLabel: "Earlybird", fallbackConfidence: nil,
                                                        wakeWord: "benson", viaWakeWord: false, languageCode: "en")
@@ -353,7 +386,7 @@ final class SpeechUpgradeTests: XCTestCase {
         let line = try XCTUnwrap(state.recentLog.last(where: { $0.contains("Cloud transcription:") }))
         XCTAssertTrue(line.contains("OpenRouter elevenlabs/scribe-v3"), line)
         XCTAssertTrue(line.contains("$0.2500"), line)
-        XCTAssertTrue(line.contains("cloud mode"), line)
+        XCTAssertTrue(line.contains("hybrid, lowest word confidence 0.31"), line)
         XCTAssertTrue(line.contains(" ms,"), line)
     }
 

@@ -82,7 +82,7 @@ public final class SettingsWindowController: NSObject, NSWindowDelegate {
             defer: false
         )
         win.contentViewController = makeHost()
-        win.title = "Benson Settings"
+        win.title = "\(AssistantName.current) Settings"
         win.toolbarStyle = .unified
         win.titlebarSeparatorStyle = .automatic
         win.isReleasedWhenClosed = false

@@ -42,6 +42,7 @@ internal sealed class OnboardingWindow : Wpf.Window
     private readonly Func<Task> _onDownloadParakeet;
     private readonly Func<Task> _onDownloadSileroVad;
     private readonly Action _onRefreshPermissions;
+    private readonly OpenRouterSignIn _signIn;
     private readonly int _initialStep;
     /// <summary>What the "Launch at login" switch shows. Finish Setup applies it.</summary>
     private bool _launchAtLogin;
@@ -80,6 +81,9 @@ internal sealed class OnboardingWindow : Wpf.Window
     private WpfControls.TextBlock? _providerErrorText;
     private WpfControls.Button? _providerPrimaryBtn;
     private WpfControls.Button? _providerBackBtn;
+    private WpfControls.Button? _signInBtn;
+    private WpfControls.Button? _signInCancelBtn;
+    private WpfControls.TextBlock? _signInNote;
 
     // Live-updated controls on step 2 (avoid rebuilding TextBox/PasswordBox on every PropertyChanged)
     private WpfControls.TextBlock? _sileroBadge;
@@ -111,9 +115,12 @@ internal sealed class OnboardingWindow : Wpf.Window
         _dots = new WpfShapes.Ellipse[_dottedSteps.Length];
         _step = _initialStep;
 
-        _provider = _state.ProviderChoice is LLMProviderChoice.OpenAI or LLMProviderChoice.OpenRouter or LLMProviderChoice.Custom
-            ? _state.ProviderChoice
-            : LLMProviderChoice.Anthropic;
+        _signIn = new OpenRouterSignIn(_state, _secrets, WpfHelpers.OpenInBrowser);
+        _signIn.Changed += () =>
+        {
+            if (!_closed && _step == 1) RefreshProviderStepVisuals();
+        };
+        _provider = OpenRouterSignIn.FirstShown(_state);
         bool isLocal = CustomOpenAIClient.ResolvedEndpointUrl(_state.CustomBaseUrl) is { } uri &&
                        CustomOpenAIClient.IsLocalEndpoint(uri);
         _localUrl = isLocal ? _state.CustomBaseUrl : "http://127.0.0.1:11434/v1";
@@ -219,6 +226,7 @@ internal sealed class OnboardingWindow : Wpf.Window
         {
             _closed = true;
             CancelKeyValidation();
+            _signIn.Cancel();
             _state.PropertyChanged -= OnStatePropertyChanged;
         };
 
@@ -260,6 +268,9 @@ internal sealed class OnboardingWindow : Wpf.Window
         _providerErrorText = null;
         _providerPrimaryBtn = null;
         _providerBackBtn = null;
+        _signInBtn = null;
+        _signInCancelBtn = null;
+        _signInNote = null;
         _sileroBadge = null;
         _parakeetBadge = null;
         _parakeetDetail = null;
@@ -321,7 +332,7 @@ internal sealed class OnboardingWindow : Wpf.Window
         }, markMargin: 22);
     }
 
-    /// <summary>The question about automatic updates, for this window and for <see cref="UpdateQuestionWindow"/>.</summary>
+    /// <summary>The switch for automatic updates, for this window and for <see cref="UpdateQuestionWindow"/>. It starts on, and counts with "Continue".</summary>
     internal static WpfControls.Grid BuildUpdateQuestion(Action<bool> onAnswer, double markMargin)
     {
         var grid = new WpfControls.Grid();
@@ -353,7 +364,7 @@ internal sealed class OnboardingWindow : Wpf.Window
         });
         center.Children.Add(new WpfControls.TextBlock
         {
-            Text = UpdateText.QuestionDetail,
+            Text = UpdateText.QuestionDetail(installsWhenIdle: true),
             FontSize = 13.5,
             Foreground = WpfHelpers.TextSecondaryBrush,
             TextAlignment = Wpf.TextAlignment.Center,
@@ -363,13 +374,29 @@ internal sealed class OnboardingWindow : Wpf.Window
         });
         grid.Children.Add(center);
 
-        var buttons = new WpfControls.StackPanel { Margin = new Wpf.Thickness(0, 22, 0, 0) };
-        buttons.Children.Add(MakePrimaryPill(UpdateText.Yes, () => onAnswer(true), highlighted: true));
-        var no = MakePrimaryPill(UpdateText.No, () => onAnswer(false), highlighted: false);
-        no.Margin = new Wpf.Thickness(0, 10, 0, 0);
-        buttons.Children.Add(no);
-        WpfControls.Grid.SetRow(buttons, 1);
-        grid.Children.Add(buttons);
+        bool isOn = true;
+        var toggle = WpfHelpers.MakeDarkToggle(isOn, on => isOn = on);
+        System.Windows.Automation.AutomationProperties.SetName(toggle, UpdateText.SwitchTitle);
+        WpfControls.Grid.SetColumn(toggle, 1);
+        var row = new WpfControls.Grid();
+        row.ColumnDefinitions.Add(new WpfControls.ColumnDefinition { Width = new Wpf.GridLength(1, Wpf.GridUnitType.Star) });
+        row.ColumnDefinitions.Add(new WpfControls.ColumnDefinition { Width = Wpf.GridLength.Auto });
+        row.Children.Add(new WpfControls.TextBlock
+        {
+            Text = UpdateText.SwitchTitle,
+            FontSize = 13.5,
+            FontWeight = Wpf.FontWeights.Medium,
+            VerticalAlignment = Wpf.VerticalAlignment.Center
+        });
+        row.Children.Add(toggle);
+
+        var answer = new WpfControls.StackPanel { Margin = new Wpf.Thickness(0, 22, 0, 0) };
+        answer.Children.Add(WpfHelpers.MakeRoundedBorder(row, cornerRadius: 12, background: CardBrush, borderBrush: CardBorderBrush, borderThickness: 0.8, padding: new Wpf.Thickness(14, 13, 12, 13)));
+        var goOn = MakePrimaryPill(UpdateText.GoOn, () => onAnswer(isOn), highlighted: true);
+        goOn.Margin = new Wpf.Thickness(0, 14, 0, 0);
+        answer.Children.Add(goOn);
+        WpfControls.Grid.SetRow(answer, 1);
+        grid.Children.Add(answer);
         return grid;
     }
 
@@ -422,9 +449,9 @@ internal sealed class OnboardingWindow : Wpf.Window
         var stack = new WpfControls.StackPanel { Margin = new Wpf.Thickness(0, 18, 0, 0) };
         stack.Children.Add(MakeStepHeader(
             "Connect a model",
-            "Tuned best for Claude Haiku 5.5. Local models are experimental."));
+            "Recommended: OpenRouter with DeepSeek V4.1 Flash. Local models are experimental."));
 
-        // Segmented control (Anthropic | OpenAI | OpenRouter | Local)
+        // Segmented control (OpenRouter | Anthropic | OpenAI | Local)
         var segGrid = new WpfControls.Grid();
         segGrid.ColumnDefinitions.Add(new WpfControls.ColumnDefinition { Width = new Wpf.GridLength(1, Wpf.GridUnitType.Star) });
         segGrid.ColumnDefinitions.Add(new WpfControls.ColumnDefinition { Width = new Wpf.GridLength(1, Wpf.GridUnitType.Star) });
@@ -432,9 +459,9 @@ internal sealed class OnboardingWindow : Wpf.Window
         segGrid.ColumnDefinitions.Add(new WpfControls.ColumnDefinition { Width = new Wpf.GridLength(1, Wpf.GridUnitType.Star) });
         var options = new[]
         {
+            (Choice: LLMProviderChoice.OpenRouter, Label: "OpenRouter"),
             (Choice: LLMProviderChoice.Anthropic, Label: "Anthropic"),
             (Choice: LLMProviderChoice.OpenAI, Label: "OpenAI"),
-            (Choice: LLMProviderChoice.OpenRouter, Label: "OpenRouter"),
             (Choice: LLMProviderChoice.Custom, Label: "Local")
         };
         for (int i = 0; i < options.Length; i++)
@@ -447,6 +474,7 @@ internal sealed class OnboardingWindow : Wpf.Window
                 {
                     if (_isValidatingKey) return;
                     CancelKeyValidation();
+                    _signIn.Cancel();
                     _provider = opt.Choice;
                     _pendingApiKey = string.Empty;
                     _keyError = null;
@@ -488,7 +516,7 @@ internal sealed class OnboardingWindow : Wpf.Window
             stack.Children.Add(modelCont);
             stack.Children.Add(new WpfControls.TextBlock
             {
-                Text = "Experimental. No API key needed for localhost (Ollama, LM Studio). Tuned for Claude Haiku 5.5; smaller local models miss clicks more often.",
+                Text = "Experimental. Ollama and LM Studio need no key. Smaller local models miss clicks more often.",
                 FontSize = 11.2,
                 Foreground = WpfHelpers.AccentAmberBrush,
                 TextWrapping = Wpf.TextWrapping.Wrap,
@@ -513,15 +541,17 @@ internal sealed class OnboardingWindow : Wpf.Window
             };
             string hint = _provider switch
             {
-                LLMProviderChoice.Anthropic => "Recommended. Benson is tuned for Claude Haiku 5.5.",
-                LLMProviderChoice.OpenAI => "Uses GPT-6 Luna. Benson is tuned best for Claude Haiku 5.5.",
-                LLMProviderChoice.OpenRouter => "Defaults to anthropic/claude-haiku-5.5. Change models anytime in Settings.",
+                LLMProviderChoice.Anthropic => "Uses Claude Haiku 5.5.",
+                LLMProviderChoice.OpenAI => "Uses GPT-6 Luna.",
+                LLMProviderChoice.OpenRouter => $"Uses {OpenRouterCatalog.DisplayName(_state.OpenRouterModelId)}. Change models anytime in Settings.",
                 _ => string.Empty
             };
 
+            bool offersSignIn = _provider == LLMProviderChoice.OpenRouter && !alreadySaved;
+            if (offersSignIn) stack.Children.Add(MakeSignInBlock());
             stack.Children.Add(new WpfControls.TextBlock
             {
-                Text = $"{name} API key",
+                Text = offersSignIn ? "Or paste a key" : $"{name} API key",
                 FontSize = 11.5,
                 Foreground = WpfHelpers.TextSecondaryBrush,
                 Margin = new Wpf.Thickness(0, 20, 0, 6)
@@ -593,7 +623,7 @@ internal sealed class OnboardingWindow : Wpf.Window
         _providerPrimaryBtn = MakePrimaryPill(alreadySaved ? "Continue" : "Skip for now", CommitProviderAndContinue, highlighted: true);
         footerStack.Children.Add(MakeFooterRow(() =>
         {
-            if (_isValidatingKey) return;
+            if (_isValidatingKey || _signIn.IsWaiting) return;
             CancelKeyValidation();
             GoTo(0);
         }, _providerPrimaryBtn, out _providerBackBtn));
@@ -621,7 +651,18 @@ internal sealed class OnboardingWindow : Wpf.Window
             _providerKeyBox.IsEnabled = !_isValidatingKey;
 
         if (_providerBackBtn is not null)
-            _providerBackBtn.IsEnabled = !_isValidatingKey;
+            _providerBackBtn.IsEnabled = !_isValidatingKey && !_signIn.IsWaiting;
+
+        if (_signInBtn is not null && _signInCancelBtn is not null && _signInNote is not null)
+        {
+            bool waiting = _signIn.IsWaiting;
+            _signInBtn.Content = waiting ? OpenRouterSignIn.Waiting : OpenRouterSignIn.Title;
+            _signInBtn.IsEnabled = !waiting && !_isValidatingKey;
+            _signInBtn.Opacity = _signInBtn.IsEnabled ? 1.0 : 0.72;
+            _signInCancelBtn.Visibility = waiting ? Wpf.Visibility.Visible : Wpf.Visibility.Collapsed;
+            _signInNote.Text = _signIn.Note;
+            _signInNote.Foreground = _signIn.Problem is null ? WpfHelpers.TextMutedBrush : WpfHelpers.AccentAmberBrush;
+        }
 
         if (_providerPrimaryBtn is not null)
         {
@@ -642,10 +683,54 @@ internal sealed class OnboardingWindow : Wpf.Window
             else
             {
                 _providerPrimaryBtn.Content = ready ? "Continue" : "Skip for now";
-                _providerPrimaryBtn.IsEnabled = true;
+                _providerPrimaryBtn.IsEnabled = !_signIn.IsWaiting;
                 _providerPrimaryBtn.Opacity = ready ? 1.0 : 0.78;
             }
         }
+    }
+
+    /// <summary>The main way to connect: approve Benson on openrouter.ai and the key arrives by itself.</summary>
+    private WpfControls.StackPanel MakeSignInBlock()
+    {
+        _signInBtn = MakePrimaryPill(OpenRouterSignIn.Title, () => _ = SignInAsync(), highlighted: true);
+        _signInBtn.ToolTip = "Opens OpenRouter in your browser";
+        _signInNote = new WpfControls.TextBlock
+        {
+            FontSize = 11.5,
+            TextWrapping = Wpf.TextWrapping.Wrap,
+            VerticalAlignment = Wpf.VerticalAlignment.Center
+        };
+        _signInCancelBtn = WpfHelpers.MakeModernButton(
+            content: "Cancel",
+            onClick: _signIn.Cancel,
+            cornerRadius: 6,
+            padding: new Wpf.Thickness(8, 1, 0, 1),
+            background: WpfHelpers.TransparentBrush,
+            hoverBackground: WpfHelpers.TransparentBrush,
+            foreground: WpfHelpers.TextSecondaryBrush,
+            borderBrush: WpfHelpers.TransparentBrush,
+            fontSize: 11.5);
+        var line = new WpfControls.Grid { Margin = new Wpf.Thickness(0, 7, 0, 0) };
+        line.ColumnDefinitions.Add(new WpfControls.ColumnDefinition { Width = new Wpf.GridLength(1, Wpf.GridUnitType.Star) });
+        line.ColumnDefinitions.Add(new WpfControls.ColumnDefinition { Width = Wpf.GridLength.Auto });
+        WpfControls.Grid.SetColumn(_signInCancelBtn, 1);
+        line.Children.Add(_signInNote);
+        line.Children.Add(_signInCancelBtn);
+        return new WpfControls.StackPanel { Margin = new Wpf.Thickness(0, 20, 0, 0), Children = { _signInBtn, line } };
+    }
+
+    private async Task SignInAsync()
+    {
+        if (_isValidatingKey) return;
+        CancelKeyValidation();
+        _keyError = null;
+        _allowContinueDespiteKeyProblem = false;
+        _providerKeyBox?.Clear();
+        if (!await _signIn.StartAsync() || _closed || _step != 1) return;
+        // The page shows the saved key, and Benson comes back in front of the browser.
+        _onRefreshPermissions();
+        RenderStep();
+        Activate();
     }
 
     private bool IsSelectedProviderSaved()
@@ -867,6 +952,10 @@ internal sealed class OnboardingWindow : Wpf.Window
         micRow.Margin = new Wpf.Thickness(0, 8, 0, 0);
         stack.Children.Add(micRow);
 
+        var wakeRow = MakeWakePhraseRow();
+        wakeRow.Margin = new Wpf.Thickness(0, 8, 0, 0);
+        stack.Children.Add(wakeRow);
+
         var callMeRow = MakeCallMeRow();
         callMeRow.Margin = new Wpf.Thickness(0, 8, 0, 0);
         stack.Children.Add(callMeRow);
@@ -900,8 +989,10 @@ internal sealed class OnboardingWindow : Wpf.Window
         };
         stack.Children.Add(_downloadErrorText);
 
-        WpfControls.Grid.SetRow(stack, 0);
-        grid.Children.Add(stack);
+        // With larger text on the screen the rows can be taller than the window.
+        var scroll = new WpfControls.ScrollViewer { VerticalScrollBarVisibility = WpfControls.ScrollBarVisibility.Auto, Content = stack };
+        WpfControls.Grid.SetRow(scroll, 0);
+        grid.Children.Add(scroll);
 
         var footerStack = new WpfControls.StackPanel();
         _voicePrimaryBtn = MakePrimaryPill(VoicePackSetup.PrimaryButtonTitle, OnVoicePrimaryClicked, highlighted: true);
@@ -929,6 +1020,58 @@ internal sealed class OnboardingWindow : Wpf.Window
 
         RefreshVoiceStepVisuals();
         return grid;
+    }
+
+    /// <summary>"Hey Benson" is harder to trigger by accident than the name alone. Any other phrase is in Settings.</summary>
+    private WpfControls.Border MakeWakePhraseRow()
+    {
+        var row = new WpfControls.Grid();
+        row.ColumnDefinitions.Add(new WpfControls.ColumnDefinition { Width = new Wpf.GridLength(1, Wpf.GridUnitType.Star) });
+        row.ColumnDefinitions.Add(new WpfControls.ColumnDefinition { Width = Wpf.GridLength.Auto });
+        var words = new WpfControls.StackPanel { Margin = new Wpf.Thickness(0, 0, 10, 0) };
+        words.Children.Add(new WpfControls.TextBlock { Text = "Wake phrase", FontSize = 12, FontWeight = Wpf.FontWeights.Medium });
+        words.Children.Add(new WpfControls.TextBlock
+        {
+            Text = "\"Hey Benson\" is harder to trigger by accident",
+            FontSize = 11,
+            Foreground = WpfHelpers.TextMutedBrush,
+            TextWrapping = Wpf.TextWrapping.Wrap
+        });
+
+        var track = WpfHelpers.MakeRoundedBorder(new WpfControls.StackPanel(), cornerRadius: 14, background: SegmentTrackBrush, padding: new Wpf.Thickness(2));
+        track.VerticalAlignment = Wpf.VerticalAlignment.Center;
+        ShowPhrases();
+        WpfControls.Grid.SetColumn(track, 1);
+        row.Children.Add(words);
+        row.Children.Add(track);
+        return WpfHelpers.MakeRoundedBorder(row, cornerRadius: 11, background: CardBrush, borderBrush: CardBorderBrush, borderThickness: 0.8, padding: new Wpf.Thickness(12, 8, 10, 8));
+
+        void ShowPhrases()
+        {
+            var phrases = new WpfControls.StackPanel { Orientation = WpfControls.Orientation.Horizontal };
+            var current = WakePhraseChoice.From(_state.WakeWord);
+            foreach (string preset in WakePhraseChoice.DefaultPresets)
+            {
+                bool active = current == WakePhraseChoice.FromPreset(preset);
+                var button = WpfHelpers.MakeModernButton(
+                    content: WakePhraseChoice.DisplayNameForPreset(preset),
+                    onClick: () =>
+                    {
+                        _state.WakeWord = preset;
+                        ShowPhrases();
+                    },
+                    cornerRadius: 12,
+                    padding: new Wpf.Thickness(10, 4, 10, 4),
+                    background: active ? SegmentActiveBrush : WpfHelpers.TransparentBrush,
+                    hoverBackground: active ? SegmentActiveBrush : WpfHelpers.HexBrush("#18FFFFFF"),
+                    foreground: active ? WpfHelpers.WhiteBrush : WpfHelpers.TextSecondaryBrush,
+                    borderBrush: WpfHelpers.TransparentBrush,
+                    fontSize: 11.5,
+                    fontWeight: active ? Wpf.FontWeights.SemiBold : Wpf.FontWeights.Medium);
+                phrases.Children.Add(button);
+            }
+            track.Child = phrases;
+        }
     }
 
     /// <summary>Left empty, Benson uses no name. Also in Settings.</summary>
@@ -1172,7 +1315,7 @@ internal sealed class OnboardingWindow : Wpf.Window
         });
         center.Children.Add(new WpfControls.TextBlock
         {
-            Text = "Benson lives in your system tray.\nTry either of these anytime:",
+            Text = $"{AssistantName.Current} lives in your system tray.\nTry either of these anytime:",
             FontSize = 13,
             Foreground = WpfHelpers.TextSecondaryBrush,
             TextAlignment = Wpf.TextAlignment.Center,
@@ -1189,15 +1332,18 @@ internal sealed class OnboardingWindow : Wpf.Window
         };
         center.Children.Add(_donePendingText);
         RefreshDonePendingNote();
-        var tip1 = MakeTipCard("\"Benson, open YouTube\"", "Say it once, then keep talking naturally");
-        var tip2 = MakeTipCard(_state.CommandBarHotkey.DisplayName(), "Press to talk without its name, twice to type");
-        tip2.Margin = new Wpf.Thickness(0, 10, 0, 0);
+        var tip1 = MakeTipCard($"\"{AssistantName.Current}, open YouTube\"", "Say it once, then keep talking naturally");
         center.Children.Add(tip1);
-        center.Children.Add(tip2);
+        if (_state.TalkKeys is { } talkKeys)
+        {
+            var tip2 = MakeTipCard(talkKeys.Name, "Press to talk without its name, twice to type");
+            tip2.Margin = new Wpf.Thickness(0, 10, 0, 0);
+            center.Children.Add(tip2);
+        }
         WpfControls.Grid.SetRow(center, 0);
         grid.Children.Add(center);
 
-        var doneBtn = MakePrimaryPill("Start Using Benson", Close, highlighted: true);
+        var doneBtn = MakePrimaryPill($"Start Using {AssistantName.Current}", Close, highlighted: true);
         WpfControls.Grid.SetRow(doneBtn, 1);
         grid.Children.Add(doneBtn);
         return grid;

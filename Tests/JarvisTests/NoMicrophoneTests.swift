@@ -12,6 +12,37 @@ final class NoMicrophoneTests: XCTestCase {
         XCTAssertEqual(WakeAndSTTManager.listeningFormat(node: (0, 0), device: (48_000, 1)), .device)
     }
 
+    /// Headphones that connected while Benson was muted opened the microphone again, and it answered what it heard. The same
+    /// with the screen locked.
+    func testAnAudioChangeDoesNotOpenAMicrophoneThatIsMutedOrPaused() throws {
+        let manager = WakeAndSTTManager.shared
+        let state = AppState.shared
+        try XCTSkipIf(manager.isRunning, "Another test is listening")
+        let (wasOn, microphone) = (state.isWakeListeningEnabled, manager.hasMicrophone)
+        var asked = 0
+        state.isWakeListeningEnabled = true
+        manager.hasMicrophone = { asked += 1; return false }
+        defer {
+            state.isMuted = false
+            state.isListeningPausedForLock = false
+            manager.stopListening()
+            manager.hasMicrophone = microphone
+            state.isWakeListeningEnabled = wasOn
+        }
+        state.isMuted = true
+        manager.handleAudioConfigurationChange()
+        XCTAssertEqual(asked, 0, "muted")
+
+        state.isMuted = false
+        state.isListeningPausedForLock = true
+        manager.handleAudioConfigurationChange()
+        XCTAssertEqual(asked, 0, "locked")
+
+        state.isListeningPausedForLock = false
+        manager.handleAudioConfigurationChange()
+        XCTAssertEqual(asked, 1, "listening: it looks for the microphone again")
+    }
+
     /// Setup asks to listen twice a second while it is open. That used to start the search over each time, so
     /// Benson never said that there is no microphone.
     func testAskingAgainAndAgainStillEndsWithNoMicrophone() async throws {

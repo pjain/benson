@@ -340,6 +340,7 @@ public final class ParakeetLocalSTT {
         if state.useSileroVAD && !SileroVADController.isModelCachedOnDisk() {
             SileroVADController.shared.downloadAndLoad()
         }
+        SpeakerVerifierController.shared.prepareToTellVoices(download: true)
 
         downloadTask?.cancel()
         downloadTask = Task { @MainActor [weak self] in
@@ -583,6 +584,7 @@ public final class ParakeetLocalSTT {
         } catch is CancellationError {
             return nil
         } catch {
+            guard !Task.isCancelled else { return nil }
             AppState.shared.appendLog("Parakeet transcribe fallback: \(error.localizedDescription)")
             return nil
         }

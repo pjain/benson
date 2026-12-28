@@ -107,7 +107,9 @@ public sealed record ActionStep
     [JsonPropertyName("height")] public double? Height { get; init; }
     [JsonPropertyName("dx")] public int? Dx { get; init; }
     [JsonPropertyName("dy")] public int? Dy { get; init; }
+    [JsonPropertyName("keep")] public bool? Keep { get; init; }
     [JsonPropertyName("text")] public string? Text { get; init; }
+    [JsonPropertyName("until")] public string? Until { get; init; }
     [JsonPropertyName("key")] public string? Key { get; init; }
     [JsonPropertyName("keys")] public List<string>? Keys { get; init; }
     [JsonPropertyName("target")] public string? Target { get; init; }
@@ -117,6 +119,8 @@ public sealed record ActionStep
     [JsonPropertyName("command")] public string? Command { get; init; }
     [JsonPropertyName("ms")] public int? Ms { get; init; }
     [JsonPropertyName("label")] public string? Label { get; init; }
+    /// <summary>The model asks for more care with a message it is about to send. It can never ask for less.</summary>
+    [JsonPropertyName("sensitive")] public bool? Sensitive { get; init; }
     [JsonPropertyName("kind")] public string? Kind { get; init; }
     [JsonPropertyName("color")] public string? Color { get; init; }
     [JsonPropertyName("persist")] public bool? Persist { get; init; }
@@ -128,8 +132,13 @@ public sealed record ActionStep
     [JsonPropertyName("expect")] public string? Expect { get; init; }
     [JsonPropertyName("timeout_ms")] public int? TimeoutMs { get; init; }
     [JsonPropertyName("path")] public string? Path { get; init; }
+    [JsonPropertyName("destination")] public string? Destination { get; init; }
+    /// <summary>`arrange_window`, `open_url`: "left", "top_right", "maximize".</summary>
+    [JsonPropertyName("layout")] public string? Layout { get; init; }
     [JsonPropertyName("delay_s")] public int? DelaySeconds { get; init; }
     [JsonPropertyName("at")] public string? At { get; init; }
+    /// <summary><c>schedule</c>: comes back on these days, or every <c>delay_s</c> (<c>ScheduleRepeat</c>).</summary>
+    [JsonPropertyName("repeats")] public string? Repeats { get; init; }
     [JsonPropertyName("seconds")] public int? Seconds { get; init; }
     [JsonPropertyName("steps")] public List<GuideStepSpec>? Steps { get; init; }
     [JsonPropertyName("condition")] public string? Condition { get; init; }
@@ -183,7 +192,8 @@ public sealed record LLMRequestPayload(
     Action<bool>? OnIgnoreKnown = null,
     bool HoldsHowTo = false,
     bool MoreRoom = false,
-    bool ActsAtOnce = false)
+    bool ActsAtOnce = false,
+    IReadOnlySet<string>? SwitchedOff = null)
 {
     /// <summary>How long the reply may be: twice as long as usual after one that was cut off.</summary>
     public int Room(int tokens) => MoreRoom ? tokens * 2 : tokens;

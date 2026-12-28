@@ -4,6 +4,7 @@ using Benson.Core.Brain;
 using Benson.Core.Models;
 using Benson.Core.Security;
 using Benson.Core.Vision;
+using Benson.Core.Watching;
 using SkiaSharp;
 
 namespace Benson.Linux.Platform.Vision;
@@ -32,7 +33,8 @@ internal sealed class LinuxScreenVisionEngine : IScreenVisionEngine
     private static readonly int Readers = Math.Clamp(Environment.ProcessorCount * 3 / 4, 1, 6);
 
     private readonly IFrameSource _source;
-    private readonly Func<IReadOnlySet<string>, IReadOnlyList<RectD>> _privacyWindowRects;
+    private readonly Func<IReadOnlySet<string>, IReadOnlyList<RectD>> _partsToPaintOver;
+    private readonly Func<IReadOnlySet<string>, string?> _inTheWay;
     private readonly object _lock = new();
     private readonly FrameBufferSlot _latestFrame = new();
 
@@ -60,11 +62,16 @@ internal sealed class LinuxScreenVisionEngine : IScreenVisionEngine
     private ulong? _lastHistoryDHash;
     private bool _disposed;
 
-    public LinuxScreenVisionEngine(IFrameSource source, Func<IReadOnlySet<string>, IReadOnlyList<RectD>> privacyWindowRects)
+    /// <param name="partsToPaintOver">Where windows show that must not be in a picture, for the apps the user hides.</param>
+    /// <param name="inTheWay">An app that must not be in a picture either, but whose window has no known place.</param>
+    public LinuxScreenVisionEngine(IFrameSource source, Func<IReadOnlySet<string>, IReadOnlyList<RectD>> partsToPaintOver, Func<IReadOnlySet<string>, string?>? inTheWay = null)
     {
         _source = source;
-        _privacyWindowRects = privacyWindowRects;
+        _partsToPaintOver = partsToPaintOver;
+        _inTheWay = inTheWay ?? (static _ => null);
     }
+
+    public string? InTheWayOfPictures(IReadOnlySet<string> excludedAppNames) => _inTheWay(excludedAppNames);
 
     public string SourceName => _source.Name;
 
@@ -209,20 +216,26 @@ internal sealed class LinuxScreenVisionEngine : IScreenVisionEngine
 
     /// <summary>
     /// Captures a region and masks what must never leave the machine: privacy-blocked app windows, and Benson's own
-    /// windows (masked with a constant color so their animation never looks like screen activity).
+    /// windows (masked with a constant color so their animation never looks like screen activity). There is no picture
+    /// while something can't be masked.
     /// </summary>
     private RawFrame? CaptureMasked(RectD region, IReadOnlySet<string> excluded, bool includePrivacyBlocked, bool maskOwnWindows, out int maskedWindows, byte[]? reuse = null)
     {
         maskedWindows = 0;
+        IReadOnlyList<RectD> before = [];
+        if (includePrivacyBlocked)
+        {
+            if (_inTheWay(excluded) is not null || ToPaintOver(excluded) is not { } parts) return null;
+            before = parts;
+        }
         var frame = _source.Capture(region, reuse);
         if (frame is null) return null;
         var boxes = new List<RectD>();
         if (includePrivacyBlocked)
         {
-            IReadOnlyList<RectD> blocked;
-            try { blocked = _privacyWindowRects(excluded); }
-            catch { blocked = []; }
-            foreach (var r in blocked)
+            // Something may have come to the front meanwhile, or gone.
+            if (ToPaintOver(excluded) is not { } after) return null;
+            foreach (var r in before.Union(after))
             {
                 var inter = r.Intersect(frame.Bounds);
                 if (inter.IsEmpty) continue;
@@ -240,6 +253,12 @@ internal sealed class LinuxScreenVisionEngine : IScreenVisionEngine
         }
         if (boxes.Count > 0) Imaging.FillRectsBgra(frame.Bgra, frame.Width, frame.Height, frame.Stride, boxes);
         return frame;
+    }
+
+    private IReadOnlyList<RectD>? ToPaintOver(IReadOnlySet<string> excluded)
+    {
+        try { return _partsToPaintOver(excluded); }
+        catch { return null; }
     }
 
     public ulong CurrentRingHash()
@@ -302,6 +321,58 @@ internal sealed class LinuxScreenVisionEngine : IScreenVisionEngine
         var frame = CaptureMasked(region, GetExcludedSnapshot(), includePrivacyBlocked: true, maskOwnWindows: true, out _);
         if (frame is null) return null;
         return VisionMath.ComputeRegionLuminanceBgra(frame.Bgra, frame.Width, frame.Height, frame.Stride, new RectI(0, 0, frame.Width, frame.Height));
+    }
+
+    public async Task<byte[]?> TakePictureAsync(CancellationToken ct = default)
+    {
+        var displays = DisplayRects();
+        if (displays.Length == 0) return null;
+        var screen = displays[VisionMath.SelectDisplayIndex(displays, FrontRect(), Cursor())];
+        IAsyncDisposable? hidden = null;
+        try
+        {
+            try { if (_ownWindows is { } own) hidden = await own.HideForCaptureAsync(ct).ConfigureAwait(false); }
+            catch { hidden = null; }
+            if (CaptureMasked(screen, GetExcludedSnapshot(), includePrivacyBlocked: false, maskOwnWindows: hidden is null, out _) is not { } frame) return null;
+            using var bmp = Imaging.ToBitmap(frame.Bgra, frame.Width, frame.Height, frame.Stride);
+            return Imaging.EncodePng(bmp);
+        }
+        finally
+        {
+            try { if (hidden is not null) await hidden.DisposeAsync().ConfigureAwait(false); } catch { }
+        }
+    }
+
+    // ---------------- one window by itself ----------------
+
+    public string? WhyNoWindowPictures => _source.WhyNoWindowPictures;
+
+    public Task<WindowLook> LookAtAsync(IntPtr window, CancellationToken ct = default) => Task.Run(() => _source.LookAt((nuint)(long)window), ct);
+
+    public async Task<byte[]> ForAIAsync(WindowPicture picture, bool hidesSecrets, CancellationToken ct = default)
+    {
+        int w = picture.Width, h = picture.Height;
+        var frame = new RawFrame { Bgra = picture.Pixels.ToArray(), Width = w, Height = h, Stride = picture.Stride, Bounds = new RectD(0, 0, w, h) };
+        using var whole = Imaging.ToBitmap(frame.Bgra, w, h, frame.Stride);
+        if (hidesSecrets && TesseractOcr.IsAvailable &&
+            await TesseractOcr.RecognizeAsync(Ink.Of(frame, Readers), new RectI(0, 0, w, h), ReadingLimit, ct).ConfigureAwait(false) is { Count: > 0 } lines)
+        {
+            Imaging.FillRects(whole, PrivacyRedactor.ComputeSecretRedactionBoxes(lines, w, h));
+        }
+        double scale = (double)WindowPicture.LongestSideForAI / Math.Max(w, h);
+        if (scale >= 1) return Imaging.EncodeJpeg(whole, ScreenshotPolicy.StandardJpegQuality);
+        using var small = Imaging.Resize(whole, (int)Math.Round(w * scale), (int)Math.Round(h * scale));
+        return Imaging.EncodeJpeg(small, ScreenshotPolicy.StandardJpegQuality);
+    }
+
+    public byte[]? Cut(byte[] jpeg, RectI part)
+    {
+        using var screen = Imaging.Decode(jpeg);
+        if (screen is null) return null;
+        var area = SKRectI.Intersect(new SKRectI(part.X, part.Y, part.Right, part.Bottom), new SKRectI(0, 0, screen.Width, screen.Height));
+        if (area.Width < 1 || area.Height < 1) return null;
+        using var cut = new SKBitmap();
+        return screen.ExtractSubset(cut, area) ? Imaging.EncodeJpeg(cut, ScreenshotPolicy.StandardJpegQuality) : null;
     }
 
     public async Task<CapturedFrame> CaptureActiveContextAsync(

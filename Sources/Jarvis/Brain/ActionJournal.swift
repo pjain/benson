@@ -508,6 +508,13 @@ public final class JarvisShortcutStore: @unchecked Sendable {
         return nil
     }
 
+    /// "When I say good morning, open Mail" is an order about later orders, where "when I say stop, it stops" only talks about
+    /// one: an order goes on with what to do. `text` has no name in it any more. Said without the name, it is up to the model.
+    static func isOrder(_ text: String, wakeWord: String) -> Bool {
+        guard case .save(let trigger, let action)? = parseVoiceCommand(text), !isReservedTrigger(trigger, wakeWord: wakeWord) else { return false }
+        return action.lowercased().split(whereSeparator: { !$0.isLetter }).first.map { VoiceLexicon.active.coreActionVerbs.contains(String($0)) } ?? false
+    }
+
     /// Splits "good morning, open Mail then open Calendar" into its trigger and action.
     /// Order of preference: a quoted trigger, then the earliest separator (a comma or " then "),
     /// then the first action verb when the recognizer produced no punctuation at all.

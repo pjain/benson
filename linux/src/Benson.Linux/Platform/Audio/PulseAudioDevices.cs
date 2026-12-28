@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Text.RegularExpressions;
 using Benson.Core.Abstractions;
 using Benson.Linux.Platform.Tools;
 
@@ -26,6 +27,32 @@ internal sealed class PulseAudioDevices : IAudioInputDeviceProvider
     public AudioInputDeviceInfo? GetDefaultInputDevice() => GetInputDevices().FirstOrDefault(d => d.IsDefault);
 
     public bool IsDefaultOutputBluetooth() => false;
+
+    /// <summary>
+    /// The sound is off or all the way down, or there is nothing to play it. Also when it can't be asked: a reply that
+    /// nobody hears has to be shown.
+    /// </summary>
+    public static bool IsSoundOff() =>
+        PactlBinary is not { } pactl
+        || SoundIsOff(Run(pactl, ["get-sink-mute", "@DEFAULT_SINK@"]), Run(pactl, ["get-sink-volume", "@DEFAULT_SINK@"]));
+
+    /// <summary>From "Mute: no" and "Volume: front-left: 26214 /  40% / -23.88 dB, front-right: ...".</summary>
+    public static bool SoundIsOff(string? mute, string? volume)
+    {
+        if (mute is null || volume is null || mute.Contains("yes", StringComparison.OrdinalIgnoreCase)) return true;
+        var levels = Regex.Matches(volume, @"(\d+)%");
+        return levels.Count > 0 && levels.All(level => level.Groups[1].Value.All(digit => digit == '0'));
+    }
+
+    /// <summary>Whether another app plays something, also into headphones.</summary>
+    public static bool IsAnotherAppPlaying() =>
+        PactlBinary is { } pactl && Run(pactl, ["list", "sink-inputs"]) is { } streams && PlaysSomething(streams, Environment.ProcessId);
+
+    /// <summary>From `pactl list sink-inputs`. "Corked" is what the sound server calls a stream that is paused.</summary>
+    public static bool PlaysSomething(string streams, int ownPid) =>
+        Regex.Split(streams, @"^Sink Input #\d+", RegexOptions.Multiline).Skip(1).Any(stream =>
+            Regex.IsMatch(stream, @"^\s*Corked: no\s*$", RegexOptions.Multiline) &&
+            !Regex.IsMatch(stream, $@"^\s*application\.process\.id = ""{ownPid}""\s*$", RegexOptions.Multiline));
 
     private static IReadOnlyList<AudioInputDeviceInfo> Query()
     {

@@ -113,8 +113,8 @@ struct PermissionsSettingsPage: View {
                 SettingLabel(
                     title: "Browser extension",
                     detail: connected
-                        ? "Connected in \(ListFormatter.localizedString(byJoining: browsers)). Benson uses pages through their buttons and fields, without your pointer."
-                        : "Lets Benson use web pages through their buttons and fields, without moving your pointer."
+                        ? "Connected in \(ListFormatter.localizedString(byJoining: browsers)). \(AssistantName.current) uses pages through their buttons and fields, without your pointer."
+                        : "Lets \(AssistantName.current) use web pages through their buttons and fields, without moving your pointer."
                 )
             }
         }

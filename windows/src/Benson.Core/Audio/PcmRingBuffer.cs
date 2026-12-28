@@ -272,7 +272,18 @@ public sealed class RmsHysteresisVad
     public const float MaxAmbientFloorRms = 0.016f;
     public const float InitialAmbientFloorRms = 0.0012f;
 
+    /// <summary>Quiet that counts as the end of speech before Silero says so.</summary>
+    public const double QuietEndsSpeechSeconds = 0.15;
+
+    /// <summary>Length of the block Silero answers for (512 samples at 16 kHz).</summary>
+    public const double SileroBlockSeconds = 0.032;
+
     private bool _hasSpeech;
+    private double _lastLoudAtSeconds;
+    private double _lastInFrontAtSeconds;
+
+    /// <summary>What is heard is speech, but too quiet to be the command under way.</summary>
+    public bool IsSomebodyElse { get; private set; }
 
     public float AmbientFloor { get; private set; } = InitialAmbientFloorRms;
     public bool IsSpeechActive { get; private set; }
@@ -307,10 +318,27 @@ public sealed class RmsHysteresisVad
         return clampedCurrent;
     }
 
-    public (bool IsActive, bool SpeechOnset, double SilenceDurationMs) Update(float rms, VadSnapshot? silero, double nowSeconds)
+    /// <summary>
+    /// True when the audio has been below the speech level for 150 ms. A voice too soft for that level still counts as
+    /// speech when Silero hears it in a block that began after the quiet did (its first 100 ms may hold an echo).
+    /// </summary>
+    public static bool HasGoneQuiet(float rms, float hold, double lastLoudAtSeconds, double nowSeconds, VadSnapshot silero)
     {
+        if (rms > hold || lastLoudAtSeconds <= 0) return false;
+        double quiet = nowSeconds - lastLoudAtSeconds;
+        if (quiet < QuietEndsSpeechSeconds || quiet >= 3.0) return false;
+        double blockStart = silero.UpdatedAtSeconds - SileroBlockSeconds;
+        return silero.Probability < SttAudioHelpers.SileroDefaultThreshold || blockStart < lastLoudAtSeconds + 0.1;
+    }
+
+    /// <param name="pauseBelow">In a command, sound below this level is a pause whoever makes it. 0: not known yet.</param>
+    public (bool IsActive, bool SpeechOnset, double SilenceDurationMs) Update(
+        float rms, VadSnapshot? silero, double nowSeconds, bool commandActive = false, float pauseBelow = 0)
+    {
+        if (!commandActive || pauseBelow <= 0 || rms >= pauseBelow) _lastInFrontAtSeconds = nowSeconds;
         var (onset, hold) = VadThresholds(AmbientFloor);
         bool rmsSpeech = IsSpeechActive ? rms > hold : rms > onset;
+        if (rmsSpeech) _lastLoudAtSeconds = nowSeconds;
         bool sileroFresh = silero is { IsReady: true, UpdatedAtSeconds: > 0 } && (nowSeconds - silero.UpdatedAtSeconds) < 0.75;
 
         bool isSpeech;
@@ -324,10 +352,24 @@ public sealed class RmsHysteresisVad
             {
                 isSpeech = silero!.IsVoiceActive || (rms > onset * 1.6f && silero.Probability >= 0.15f);
             }
+            // The end of a command is counted from the audio itself: from the last loud frame.
+            if (commandActive && IsSpeechActive && HasGoneQuiet(rms, hold, _lastLoudAtSeconds, nowSeconds, silero!))
+            {
+                isSpeech = false;
+                LastSpeechAtSeconds = Math.Min(LastSpeechAtSeconds, _lastLoudAtSeconds);
+            }
         }
         else
         {
             isSpeech = rmsSpeech;
+        }
+
+        // Somebody further away talks on while the user has stopped.
+        IsSomebodyElse = isSpeech && nowSeconds - _lastInFrontAtSeconds >= QuietEndsSpeechSeconds;
+        if (IsSomebodyElse)
+        {
+            isSpeech = false;
+            LastSpeechAtSeconds = Math.Min(LastSpeechAtSeconds, _lastInFrontAtSeconds);
         }
 
         IsFrameSpeech = isSpeech;
@@ -365,6 +407,9 @@ public sealed class RmsHysteresisVad
         IsSpeechActive = false;
         IsFrameSpeech = false;
         _hasSpeech = false;
+        _lastLoudAtSeconds = 0.0;
+        _lastInFrontAtSeconds = 0.0;
+        IsSomebodyElse = false;
         LastSpeechAtSeconds = 0.0;
         LastSilentGapSeconds = 10.0;
     }

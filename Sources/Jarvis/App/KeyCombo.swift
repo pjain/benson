@@ -125,9 +125,9 @@ public struct KeyCombo: Hashable, Sendable {
 
         var label: String {
             switch self {
-            case .onOff: return "Turn Benson on or off"
+            case .onOff: return "Turn \(AssistantName.current) on or off"
             case .mute: return "Mute the microphone"
-            case .talk: return "Talk to Benson"
+            case .talk: return "Talk to \(AssistantName.current)"
             case .stop: return "Stop"
             case .confirm: return "Yes to a question"
             case .cancel: return "No to a question"
@@ -161,7 +161,7 @@ public struct KeyCombo: Hashable, Sendable {
 
     /// Allowed, but apps have such keys themselves.
     var warning: String? {
-        modifiers == .command && !isFunctionKey ? "Apps use keys like \(glyphs) themselves. They will not get this one while Benson is open." : nil
+        modifiers == .command && !isFunctionKey ? "Apps use keys like \(glyphs) themselves. They will not get this one while \(AssistantName.current) is open." : nil
     }
 
     /// One of the shortcuts macOS has switched on itself (Spotlight, Mission Control, the input menu ...).

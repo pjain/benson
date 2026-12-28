@@ -15,7 +15,7 @@ public sealed class SilentTtsPlayer : ITtsPlayer
 
 public sealed class SilentSoundCuePlayer : ISoundCuePlayer
 {
-    public void Play(SoundCue cue) { }
+    public void Play(SoundCue cue, bool isAwaited = false) { }
     public void Dispose() { }
 }
 

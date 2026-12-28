@@ -1,5 +1,6 @@
 using Benson.Core.Abstractions;
 using Benson.Core.Accessibility;
+using Benson.Core.Brain;
 using Benson.Core.Models;
 using Benson.Core.Security;
 
@@ -11,7 +12,10 @@ internal sealed partial class LinuxAccessibilityEngine
     /// <summary>What the apps that have been asked to publish their controls are built with, by their names on the bus.</summary>
     private readonly Dictionary<string, string> _woken = new(StringComparer.Ordinal);
     private (AtspiRef Sheet, int Pid)? _sheet;
-    private List<AtspiNode> _pages = [], _openLists = [];
+    private List<AtspiNode> _pages = [], _inPageOrder = [], _openLists = [];
+    /// <summary>What a window of Chromium was made of when it was last read: its uppermost parts, and in its order the page and the controls that show.</summary>
+    private sealed record BrowserReading(AtspiRef Window, List<AtspiRef> Top, List<AtspiRef> Shown);
+    private BrowserReading? _browser;
     /// <summary>What was last read of a GTK 4 window, and its parts that are listed under another name than they give, with that name.</summary>
     private sealed record Gtk4Reading(long At, int Pid, RectD? Frame, List<AtspiNode> Nodes, List<AtspiNode> OpenOver);
     private Gtk4Reading? _gtk4;
@@ -39,6 +43,7 @@ internal sealed partial class LinuxAccessibilityEngine
             }
         }
         bool chromium = toolkit == Chromium;
+        var top = chromium ? await client.GetChildrenAsync(front).ConfigureAwait(false) : [];
         var (over, under) = await OtherWindowsAsync(client, front, chromium).ConfigureAwait(false);
         List<AtspiRef> windows = [front, .. over, .. under];
 
@@ -52,7 +57,8 @@ internal sealed partial class LinuxAccessibilityEngine
         lock (_lock)
         {
             _sheet = reading.Sheet is { } sheet ? (sheet, app.Pid) : null;
-            (_pages, _openLists) = (reading.Pages, reading.OpenLists);
+            (_pages, _inPageOrder, _openLists) = (reading.Pages, reading.InPageOrder, reading.OpenLists);
+            _browser = chromium ? new(front, top, reading.PageAndControls) : null;
         }
         return (reading, reader);
 
@@ -155,22 +161,58 @@ internal sealed partial class LinuxAccessibilityEngine
     public AccessibilitySnapshot Reread(AccessibilitySnapshot last, int maxElements = 90, IReadOnlySet<string>? excludedAppNames = null) =>
         Capture(maxElements, excludedAppNames, last);
 
-    /// <summary>The object that has the keyboard: the deepest one that says so, because a page says it too when a field in it does.</summary>
+    /// <summary>The object that has the keyboard: the deepest one that says so, because what it is in may say it too.</summary>
     private async Task<AtspiNode?> FindFocusAsync(AtspiClient client, RunningAppInfo app, string title)
     {
         if (await FocusInGtk4Async(client, app).ConfigureAwait(false) is { } known) return known;
         if (await FindFrontFrameAsync(client, app, title).ConfigureAwait(false) is not { } front) return null;
         string? toolkit;
         lock (_lock) _woken.TryGetValue(front.Bus, out toolkit);
-        if (toolkit == Chromium && await client.FindAsync(front, [], AtspiState.Focused, inState: true, 12).ConfigureAwait(false) is { Count: > 0 } found)
+        if (toolkit == Chromium)
         {
-            var node = new AtspiNode { Ref = found[^1] };
+            if (await FocusInBrowserAsync(client, front).ConfigureAwait(false) is not { } at) return null;
+            var node = new AtspiNode { Ref = at };
             await new AtspiWindowReader(client, null, Coords).DescribeAsync([node], withChildCount: false).ConfigureAwait(false);
             return node;
         }
         return await ReadFrontWindowAsync(client, app, title, null, readSheets: false).ConfigureAwait(false) is { } read
             ? read.Reading.Nodes.Where(n => n.Is(AtspiState.Focused) && n.RoleName.Length > 0).MaxBy(n => n.Depth)
             : null;
+    }
+
+    private async Task<AtspiRef?> FocusInBrowserAsync(AtspiClient client, AtspiRef front)
+    {
+        var top = await client.GetChildrenAsync(front).ConfigureAwait(false);
+        BrowserReading? read;
+        lock (_lock) read = _browser;
+        // A dialog of the page takes its place in the window, and what is behind it says what it said before.
+        bool isTheSame = read is not null && read.Window == front && read.Top.SequenceEqual(top);
+        return await KeyboardInBrowserAsync(front, top, isTheSame ? read!.Shown : [], client.GetStatesAsync,
+            async part => AtspiWindowReader.IsDialogRole(await client.GetRoleNameAsync(part).ConfigureAwait(false)),
+            (part, atMost) => client.FindAsync(part, [], AtspiState.Focused, inState: true, atMost)).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// What has the keyboard in a window of Chromium, where several things can say so. A field of the page does while the
+    /// address bar has it, and a button of a note such as "Restore pages?" does while the page has it. The browser's own bars
+    /// come first in the window and its notes last, and a dialog that is in use says that it is active.
+    /// </summary>
+    /// <param name="shown">
+    /// What showed of the window at the last look, in its order. To ask these takes a few milliseconds, to search a long page a
+    /// fifth of a second and more.
+    /// </param>
+    /// <param name="focusedIn">What says in there that it has the keyboard, in the order of the window, at most so many.</param>
+    internal static async Task<AtspiRef?> KeyboardInBrowserAsync(AtspiRef window, IReadOnlyList<AtspiRef> top, IReadOnlyList<AtspiRef> shown,
+        Func<AtspiRef, Task<ulong>> statesOf, Func<AtspiRef, Task<bool>> isDialog, Func<AtspiRef, int, Task<List<AtspiRef>?>> focusedIn)
+    {
+        foreach (var (part, states) in top.Zip(await StatesOfAsync(top).ConfigureAwait(false)))
+            if (AtspiState.Has(states, AtspiState.Active) && await isDialog(part).ConfigureAwait(false))
+                return await focusedIn(part, 12).ConfigureAwait(false) is { Count: > 0 } inIt ? inIt[^1] : part;
+        int first = Array.FindIndex(await StatesOfAsync(shown).ConfigureAwait(false), s => AtspiState.Has(s, AtspiState.Focused));
+        if (first >= 0) return shown[first];
+        return await focusedIn(window, 1).ConfigureAwait(false) is [var found, ..] ? found : null;
+
+        Task<ulong[]> StatesOfAsync(IEnumerable<AtspiRef> some) => Task.WhenAll(some.Select(statesOf));
     }
 
     /// <summary>
@@ -202,7 +244,8 @@ internal sealed partial class LinuxAccessibilityEngine
         if (focus.Role == "document web") return false;
         var info = AtspiRoles.Classify(focus.Role, editable: false);
         if (info.IsTextInput || (focus.Editable && focus.Role is "text" or "paragraph")) return true;
-        return info.Role is "Button" or "CheckBox" or "RadioButton" or "Switch" or "Hyperlink" or "MenuItem" or "TabItem" or "Slider" or "Image" ? false : null;
+        return info.Role is "Button" or "CheckBox" or "RadioButton" or "Switch" or "Hyperlink" or "MenuItem" or "TabItem" or "Slider" or "Image" ||
+               KeyTargetPolicy.IsFileManager(GetFrontmostApp()) ? false : null;
     }
 
     /// <summary>The AT-SPI role of what has the keyboard, empty when that is unknown.</summary>
@@ -265,6 +308,11 @@ internal sealed partial class LinuxAccessibilityEngine
             await Task.WhenAll(reader.DescribeAsync([now], withChildCount: false), reader.BoxesAsync([now])).ConfigureAwait(false);
             // A drop-down's list says more about it than it does itself, so that is left to a full reading.
             if (node.Role is "Edit" or "Spinner" && node.Title != "[Sensitive Field]" && !AtspiRoles.IsPasswordRole(now.RoleName)) node = node with { Value = await TextOfAsync(client, now).ConfigureAwait(false) };
+            if (DateField.IsOne(node.Role) && node.Title != SensitiveFields.Title && await AtspiDates.ReadAsync(client, at).ConfigureAwait(false) is { } date)
+            {
+                node = node with { Value = DateField.Shown(date) };
+                if (date.Boxes.Any(b => b.HasKeyboard)) now.States |= 1UL << AtspiState.Focused;
+            }
             return true;
         }, TimeSpan.FromMilliseconds(500));
         if (!read) return ControlNow.Unknown;
@@ -292,12 +340,12 @@ internal sealed partial class LinuxAccessibilityEngine
 
     public IReadOnlyList<AXNodeSnapshot> FurtherDown(int atMost = 60)
     {
-        List<AtspiNode> pages, lists;
+        List<AtspiNode> pages, inPageOrder, lists;
         List<AXNodeSnapshot> shown;
         AXNodeSnapshot? unfolded;
         lock (_lock)
         {
-            (pages, lists, shown) = (_pages, _openLists, [.. _cache.Values.Select(c => c.Snapshot).Where(n => n.InPopup)]);
+            (pages, inPageOrder, lists, shown) = (_pages, _inPageOrder, _openLists, [.. _cache.Values.Select(c => c.Snapshot).Where(n => n.InPopup)]);
             unfolded = _cache.Values.Select(c => c.Snapshot).FirstOrDefault(n => n is { Role: "ComboBox", IsExpanded: true, InPopup: false });
         }
         var (app, title, _) = ResolveFront();
@@ -305,27 +353,8 @@ internal sealed partial class LinuxAccessibilityEngine
         if (lists.Count > 0 && Run(() => RestOfAsync(client, lists, shown), TimeSpan.FromMilliseconds(700)) is { Count: > 0 } rest) return rest;
         // The window in which Chromium shows a page's drop-down has nothing in it. Its entries are all below the drop-down.
         if (unfolded is not null && OptionsOf(unfolded).Where(o => !shown.Exists(n => n.Key == o.Key)).ToList() is { Count: > 0 } options) return options;
-        if (pages.Count == 0) return [];
-        return Run(async () =>
-        {
-            var reader = new AtspiWindowReader(client, null, Coords);
-            var below = new List<AXNodeSnapshot>();
-            // The first page is the one the window shows; the others are frames inside it.
-            var page = pages[0];
-            await reader.BoxesAsync([page]).ConfigureAwait(false);
-            if (page.Box is not { Height: > 40 } seen || await client.FindAsync(page.Ref, AtspiWindowReader.PageControls, AtspiState.Showing, inState: false, 300).ConfigureAwait(false) is not { } hidden) return below;
-            var nodes = hidden.Select(r => new AtspiNode { Ref = r }).ToList();
-            await Task.WhenAll(reader.DescribeAsync(nodes, withChildCount: false), reader.BoxesAsync(nodes)).ConfigureAwait(false);
-            double bottom = Math.Min(seen.Y + seen.Height, _desktop?.Connection.Monitors() is { Count: > 0 } screens ? screens.Max(s => s.Bounds.Y + s.Bounds.Height) : double.MaxValue);
-            foreach (var n in nodes.Where(n => n.Box is { Width: >= 4, Height: >= 4 } b && b.Y >= bottom - 6 && n.Name.Trim().Length > 0).OrderBy(n => n.Box!.Value.Y).ThenBy(n => n.Box!.Value.X))
-            {
-                var info = AtspiRoles.Classify(n.RoleName, n.Is(AtspiState.Editable));
-                if (info.Kind != AtspiRoleKind.Interactive || SensitiveFields.Hides(info.Role, n.Name)) continue;
-                if (Describe(n, new AXNodeSnapshot(0, info.Role, string.Empty, null, 0, 0, 0, 0) { Key = n.Ref.Bus + n.Ref.Path }) is { } node) below.Add(node);
-                if (below.Count >= atMost) break;
-            }
-            return below;
-        }, TimeSpan.FromMilliseconds(700)) ?? [];
+        // The first page is the one the window shows; the others are frames inside it.
+        return pages.Count == 0 ? [] : Run(() => OutsideViewAsync(client, pages[0], inPageOrder, atMost), TimeSpan.FromMilliseconds(700)) ?? [];
     }
 
     /// <summary>The entries of the lists that are open which one would have to scroll to.</summary>
@@ -409,5 +438,6 @@ internal sealed partial class LinuxAccessibilityEngine
         return KeyboardRole() switch { "table" => true, "paragraph" or "" => null, _ => false };
     }
 
-    public IReadOnlyList<WindowOnScreen> WindowsFromTop() => [.. VisibleWindows().Select(w => new WindowOnScreen(w.App, w.Frame))];
+    public IReadOnlyList<WindowOnScreen> WindowsFromTop() =>
+        [.. VisibleWindows().Select(w => new WindowOnScreen(w.App, w.Frame, w.Title, _desktop?.HidesWhatIsBehind((nuint)(long)w.App.MainWindowHandle) == true))];
 }

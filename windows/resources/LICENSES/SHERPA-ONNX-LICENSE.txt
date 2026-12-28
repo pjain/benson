@@ -1,8 +1,9 @@
-sherpa-onnx (v1.12.20)
+sherpa-onnx (v1.13.8)
 Source: https://github.com/k2-fsa/sherpa-onnx
 Copyright 2019-2025 Xiaomi Corporation / Next-gen Kaldi development team
 License: Apache License 2.0 (https://www.apache.org/licenses/LICENSE-2.0)
 
 Optional runtime-downloaded models (NOT bundled in this repository):
 - Silero VAD (silero_vad.onnx): MIT License (https://github.com/snakers4/silero-vad)
+- WeSpeaker ResNet34-LM, trained on VoxCeleb (wespeaker_en_voxceleb_resnet34_LM.onnx): CC BY 4.0 (https://github.com/wenet-e2e/wespeaker)
 - NVIDIA NeMo Parakeet TDT 0.6B v3 (INT8 ONNX via sherpa-onnx): CC-BY-4.0 (https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3)

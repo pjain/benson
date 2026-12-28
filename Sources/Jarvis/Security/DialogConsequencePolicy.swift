@@ -66,6 +66,31 @@ public enum DialogConsequencePolicy {
         return !ws.isEmpty && ws.count <= 6 && ws.contains(where: waysOut.contains)
     }
 
+    // MARK: - Buttons that lose something
+
+    /// "Don't Save", "Close Without Saving", "Discard Changes", "Terminate": there is no getting back what was not saved or ran.
+    public static func losesWork(_ label: String) -> Bool {
+        let ws = words(label)
+        return ws.count <= 6 && (ws.contains("discard") || ws.contains("terminate") || dropsChanges(ws))
+    }
+
+    private static func dropsChanges(_ ws: [String]) -> Bool {
+        ws.indices.contains { ["save", "saving", "saved"].contains(ws[$0]) && ws[max(0, $0 - 3)..<$0].contains { ["dont", "not", "without", "never"].contains($0) } }
+    }
+
+    /// The user said so themselves: "close it and don't save", "throw the draft away", "press Terminate". To close something is
+    /// not to lose it, and to delete something in it is not either. Getting this wrong only means Benson asks.
+    public static func commandLosesWork(_ command: String, button: String) -> Bool {
+        let ws = words(command), pressed = words(button)
+        if commandIsOnlyThisPress(ws, button: pressed) { return true }
+        func says(_ verbs: Set<String>) -> Bool { ws.indices.contains { verbs.contains(ws[$0]) && !OutboundSendPolicy.isHeldBack(ws, at: $0) } }
+        if pressed.contains("terminate") { return says(["terminate", "kill"]) }
+        if says(["discard", "scrap"]) { return true }
+        if let i = ws.firstIndex(of: "throw"), !OutboundSendPolicy.isHeldBack(ws, at: i), ws[i...].prefix(6).contains(where: { ["away", "out"].contains($0) }) { return true }
+        // "Don't close it without saving" and "don't forget to save" ask for the opposite.
+        return dropsChanges(ws) && ws.count { ["dont", "not", "without", "never"].contains($0) } == 1 && !ws.contains("forget")
+    }
+
     // MARK: - Buttons nobody has looked at yet
 
     private static let committingVerbs: Set<String> = ["add", "book", "reserve", "save", "confirm", "cancel", "finish", "create"]

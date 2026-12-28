@@ -43,6 +43,11 @@ public static class BensonMark
     public const double Tip = 8.6;
     /// <summary>Filled and outlined in white, with round corners.</summary>
     public const string PointerPath = "M 8.6,8.6 L 20.2,12.776 L 15.038,15.038 L 12.776,20.2 Z";
+
+    /// <summary>A microphone, twelve by twelve: this filled, the stand drawn as a line, and struck through while it is muted.</summary>
+    public const string MicrophonePath = "M 6,1 C 6.94,1 7.7,1.76 7.7,2.7 V 5.1 C 7.7,6.04 6.94,6.8 6,6.8 C 5.06,6.8 4.3,6.04 4.3,5.1 V 2.7 C 4.3,1.76 5.06,1 6,1 Z";
+    public const string MicrophoneStandPath = "M 2.8,5.2 A 3.2,3.2 0 0 0 9.2,5.2 M 6,8.4 V 10.7 M 4.1,10.7 H 7.9";
+    public const string MutedPath = "M 1.6,1.2 L 10.4,10.8";
     public const double PointerOutline = 1.5;
 
     /// <summary>The disc, then the rings from the outside in.</summary>

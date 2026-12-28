@@ -87,8 +87,9 @@ public class ControlTreeTests
         Assert.That(r.Controls.Any(c => c.Snapshot.Value?.Contains("abc123") == true), Is.False);
         Assert.That(r.SecureRects, Is.EqualTo(new[] { new RectD(10, 170, 200, 24) }), "the picture shows the words on the link");
         Assert.That(ControlTree.ReadAgain(pin, Get(r, "Pin to Quick access")) is { Title: "Pin to Quick access" }, Is.True);
-        Assert.That(ControlTree.Below([pin], 0, 9).Select(b => b.Snapshot.Title), Is.EqualTo(new[] { "Pin to Quick access" }));
-        Assert.That(ControlTree.Below([Field("API token", "abc123", 10, 170)], 0, 9), Is.Empty);
+        var view = new RectD(0, 0, 900, 40);
+        Assert.That(ControlTree.OutsideView([pin], view, 9, 9).Select(b => b.Snapshot.Title), Is.EqualTo(new[] { "Pin to Quick access" }));
+        Assert.That(ControlTree.OutsideView([Field("API token", "abc123", 10, 170)], view, 9, 9), Is.Empty);
     }
 
     // The row of a list of passwords can be chosen by its name, and what is in it is neither told nor in the picture.
@@ -436,10 +437,16 @@ public class ControlTreeTests
     }
 
     [Test]
-    public void WhatIsFurtherDownComesFromTopToBottom()
+    public void WhatIsOutsideThePictureComesTheNearestFirst()
     {
-        ControlNode[] hidden = [Button("Third", 10, 1500), Button("First", 10, 800), N(UiaType.Text, "Words", 10, 820), Button("Second", 10, 900), Button("Above", 10, 20)];
-        Assert.That(ControlTree.Below(hidden, 700, 2).Select(b => b.Snapshot.Title), Is.EqualTo(new[] { "First", "Second" }));
+        ControlNode[] hidden =
+        [
+            Button("Third", 10, 1500), Button("First", 10, 800), N(UiaType.Text, "Words", 10, 820), Button("Second", 10, 900),
+            Button("Far above", 10, -900), Button("Above", 10, 20), Button("Higher", 10, -40), Button("Skip to the content", -5000, 60), Button("Closed menu", 10, 400)
+        ];
+        var found = ControlTree.OutsideView(hidden, new RectD(0, 100, 1000, 600), 2, 2);
+        Assert.That(found.Select(b => (b.Snapshot.Title, b.Snapshot.IsAbove)), Is.EqualTo(new[] { ("First", false), ("Second", false), ("Above", true), ("Higher", true) }));
+        Assert.That(found.Select(b => b.Snapshot.Id), Is.Unique);
     }
 
     [Test]

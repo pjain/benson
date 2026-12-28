@@ -1,0 +1,18 @@
+{
+  "comment": "What the next release brings, for the people who use Benson: one to four short lines for each system, in plain words. The app shows them once after the update, and the release signs them into benson-update.json for copies that ask before they update. `important` is one sentence about what this update mends when it should not wait, and empty for every other release. `version` has to be the version that is released.",
+  "version": "1.2.4",
+  "important": "",
+  "mac": [
+    "Dates and times in forms go in part by part, and Benson checks them",
+    "No needless wait after Benson scrolls to a button",
+    "The AI model from the setup stays after a restart"
+  ],
+  "windows": [
+    "Dates and times on web pages go in part by part, and Benson checks them",
+    "Stop no longer lets one last step through on a busy computer"
+  ],
+  "linux": [
+    "Dates and times on web pages go in part by part, and Benson checks them",
+    "Stop no longer lets one last step through on a busy computer"
+  ]
+}

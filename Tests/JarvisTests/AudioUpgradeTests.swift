@@ -212,18 +212,21 @@ final class AudioUpgradeTests: XCTestCase {
         XCTAssertNotNil(SmartTurnController.modelURL(), "debug builds load the repo copy")
     }
 
-    /// Smart Turn only ever shortens the wait: on finished-looking commands of five or more words, never
-    /// after a connector word, and never on short utterances ("what is this", "volume up").
+    /// Smart Turn only ever shortens the wait, on five or more words, and never on short utterances ("what is this",
+    /// "volume up"). It goes by the sound alone: no word at the end is special.
     func testSmartTurnEndpointPolicyOnlyShortensTheWait() {
         // A confident verdict on a finished five-word command shortens the wait.
         XCTAssertEqual(SmartTurnController.targetSilenceMs(baseMs: 460, probability: 0.95, partial: "search youtube for lofi beats"), 160)
         XCTAssertEqual(SmartTurnController.targetSilenceMs(baseMs: 460, probability: 0.6, partial: "search youtube for lofi beats"), 260)
         // A low verdict never makes Benson wait longer than the text timing.
         XCTAssertEqual(SmartTurnController.targetSilenceMs(baseMs: 460, probability: 0.1, partial: "find flights to lisbon leaving"), 460)
-        // After "to", "the" or "and" the text timing's long hold always stands.
-        XCTAssertFalse(SmartTurnController.judges(partial: "send a message to sarah and"))
-        XCTAssertEqual(SmartTurnController.targetSilenceMs(baseMs: 2200, probability: 0.99, partial: "send a message to sarah and"), 2200)
-        XCTAssertEqual(SmartTurnController.targetSilenceMs(baseMs: 2200, probability: 0.99, partial: "email the report to my"), 2200)
+        // The last word makes no difference. A sentence that sounds unfinished keeps the wait, and what follows a pause
+        // that was taken for the end is joined to the command.
+        for partial in ["send a message to sarah and", "email the report to my", "put the red chair next to mine"] {
+            XCTAssertTrue(SmartTurnController.judges(partial: partial))
+            XCTAssertEqual(SmartTurnController.targetSilenceMs(baseMs: 460, probability: 0.99, partial: partial), 160)
+            XCTAssertEqual(SmartTurnController.targetSilenceMs(baseMs: 460, probability: 0.1, partial: partial), 460)
+        }
         // Under five words the text timing decides alone.
         XCTAssertFalse(SmartTurnController.judges(partial: "what does that mean"))
         XCTAssertEqual(SmartTurnController.targetSilenceMs(baseMs: 540, probability: 0.05, partial: "what is this"), 540)

@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Text;
 using Benson.Core.Abstractions;
 using Benson.Core.Accessibility;
+using Benson.Core.Brain;
 using Benson.Core.Models;
 using Benson.Core.Security;
 using Benson.Linux.Platform.Apps;
@@ -487,7 +488,7 @@ internal sealed partial class LinuxAccessibilityEngine : IAccessibilityEngine, I
 
         for (int i = 0; i < nodes.Count; i++)
         {
-            if (nodes[i] is not { Title.Length: 0, Role: "Edit" or "ComboBox" or "Spinner" or "Slider" } nameless) continue;
+            if (nodes[i] is not { Title.Length: 0, Role: "Edit" or "ComboBox" or "Spinner" or "Slider" or DateField.Role } nameless) continue;
             Call(i, LabelBeside.Of(nameless, nodes) ?? (nameless.Role == "ComboBox" ? nameless.Value : null));
         }
         // With no words beside it, those that stand in a field while it is empty say what it is for.
@@ -669,6 +670,29 @@ internal sealed partial class LinuxAccessibilityEngine : IAccessibilityEngine, I
         if (string.IsNullOrWhiteSpace(text)) return null;
         string cleaned = PrivacyRedactor.RedactText(text.Trim());
         return cleaned.Length <= 4000 ? cleaned : cleaned[..4000];
+    }
+
+    public AddressField? ReadAddressBar()
+    {
+        var f = FocusedElement(isFresh: true);
+        if (f.Ref is not { } node || f.Password || !f.Editable) return null;
+        var (app, title, _) = ResolveFront();
+        if (IsBlocked(app, title) || GetClient() is not { } client) return null;
+        return Run(async () =>
+        {
+            AtspiRef? above = await client.GetParentAsync(node).ConfigureAwait(false);
+            for (int i = 0; i < 40 && above is { } parent; i++)
+            {
+                if (await client.GetRoleNameAsync(parent).ConfigureAwait(false) is "document web" or "document frame") return null;
+                above = await client.GetParentAsync(parent).ConfigureAwait(false);
+            }
+            int count = await client.GetCharacterCountAsync(node).ConfigureAwait(false);
+            string value = count > 0 ? await client.GetTextAsync(node, 0, Math.Min(count, MaxFieldChars)).ConfigureAwait(false) : string.Empty;
+            string selected = string.Empty;
+            if (count <= MaxFieldChars && await client.GetSelectionAsync(node).ConfigureAwait(false) is { } marked && marked.End == count && marked.Start < count)
+                selected = await client.GetTextAsync(node, marked.Start, count).ConfigureAwait(false);
+            return new AddressField(value, selected);
+        }, TimeSpan.FromSeconds(1));
     }
 
     public FocusedField? ReadFocusedField()
@@ -945,6 +969,7 @@ internal sealed partial class LinuxAccessibilityEngine : IAccessibilityEngine, I
         // of it. A click is heard at once.
         if (toolkit == Gtk4 && !_session.IsWayland && snap is { Role: "Button" or "MenuButton" or "ComboBox" or "TabItem", IsCovered: false } && !(snap.Role == "Button" && IsWritingInDialog()))
             return new ToolExecResult(false, $"{snap.Role} \"{snap.Title}\" has to be clicked");
+        if (snap.Role == DateField.Role) return PressDate(client, r, snap);
         if (snap.IsOutOfView)
         {
             // The "activate" of an entry in a long list chooses the one that has the keyboard. Without that, it closes the list as it was.
@@ -1059,6 +1084,8 @@ internal sealed partial class LinuxAccessibilityEngine : IAccessibilityEngine, I
     private ToolExecResult SetValue(AtspiRef r, AXNodeSnapshot snap, string value, bool backgroundOnly)
     {
         if (snap.Title == "[Sensitive Field]") return new ToolExecResult(false, "Blocked: sensitive field");
+        // Its boxes are typed into one by one, which takes the keyboard.
+        if (snap.Role == DateField.Role) return new ToolExecResult(false, DateField.InFrontOnly($"{snap.Role} \"{snap.Title}\""));
         var client = GetClient();
         if (client is null) return new ToolExecResult(false, "Accessibility bus unavailable");
         // Firefox and Thunderbird show the text, but their page is not told of it: a contact is saved without it.
@@ -1169,27 +1196,30 @@ internal sealed partial class LinuxAccessibilityEngine : IAccessibilityEngine, I
 
     // ---------------- windows ----------------
 
-    public ToolExecResult ArrangeFrontmostWindow(WindowTileLayout layout)
-    {
-        if (_desktop is null) return new ToolExecResult(false, "Window tiling needs an X11 session; on Wayland use Super + Left or Right");
-        var (app, title, _) = ResolveFront();
-        if (app.MainWindowHandle == IntPtr.Zero) return new ToolExecResult(false, "No active window");
-        if (IsBlocked(app, title)) return new ToolExecResult(false, "Refused to resize protected or Benson window");
-        nuint win = (nuint)(long)app.MainWindowHandle;
-        var work = WorkAreaFor(win);
-        if (work is not { Width: > 0, Height: > 0 } wa) return new ToolExecResult(false, "Unable to determine the desktop work area");
+    public string? WhyWindowsStay =>
+        _desktop is null || _session.IsWayland && GetFrontmostApp().MainWindowHandle == IntPtr.Zero ? "Windows can only be moved here with Super + Left or Right, because this is a Wayland session" : null;
 
-        if (layout == WindowTileLayout.Maximize)
-        {
-            _desktop.SetMaximized(win, true);
-            return new ToolExecResult(true, "Maximized window");
-        }
-        double half = Math.Floor(wa.Width / 2);
-        var target = layout == WindowTileLayout.LeftHalf
-            ? new RectD(wa.X, wa.Y, half, wa.Height)
-            : new RectD(wa.X + half, wa.Y, wa.Width - half, wa.Height);
-        _desktop.MoveResize(win, target);
-        return new ToolExecResult(true, layout == WindowTileLayout.LeftHalf ? "Tiled window to the left half" : "Tiled window to the right half");
+    /// <summary>A film, a call or a presentation, for example. False where the desktop doesn't tell.</summary>
+    public bool HasFullScreenAppInFront => _desktop is { } desktop && desktop.ActiveWindow() is var front and not 0 && desktop.IsFullScreen(front);
+
+    public WindowPlacement? PlacementOf(IntPtr window)
+    {
+        nuint id = (nuint)(long)window;
+        if (_desktop is null || _desktop.Describe(id) is not { Frame: { } frame } about || WorkAreaFor(id) is not { IsEmpty: false } area) return null;
+        return new(frame, area, _desktop.IsFullScreen(id), about.Hidden);
+    }
+
+    public void PlaceWindow(IntPtr window, RectD frame)
+    {
+        nuint id = (nuint)(long)window;
+        if (WorkAreaFor(id) == frame) _desktop?.SetMaximized(id, true);
+        else _desktop?.MoveResize(id, frame);
+    }
+
+    public bool LeaveFullScreen(IntPtr window)
+    {
+        _desktop?.LeaveFullScreen((nuint)(long)window);
+        return _desktop is not null;
     }
 
     private RectD? WorkAreaFor(nuint window)
@@ -1274,8 +1304,7 @@ internal sealed partial class LinuxAccessibilityEngine : IAccessibilityEngine, I
                 string process = AppIdentity.ProcessName(w.Pid);
                 bool isMeant = entry is null ? OpenWindows.IsTitle(w.Title, title) : AppIdentity.IsWindowOf(entry, w.WmInstance, w.WmClass, process, entries);
                 if (!isMeant) continue;
-                string name = AppIdentity.FriendlyName(w.WmInstance, w.WmClass, process, entries);
-                found.Add(new OpenWindow(w.Title, new RunningAppInfo(w.Pid, name, process.Length > 0 ? process : w.WmInstance, (IntPtr)(long)w.Id)));
+                found.Add(new OpenWindow(w.Title, AppOf(w, process, entries)));
             }
         }
         catch
@@ -1284,6 +1313,78 @@ internal sealed partial class LinuxAccessibilityEngine : IAccessibilityEngine, I
         }
         return found;
     }
+
+    public IReadOnlyList<OpenWindow> SwitchableWindows()
+    {
+        // On Wayland the list lacks every app that does not go through X11, so its order would be wrong.
+        if (_desktop is null || _session.IsWayland) return [];
+        try
+        {
+            var entries = SafeEntries();
+            return [.. _desktop.WindowsTopDown()
+                .Where(w => w.Pid != Environment.ProcessId && _desktop.IsOfApp(w.Id))
+                .Select(w => new OpenWindow(w.Title, AppOf(w, AppIdentity.ProcessName(w.Pid), entries)))];
+        }
+        catch
+        {
+            return [];
+        }
+    }
+
+    public OpenWindow? WindowNow(OpenWindow window)
+    {
+        nuint id = (nuint)(long)window.App.MainWindowHandle;
+        if (_desktop is null || id == 0) return null;
+        try
+        {
+            // A closed window has no frame any more.
+            return _desktop.Describe(id) is { Frame: not null } now && now.Pid == window.App.Pid && _desktop.IsOfApp(id) ? window with { Title = now.Title } : null;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    public double? ScreenCovered(RectD? part = null)
+    {
+        if (_desktop is null) return null;
+        try
+        {
+            if (_desktop.IsShowingDesktop()) return 0;
+            if (_session.IsWayland) return null;
+            var pointer = _desktop.Connection.PointerPosition(out _);
+            var monitors = _desktop.Connection.Monitors();
+            var screen = monitors.Select(static m => m.Bounds).FirstOrDefault(b => b.Contains(pointer), monitors[0].Bounds);
+            return DesktopCommand.CoveredShare(
+                _desktop.VisibleWindowsTopDown(w => w.Pid != Environment.ProcessId && _desktop.IsOfApp(w.Id) && _desktop.IsOnThisWorkspace(w.Id)).Select(static w => w.Frame!.Value),
+                part ?? screen);
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    public bool ShowDesktop() => _desktop?.ShowDesktop() == true;
+
+    public bool MinimizeWindows()
+    {
+        if (_desktop is null) return false;
+        var open = _desktop.WindowsTopDown().Where(w => !w.Hidden && w.Pid != Environment.ProcessId && _desktop.IsOfApp(w.Id) && _desktop.IsOnThisWorkspace(w.Id)).ToList();
+        foreach (var window in open) _desktop.Minimize(window.Id);
+        return open.Count > 0;
+    }
+
+    public void MinimizeOtherApps(int pid)
+    {
+        if (_desktop is null) return;
+        foreach (var window in _desktop.WindowsTopDown().Where(w => w.Pid != pid && !w.Hidden && w.Pid != Environment.ProcessId && _desktop.IsOfApp(w.Id) && _desktop.IsOnThisWorkspace(w.Id)).ToList())
+            _desktop.Minimize(window.Id);
+    }
+
+    private static RunningAppInfo AppOf(X11WindowInfo window, string process, IReadOnlyList<DesktopEntry> entries) =>
+        new(window.Pid, AppIdentity.FriendlyName(window.WmInstance, window.WmClass, process, entries), process.Length > 0 ? process : window.WmInstance, (IntPtr)(long)window.Id);
 
     /// <summary>Every visible window as (title, app, frame), for the Privacy Shield and the window text reader.</summary>
     public List<(string Title, RunningAppInfo App, RectD Frame)> VisibleWindows()
@@ -1324,13 +1425,52 @@ internal sealed partial class LinuxAccessibilityEngine : IAccessibilityEngine, I
         return Run(() => ReadFrontTabAddressAsync(client, app), TimeSpan.FromMilliseconds(1500));
     }
 
+    /// <summary>The address of the page that one window of a browser shows, also when it is not in front.</summary>
+    public BrowserTabAddress ReadTabAddress(OpenWindow window)
+    {
+        if (GetClient() is not { } client || window.App.Pid <= 0) return BrowserTabAddress.Unknown;
+        if (_desktop is null)
+        {
+            var frame = WindowsWithoutPlace().Find(w => w.Window.App.MainWindowHandle == window.App.MainWindowHandle).Frame;
+            return frame.IsNull ? BrowserTabAddress.Unknown : Run(() => ReadTabAddressAsync(client, frame), TimeSpan.FromMilliseconds(1500));
+        }
+        return Run(async () => await FindFrameAsync(client, window).ConfigureAwait(false) is { } frame
+            ? await ReadTabAddressAsync(client, frame).ConfigureAwait(false) : BrowserTabAddress.Unknown, TimeSpan.FromMilliseconds(1500));
+    }
+
+    /// <summary>A window of an app, by its title. Of several that have the same one it is the one that is where the window is.</summary>
+    private async Task<AtspiRef?> FindFrameAsync(AtspiClient client, OpenWindow window)
+    {
+        if (ResolveFront().App.MainWindowHandle == window.App.MainWindowHandle) return await FindFrontFrameAsync(client, window.App, window.Title).ConfigureAwait(false);
+        var named = new List<AtspiRef>();
+        foreach (var app in await client.GetChildrenAsync(AtspiRef.Desktop).ConfigureAwait(false))
+        {
+            if (await client.GetProcessIdAsync(app.Bus).ConfigureAwait(false) != window.App.Pid) continue;
+            foreach (var frame in (await client.GetChildrenAsync(app).ConfigureAwait(false)).Take(20))
+                if (await client.GetNameAsync(frame).ConfigureAwait(false) == window.Title) named.Add(frame);
+        }
+        if (named.Count < 2 || _desktop?.Connection.GetWindowFrameRect((nuint)(long)window.App.MainWindowHandle) is not { } there) return named.Count > 0 ? named[0] : null;
+        AtspiRef? nearest = null;
+        double least = double.MaxValue;
+        foreach (var frame in named)
+        {
+            if (await client.GetExtentsAsync(frame, 0).ConfigureAwait(false) is not { } at) continue;
+            double distance = Math.Abs(at.X - there.X) + Math.Abs(at.Y - there.Y) + Math.Abs(at.Width - there.Width) + Math.Abs(at.Height - there.Height);
+            if (distance < least) (nearest, least) = (frame, distance);
+        }
+        return nearest;
+    }
+
     private async Task<BrowserTabAddress> ReadFrontTabAddressAsync(AtspiClient client, RunningAppInfo app)
     {
         var front = ResolveFront();
         string title = front.App.Pid == app.Pid ? front.Title : string.Empty;
-        var frame = await FindFrontFrameAsync(client, app, title).ConfigureAwait(false);
-        if (frame is not { } root) return BrowserTabAddress.Unknown;
+        return await FindFrontFrameAsync(client, app, title).ConfigureAwait(false) is { } frame
+            ? await ReadTabAddressAsync(client, frame).ConfigureAwait(false) : BrowserTabAddress.Unknown;
+    }
 
+    private static async Task<BrowserTabAddress> ReadTabAddressAsync(AtspiClient client, AtspiRef root)
+    {
         var sw = Stopwatch.StartNew();
         var queue = new Queue<(AtspiRef Node, int Depth)>();
         queue.Enqueue((root, 0));
@@ -1362,6 +1502,15 @@ internal sealed partial class LinuxAccessibilityEngine : IAccessibilityEngine, I
             }
         }
         return BrowserTabAddress.Unknown;
+    }
+
+    /// <summary>All the text of the window in front, also what is off screen. Null when it must not be read.</summary>
+    public async Task<Benson.Core.Brain.TextPassage.Node?> ReadPassagesAsync(CancellationToken ct)
+    {
+        if (GetClient() is not { } client) return null;
+        var (app, title, _) = ResolveFront();
+        if (app.Pid <= 0 || IsBlocked(app, title) || await FindFrontFrameAsync(client, app, title).ConfigureAwait(false) is not { } frame) return null;
+        return await new AtspiPassageReader(client, ct).ReadAsync(frame).ConfigureAwait(false);
     }
 
     /// <summary>Text of the frontmost window's document or focused text area, for read_text.</summary>

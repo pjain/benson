@@ -390,7 +390,8 @@ public final class LLMRequestTrace: @unchecked Sendable {
 /// Nothing here leaves the Mac.
 public final class LLMLatencyLog: @unchecked Sendable {
     public static let shared = LLMLatencyLog(
-        persistURL: FileManager.default.homeDirectoryForCurrentUser
+        // Tests leave the user's own file alone.
+        persistURL: NSClassFromString("XCTestCase") != nil ? nil : FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("Library/Logs/Benson/llm-requests.jsonl")
     )
 

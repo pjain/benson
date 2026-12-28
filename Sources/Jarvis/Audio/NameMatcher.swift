@@ -14,6 +14,7 @@ public struct NamedThing: Equatable, Sendable {
         case window(String)
         case app(String)
         case site(String)
+        case miniApp(String)
     }
 
     /// The words compared with what was heard.

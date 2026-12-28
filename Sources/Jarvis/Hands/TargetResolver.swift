@@ -29,14 +29,14 @@ public enum TargetResolver {
     private static let interactiveRoles: Set<String> = [
         "button", "link", "checkbox", "radiobutton", "popupbutton", "menubutton", "menuitem", "menubaritem",
         "textfield", "textarea", "searchfield", "securetextfield", "combobox", "switch", "slider",
-        "tab", "tabbutton", "disclosuretriangle", "incrementor", "segment", "cell", "row", "toolbarbutton"
+        "tab", "tabbutton", "disclosuretriangle", "incrementor", "datetimearea", "datefield", "timefield", "segment", "cell", "row", "toolbarbutton"
     ]
 
     private static let roleSynonyms: [String: [String]] = [
         "button": ["button", "popupbutton", "menubutton", "toolbarbutton", "tabbutton", "disclosuretriangle"],
         "link": ["link"],
-        "field": ["textfield", "textarea", "searchfield", "combobox", "securetextfield"],
-        "input": ["textfield", "textarea", "searchfield", "combobox", "securetextfield"],
+        "field": ["textfield", "textarea", "searchfield", "combobox", "securetextfield", "datetimearea", "datefield", "timefield"],
+        "input": ["textfield", "textarea", "searchfield", "combobox", "securetextfield", "datetimearea", "datefield", "timefield"],
         "textfield": ["textfield", "textarea", "searchfield", "combobox"],
         "text": ["textfield", "textarea", "statictext"],
         "search": ["searchfield", "textfield"],
@@ -92,7 +92,7 @@ public enum TargetResolver {
 
     static func holdsAChoice(role: String, value: String?) -> Bool {
         isTextField(role: role) || isSwitch(role: role, value: value)
-            || kinds(role).contains { ["combobox", "popupbutton", "radiobutton", "slider", "spinner", "stepper", "incrementor"].contains($0) }
+            || kinds(role).contains { ["combobox", "popupbutton", "radiobutton", "slider", "spinner", "stepper", "incrementor", "datetimearea", "datefield", "timefield"].contains($0) }
     }
 
     static func isTab(role: String) -> Bool { kinds(role).contains { ["tab", "tabbutton"].contains($0) } }
@@ -218,15 +218,22 @@ public enum TargetResolver {
         return near.count == 1 ? near[0] : nil
     }
 
-    /// A number typed into a number field, or right after one was pressed, replaces the old one. The app keeps the old one
+    /// A number typed into a number field, or a date into a date field, or right after one was pressed, replaces the old one. The app keeps the old one
     /// there when it was no mouse that pressed it, and "3" would become "23". `pressed`: what the step before pressed.
     static func numberField(for step: ActionStep, pressed: AXNodeSnapshot?, in seen: [AXNodeSnapshot]) -> AXNodeSnapshot? {
-        guard let text = step.text?.trimmingCharacters(in: .whitespaces), !text.isEmpty, text.allSatisfy({ $0.isNumber || ".,-".contains($0) }), text.contains(where: \.isNumber) else { return nil }
-        let fields = seen.filter { isNumberField(role: $0.role) }, pressed = pressed.flatMap { isNumberField(role: $0.role) ? $0 : nil }
-        if let id = step.id { return fields.first { $0.id == id } }
+        guard let text = step.text?.trimmingCharacters(in: .whitespaces), !text.isEmpty else { return nil }
+        let isDate = WrittenDate(text, order: DateField.order()) != nil
+        let isNumber = !isDate && text.allSatisfy { $0.isNumber || ".,-".contains($0) } && text.contains(where: \.isNumber)
+        func takesIt(_ node: AXNodeSnapshot) -> Bool { isNumber && isNumberField(role: node.role) || isDate && DateField.isOne(role: node.role) }
+        let fields = seen.filter(takesIt), pressed = pressed.flatMap { takesIt($0) ? $0 : nil }
+        // One that is named is a date field whatever the text is, and tells then what it takes.
+        let dates = seen.filter { DateField.isOne(role: $0.role) }
+        if let id = step.id { return (fields + dates).first { $0.id == id } }
         let name = (step.target ?? step.label ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         if name.isEmpty || pressed.map({ NameMatching.fit(name, $0.title) != .none }) == true { return pressed }
-        return bestMatch(label: name, near: step.near, in: fields).flatMap { $0.ties == 0 ? $0.node : nil }
+        if let best = bestMatch(label: name, near: step.near, in: fields), best.ties == 0 { return best.node }
+        let called = dates.filter { NameMatching.fit(name, $0.title) == .same }
+        return called.count == 1 ? called[0] : nil
     }
 
     /// Controls whose name fits like that. A field without a name is known by what it holds ("Type a message"), unless words

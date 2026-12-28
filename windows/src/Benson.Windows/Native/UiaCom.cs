@@ -21,7 +21,8 @@ internal interface IUIAutomation2
     IUIAutomationElement? GetFocusedElementBuildCache(IUIAutomationCacheRequest request);
     void _VtblGap2_1();
     IUIAutomationTreeWalker ControlViewWalker { get; }
-    void _VtblGap3_3();
+    void _VtblGap3_2();
+    IUIAutomationCondition RawViewCondition { get; }
     IUIAutomationCondition ControlViewCondition { get; }
     void _VtblGap4_1();
     IUIAutomationCacheRequest CreateCacheRequest();

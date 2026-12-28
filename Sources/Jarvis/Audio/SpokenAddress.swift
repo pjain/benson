@@ -9,8 +9,9 @@ public struct SpokenAddress: Equatable, Sendable {
     public let name: String
     /// The name woke Benson, so a sentence that was only about it puts Benson back to sleep.
     public let wokeBenson: Bool
-    /// The name came in the middle of what was said to a listening Benson, and the command is all of it.
-    private let isInsideCommand: Bool
+    /// The name came in the middle of what was said to a listening Benson, and the command is all of it. "Tell them that
+    /// Benson wrote this" sounds like talk about Benson and is an order, so the small model alone does not settle it.
+    let isInsideCommand: Bool
 
     /// Enough to tell who is being spoken to. What was said earlier stays on this Mac.
     static let maxLeadWords = 12

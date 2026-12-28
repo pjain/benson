@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Text.RegularExpressions;
+using Benson.Core.Models;
 
 namespace Benson.Core.Security;
 
@@ -372,6 +373,25 @@ public static class DialogConsequencePolicy
         return names.Count == 0 || target.All(Pointers.Contains) || names.Any(n => said.Overlaps(n));
     }
 
+    /// <summary>
+    /// True when a yes to <paramref name="choice"/> ("Empty Recycle Bin") also answers the dialog the app shows about it:
+    /// the button says the same or just agrees, and the dialog announces nothing more. A price, a message to send, a name
+    /// or a number of things the user has not heard about is a new question.
+    /// </summary>
+    internal static bool Repeats(string choice, string button, string dialogText)
+    {
+        const DialogAct mayRepeat = DialogAct.Remove | DialogAct.Replace | DialogAct.Restart | DialogAct.Irreversible;
+        var chosen = Words(choice);
+        return chosen.Count > 0 && (chosen.SequenceEqual(Words(button)) || IsBareAssent(button)) && Amounts(dialogText).Count == 0 &&
+               AnnouncementIn(dialogText) is { } announced && (announced.Acts & ~mayRepeat) == DialogAct.None &&
+               QuotedNames(announced.Sentence).Count == 0 && CommandAsksFor(announced, button, choice);
+    }
+
+    /// <summary>The dialog speaks of removing something and of nothing else: no name, no number, no price.</summary>
+    internal static bool OnlyRemoves(string dialogText) =>
+        QuotedNames(dialogText).Count == 0 && !dialogText.Any(char.IsNumber) &&
+        (AnnouncementIn(dialogText) is not { } announced || (announced.Acts & ~(DialogAct.Remove | DialogAct.Irreversible)) == DialogAct.None);
+
     /// <summary>"Click OK", "press continue please", "hit enter", "yes".</summary>
     private static bool CommandIsOnlyThisPress(List<string> command, List<string> button)
     {
@@ -390,7 +410,7 @@ public static class DialogConsequencePolicy
 
     private static HashSet<string> Set(params string[] words) => new(words, StringComparer.Ordinal);
 
-    private static List<string> Words(string? text)
+    internal static List<string> Words(string? text)
     {
         string low = (text ?? string.Empty).ToLowerInvariant().Replace("\u2019", "'").Replace("'", string.Empty);
         return [.. new string(low.Select(c => char.IsLetterOrDigit(c) ? c : ' ').ToArray()).Split(' ', StringSplitOptions.RemoveEmptyEntries)];
@@ -432,4 +452,45 @@ public static class DialogConsequencePolicy
         Values($@"(?:[$\u20AC\u00A3\u00A5]|\b(?:usd|eur|gbp)\s?)\s?{Number}|{Number}\s?(?:[\u20AC\u00A3]|(?:dollars?|euros?|pounds?|usd|eur|gbp)\b)", text);
 
     private static List<double> Numbers(string text) => Values(Number, text);
+}
+
+/// <summary>A button or menu item the user said yes to, and what happened since.</summary>
+/// <param name="App">The program it is in.</param>
+/// <param name="Steps">Steps that changed something since, the allowed one included.</param>
+/// <param name="Place">Where it was.</param>
+/// <param name="HadTwin">Another button of that name was on screen as well, so the next one may be for something else.</param>
+/// <param name="Covered">Buttons this yes has covered since.</param>
+internal sealed record AllowedChoice(string Name, string App, int Steps = 0, RectD? Place = null, bool HadTwin = false, int Covered = 0)
+{
+    private static readonly TimeSpan Lifetime = TimeSpan.FromSeconds(30);
+    private const double SamePlace = 8;
+
+    /// <summary>
+    /// True when <paramref name="button"/> goes on with the deletion the user said yes to. "Delete" in a menu often only
+    /// brings a bin to click, and that a "Delete for everyone": one deletion, one question. It has to be the very next step,
+    /// somewhere else on screen (a button that stays where it was is for the next thing), and what its name adds has to be in
+    /// the user's words.
+    /// </summary>
+    /// <param name="dialogText">What the dialog around the button says. Null when it is in none.</param>
+    public bool GoesOnWith(string button, string app, RectD? place, string said, string? dialogText, TimeSpan since)
+    {
+        List<string> first = DialogConsequencePolicy.Words(Name), next = DialogConsequencePolicy.Words(button);
+        if (App != app || Steps > 1 || Covered >= 2 || HadTwin || since >= Lifetime ||
+            !first.Any(w => w is "delete" or "erase" or "remove" or "trash") || !next.Take(first.Count).SequenceEqual(first) ||
+            Place is not { } here || place is not { } there || here.Center.DistanceTo(there.Center) <= SamePlace) return false;
+        var added = next.Skip(first.Count).ToList();
+        if (!added.All(DialogConsequencePolicy.Words(said).Contains)) return false;
+        return dialogText is null || (added.Count == 0 ? DialogConsequencePolicy.Repeats(Name, button, dialogText) : DialogConsequencePolicy.OnlyRemoves(dialogText));
+    }
+
+    /// <summary>Whether a button called <paramref name="name"/> is among <paramref name="controls"/> apart from the one at <paramref name="place"/>.</summary>
+    public static bool IsTwinIn(IEnumerable<(string Title, RectD Frame)> controls, string name, RectD? place)
+    {
+        var words = DialogConsequencePolicy.Words(name);
+        return controls.Any(c => DialogConsequencePolicy.Words(c.Title).SequenceEqual(words) && !(place is { } here && here.Center.DistanceTo(c.Frame.Center) <= SamePlace));
+    }
+
+    /// <summary>True when pressing <paramref name="button"/> only answers the app's own question about this choice, asked right after it.</summary>
+    public bool Answers(string button, string app, string dialogText, TimeSpan since) =>
+        App == app && Steps <= 1 && since < Lifetime && DialogConsequencePolicy.Repeats(Name, button, dialogText);
 }

@@ -546,6 +546,8 @@ public final class ScreenVisionEngine: @unchecked Sendable {
     public static let shared = ScreenVisionEngine()
 
     private let lock = NSLock()
+    /// Usually far less than a second.
+    private let textSearch = TimeLimit(seconds: 4)
     private var lastHash: UInt64 = 0
 
     // Persistent dynamic-FPS zero-copy ring buffer state (2 FPS idle -> 12 FPS acting/settle)
@@ -3255,6 +3257,9 @@ public final class ScreenVisionEngine: @unchecked Sendable {
     /// `asLabel` is for placing a press: text that stands alone like a control's label wins over the same word
     /// inside a sentence, and finding it only inside a sentence is not enough to skip the more careful pass. The
     /// button may be the text the quick pass could not read.
+    ///
+    /// On a newly set up Mac this once took 26 seconds, most likely while macOS made the model of the careful pass ready. No
+    /// step waits that long: nothing is found then, and the quick pass has to do until the search has ended.
     public func findTextOnScreen(
         _ query: String,
         nearPoint cursor: CGPoint? = nil,
@@ -3263,6 +3268,24 @@ public final class ScreenVisionEngine: @unchecked Sendable {
         excludedAppNames: Set<String> = [],
         allowAccurateFallback: Bool = true,
         asLabel: Bool = false
+    ) async throws -> OCRHit? {
+        let isCareful = allowAccurateFallback && !textSearch.isBehind
+        return try await textSearch.within {
+            try await self.searchForText(
+                query, nearPoint: cursor, windowFrame: windowFrame, privacyShieldEnabled: privacyShieldEnabled, excludedAppNames: excludedAppNames,
+                allowAccurateFallback: isCareful, asLabel: asLabel
+            )
+        }
+    }
+
+    private func searchForText(
+        _ query: String,
+        nearPoint cursor: CGPoint?,
+        windowFrame: CGRect?,
+        privacyShieldEnabled: Bool,
+        excludedAppNames: Set<String>,
+        allowAccurateFallback: Bool,
+        asLabel: Bool
     ) async throws -> OCRHit? {
         // A press looks only in the windows of the app in front: the same word is often on screen in another one.
         let allows: (@Sendable (CGPoint) -> Bool)? = asLabel
@@ -3954,39 +3977,6 @@ public final class ScreenVisionEngine: @unchecked Sendable {
     /// Monotonic sequence number of the latest `SCStream` frame (0 before any frame arrives).
     public func currentRawFrameSeq() -> UInt64 {
         lock.withLock { rawFrameSeq }
-    }
-
-    /// Zero-cold-capture live ring-buffer CGImage for the local click model (`LocalClickLayer`),
-    /// returning nil if the live stream is stopped, suspended, on another monitor, or has mismatched privacy filter.
-    public func snapshotLiveRingCGImage(
-        containing hint: CGPoint?,
-        privacyShieldEnabled: Bool,
-        excludedAppNames: Set<String>
-    ) -> (image: CGImage, frame: CGRect)? {
-        let excludedKey = Self.excludedAppsCacheKey(privacyShieldEnabled: privacyShieldEnabled, excludedAppNames: excludedAppNames)
-        let snap: (healthy: Bool, bounds: CGRect, raw: RawBufferedFrame?, mat: MaterializedFrame?, seq: UInt64) = lock.withLock {
-            let ok = (liveStream != nil) && !isStreamSuspended && !isRetargetingDisplay && (awaitingPostActionSince == nil)
-            return (ok, liveDisplayBounds, latestRaw, latestMaterialized, rawFrameSeq)
-        }
-        guard snap.healthy, !snap.bounds.isEmpty else { return nil }
-        if let hint, !snap.bounds.contains(hint) { return nil }
-        if let mat = snap.mat,
-           mat.rawFrameSeq == snap.seq,
-           mat.privacyEnabled == privacyShieldEnabled,
-           mat.excludedAppsKey == excludedKey,
-           mat.logicalBounds == snap.bounds {
-            return (mat.cgImage, mat.logicalBounds)
-        }
-        if let raw = snap.raw,
-           raw.excludedAppsKey == excludedKey,
-           raw.logicalBounds == snap.bounds {
-            var cgOut: CGImage?
-            if VTCreateCGImageFromCVPixelBuffer(raw.pixelBuffer, options: nil, imageOut: &cgOut) == noErr,
-               let cg = cgOut {
-                return (cg, raw.logicalBounds)
-            }
-        }
-        return nil
     }
 
     /// Pure guard deciding whether a post-action ROI comparison has a genuinely newer frame.

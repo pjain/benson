@@ -51,8 +51,8 @@ public sealed class DoneGate
     /// <param name="seen">The screen the model had when it wrote its steps.</param>
     /// <param name="now">The screen after them, once it came to rest.</param>
     /// <param name="arrivedOnly">
-    /// The last step only went somewhere (opened an app or a page), or saved the document, so buttons there are to be
-    /// expected. Only a question counts then.
+    /// The last step only went somewhere (opened an app or a page, or closed what was in front), or saved the document, so
+    /// buttons and questions there are to be expected. A dialog still counts.
     /// </param>
     public string? StillOpen(AccessibilitySnapshot seen, AccessibilitySnapshot now, bool arrivedOnly)
     {
@@ -76,7 +76,7 @@ public sealed class DoneGate
         var choices = News(n => TargetResolver.HoldsAChoice(n) && !IsButton(n) && n.IsEnabled != false);
         var answers = choices.Concat(newButtons).ToList();
         string? waits = choices.Count == 0 ? null : News(n => IsButton(n) && n.IsEnabled == false).FirstOrDefault()?.Title;
-        if (answers.Count > 0 && newWords.Where(n => !Told(n)).Select(n => n.Title.Trim()).LastOrDefault(IsQuestion) is { } asked)
+        if (!arrivedOnly && answers.Count > 0 && newWords.Where(n => !Told(n)).Select(n => n.Title.Trim()).LastOrDefault(IsQuestion) is { } asked)
         {
             string says = $"{asked} [{string.Join(", ", answers.Take(4).Select(b => b.Title))}]";
             if (_raised.Add("question|" + says))

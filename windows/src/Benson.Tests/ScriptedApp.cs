@@ -55,6 +55,9 @@ internal sealed class ScriptedApp(ITestClock clock) : IAccessibilityEngine
     public string? DocumentFile { get; set; }
     public bool Busy { get; set; }
     public bool? KeyboardTakes { get; set; }
+    /// <summary>The text field with the keyboard, when the app tells what it holds.</summary>
+    public FocusedField? FocusedField { get; set; }
+    public FocusedField? ReadFocusedField() => FocusedField;
     public RectD? FocusFrame { get; set; }
     public bool TellsOneControl { get; set; } = true;
     public int ReadingMs { get; set; } = 40;
@@ -81,6 +84,22 @@ internal sealed class ScriptedApp(ITestClock clock) : IAccessibilityEngine
     /// <summary>The texts that were typed and are all that their field should hold.</summary>
     public List<string> Kept { get; } = [];
     public void KeepOnlyTyped(AXNodeSnapshot field, string text) => Kept.Add(text);
+
+    /// <summary>The fields for dates, by the keys of their controls. The one with the keyboard gets the keys.</summary>
+    public Dictionary<string, FakeDateField> Dates { get; } = [];
+    public FakeDateField? DateWithKeyboard => Dates.Values.FirstOrDefault(d => d.HasKeyboard);
+    private FakeDateField? DateIn(AXNodeSnapshot field) => Dates.GetValueOrDefault(field.Key ?? "");
+    public DateReading? ReadDate(AXNodeSnapshot field)
+    {
+        CatchUp();
+        clock.Pass(3);
+        return DateIn(field)?.Read(clock.NowMs);
+    }
+    public void FocusDate(AXNodeSnapshot field, int box)
+    {
+        foreach (var other in Dates.Values) other.HasKeyboard = false;
+        DateIn(field)?.Focus(box);
+    }
 
     /// <summary>Whether a control takes a value when the app is asked to set it.</summary>
     public Func<AXNodeSnapshot, bool>? TakesValues { get; set; }
@@ -194,7 +213,43 @@ internal sealed class ScriptedApp(ITestClock clock) : IAccessibilityEngine
         if (Controls.LastOrDefault(c => c.Frame.Contains(at)) is { } hit) Press(hit);
     }
 
+    /// <summary>What is in the address bar, while that has the keyboard.</summary>
+    public AddressField? Address { get; set; }
+    public AddressField? ReadAddressBar() => Address;
+
     public IReadOnlyList<WindowOnScreen> WindowsFromTop() => Windows;
+
+    /// <summary>The windows that Alt+Tab offers. Bringing one forward puts its app in front.</summary>
+    public List<OpenWindow> Open { get; } = [];
+    public IReadOnlyList<OpenWindow> SwitchableWindows() => [.. Open];
+    /// <summary>How much of the screen the windows cover, and what uncovering the desktop comes to.</summary>
+    public double? Covered { get; set; }
+    public Action? WhenDesktopShown { get; set; }
+    public int DesktopShown { get; private set; }
+    public double? ScreenCovered(RectD? part = null) => Covered;
+    public void MinimizeOtherApps(int pid) => MinimizedExcept.Add(pid);
+    public List<int> MinimizedExcept { get; } = [];
+
+    /// <summary>Where each window is. One that is not here cannot be arranged.</summary>
+    public Dictionary<IntPtr, WindowPlacement> Placed { get; } = [];
+    public WindowPlacement? PlacementOf(IntPtr window) => Placed.TryGetValue(window, out var now) ? now : null;
+    public List<IntPtr> PlacedInOrder { get; } = [];
+    /// <summary>Whether a window takes the frame it is given now.</summary>
+    public Func<IntPtr, bool>? TakesFrame { get; set; }
+    public void PlaceWindow(IntPtr window, RectD frame)
+    {
+        lock (Placed)
+        {
+            PlacedInOrder.Add(window);
+            if (TakesFrame?.Invoke(window) != false && Placed.TryGetValue(window, out var now)) Placed[window] = now with { Frame = frame };
+        }
+    }
+    public bool ShowDesktop()
+    {
+        DesktopShown++;
+        WhenDesktopShown?.Invoke();
+        return true;
+    }
     public DialogFacts? DialogAt(PointD globalPoint) => DialogUnder?.Invoke(globalPoint);
 
     public ScreenWatch Watch(Func<bool>? interrupted = null, bool withPicture = true, Func<string, DateTime?>? writtenAt = null, Func<IReadOnlyList<RectD>>? ownDrawing = null)
@@ -206,7 +261,7 @@ internal sealed class ScriptedApp(ITestClock clock) : IAccessibilityEngine
 
     public bool HasPermission => true;
     public bool IsSecureInputEnabled() => false;
-    public RunningAppInfo GetFrontmostApp() => new(Pid, AppName, "app");
+    public RunningAppInfo GetFrontmostApp() => new(Pid, AppName, "app", Open.Find(w => w.App.Pid == Pid)?.App.MainWindowHandle ?? IntPtr.Zero);
     public string FocusedWindowHint(int pid) => Title;
     public AXNodeSnapshot? CachedNode(int id) => null;
     /// <summary>What the app says is on top at a point.</summary>
@@ -237,7 +292,12 @@ internal sealed class ScriptedApp(ITestClock clock) : IAccessibilityEngine
     }
     public AXNodeSnapshot? FindBestMatch(string query, AccessibilitySnapshot? snapshot = null) => null;
     public AXNodeSnapshot? FindBestTextField(string query, AccessibilitySnapshot? snapshot = null) => null;
-    public ToolExecResult ArrangeFrontmostWindow(WindowTileLayout layout) => new(true, "");
     public bool FillFrontmostWindowIfCompact(int pid) => false;
-    public void ActivateWindow(IntPtr hwnd, string? processName = null) { }
+    public void ActivateWindow(IntPtr hwnd, string? processName = null)
+    {
+        if (Open.Find(w => w.App.MainWindowHandle == hwnd && hwnd != IntPtr.Zero) is not { } window) return;
+        Open.Remove(window);
+        Open.Insert(0, window);
+        (Pid, AppName) = (window.App.Pid, window.App.AppName);
+    }
 }

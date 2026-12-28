@@ -1,6 +1,7 @@
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using Benson.Core.Models;
+using Benson.Core.Security;
 
 namespace Benson.Core.Browser;
 
@@ -34,7 +35,24 @@ public static class BrowserUrlHelpers
         ["notion"] = "notion.so",
         ["linear"] = "linear.app",
         ["vercel"] = "vercel.com",
-        ["stripe"] = "stripe.com"
+        ["stripe"] = "stripe.com",
+        ["gemini"] = "gemini.google.com",
+        ["notebooklm"] = "notebooklm.google.com",
+        ["perplexity"] = "perplexity.ai",
+        ["copilot"] = "copilot.microsoft.com",
+        ["grok"] = "grok.com",
+        ["deepseek"] = "chat.deepseek.com",
+        ["outlook"] = "outlook.live.com",
+        ["whatsapp"] = "web.whatsapp.com",
+        ["discord"] = "discord.com",
+        ["slack"] = "app.slack.com",
+        ["facebook"] = "facebook.com",
+        ["tiktok"] = "tiktok.com",
+        ["nytimes"] = "nytimes.com",
+        ["new york times"] = "nytimes.com",
+        ["hacker news"] = "news.ycombinator.com",
+        ["ycombinator"] = "ycombinator.com",
+        ["y combinator"] = "ycombinator.com"
     };
 
     public static IReadOnlyDictionary<string, string> SpokenBrandHosts => SpokenBrandHostMap;
@@ -412,37 +430,19 @@ public static class BrowserUrlHelpers
             }
         }
 
-        var lower = text.ToLowerInvariant();
-        int i = 0;
-        while (i < lower.Length)
+        // Names of well-known sites: "go to youtube", "opengithub", "open hacker news".
+        var words = SubmitPolicy.Words(text, keepDigits: true);
+        string said = $" {string.Join(' ', words)} ";
+        foreach (var (name, host) in SpokenBrandHostMap)
         {
-            while (i < lower.Length && !char.IsLetterOrDigit(lower[i])) i++;
-            if (i >= lower.Length) break;
-            int start = i;
-            while (i < lower.Length && char.IsLetterOrDigit(lower[i])) i++;
-            var word = lower.Substring(start, i - start);
-            if (SpokenBrandHostMap.TryGetValue(word, out var host))
-            {
-                hosts.Add(host);
-            }
-            else if (word.StartsWith("open", StringComparison.Ordinal) &&
-                     SpokenBrandHostMap.TryGetValue(word["open".Length..], out var openHost))
-            {
-                hosts.Add(openHost);
-            }
-            else if (word.StartsWith("goto", StringComparison.Ordinal) &&
-                     SpokenBrandHostMap.TryGetValue(word["goto".Length..], out var gotoHost))
-            {
-                hosts.Add(gotoHost);
-            }
+            bool isNamed = name.Contains(' ')
+                ? said.Contains($" {name} ", StringComparison.Ordinal)
+                : words.Contains(name) || words.Contains("open" + name) || words.Contains("goto" + name);
+            if (isNamed) hosts.Add(host);
         }
 
-        if (lower.Contains(" x ", StringComparison.Ordinal) ||
-            lower.EndsWith(" x", StringComparison.Ordinal) ||
-            lower.Contains("x.com", StringComparison.Ordinal))
-        {
-            hosts.Add("x.com");
-        }
+        // "X" said as a word, also with a full stop after it ("take me to X.").
+        if (words.Contains("x") || text.Contains("x.com", StringComparison.OrdinalIgnoreCase)) hosts.Add("x.com");
 
         return hosts;
     }

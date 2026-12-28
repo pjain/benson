@@ -59,13 +59,17 @@ https://github.com/user-attachments/assets/741c644b-6151-4a25-bf29-160ae0257f5a
 - **Works in your apps:** clicks, types and scrolls in your browser, email, documents and settings
 - **Answers about your screen:** point at something and ask "what is this?"
 - **Shows you how:** draws on your screen and guides you step by step
-- **Tells you when it's done:** ask it to let you know when something on screen finishes
+- **Watches a window for you:** "tell me when the download is done", or "when it's done, close the window" (on Linux, X11 only)
 - **Learns skills:** tell Benson what a skill should do, or do the task once and say "save that as a skill called morning setup". After that, just say "Benson, morning setup" (Mac)
-- **Runs your shortcuts:** say "when I say good morning, open Mail then open Calendar" once, then just say "good morning" (Mac)
+- **Works in the background:** "find the cheapest flight in the background" runs in a small second browser in the corner while you carry on (Mac)
+- **Does things later:** "every weekday at 9, morning setup"
+- **Makes mini apps:** say "make me a tip calculator" and it opens in its own window, sealed off from your files and the internet (Mac)
+- **Runs your shortcuts:** say "when I say good morning, open Mail then open Calendar" once, then just say "good morning"
 - **Does the basics for free:** opening apps, scrolling, dictation and undo use no AI credits
 - **Asks first:** you confirm before it deletes files, pays or sends a message it wrote, and you can say what to change
 - **Watches the cost:** it asks before paid models go over your daily limit
 - **Uses the AI you choose:** Claude, GPT or a model from OpenRouter, with your own key
+- **Runs on your ChatGPT plan:** sign in with ChatGPT Plus or Pro instead of using an API key (Mac, beta)
 - **DeepSeek with zero data retention:** the DeepSeek quick pick (through OpenRouter) runs only at American companies that store nothing you send, never at DeepSeek itself
 - **Works with coding agents:** Claude Code, Codex and Grok Build (formerly Cursor) can use it to control your computer (MCP)
 
@@ -75,7 +79,7 @@ https://github.com/user-attachments/assets/741c644b-6151-4a25-bf29-160ae0257f5a
 2. **"What is this?"** while pointing at something
 3. **"Reply to the last email and say thanks"**
 4. **"Tell me when this build finishes"**
-5. **"When I say good morning, open Mail then open Calendar"** (Mac)
+5. **"When I say good morning, open Mail then open Calendar"**
 
 Say "Benson" once, then keep talking: it listens until you have not used it for five minutes (1 minute to 1 hour, your choice in Settings), or until you say "sleep".
 
@@ -94,7 +98,7 @@ To talk without saying "Benson", press **Option + Space** (Mac), **Alt + Space**
 
 ## Privacy in one line
 
-Speech is recognized on your computer unless you choose cloud transcription, and screenshots go only to the AI providers whose keys you add, with passwords, keys and card numbers masked first. The [guide](docs/guide.md#privacy) has the details and the exceptions.
+Speech is recognized on your computer unless you choose Hybrid transcription, which sends only what was unclear. Screenshots go only to the AI providers whose keys you add, with passwords, keys and card numbers masked first. The [guide](docs/guide.md#privacy) has the details and the exceptions.
 
 ## How to stop it
 
@@ -115,16 +119,15 @@ On Linux with Wayland, use the Stop button or `benson --stop`.
 | **Windows** | Windows 10 (2004+) or 11 | Unzip and run `Benson.exe`. If SmartScreen appears, click **More info**, then **Run anyway** |
 | **Linux** | Ubuntu 22.04+, Debian 12, Fedora 40+ or similar | Unpack and run `./install.sh`. X11 works fully, Wayland is experimental |
 
-Benson walks you through the rest. You need an API key from [OpenRouter](https://openrouter.ai/settings/keys) (recommended: **DeepSeek V4.1 Flash** is the best model for Benson overall), [Anthropic](https://console.anthropic.com/settings/keys) (Claude Haiku 5.5, the second best) or OpenAI.
+Benson walks you through the rest. You need an API key from [OpenRouter](https://openrouter.ai/settings/keys) (recommended: **DeepSeek V4.1 Flash** is the best model for Benson overall), [Anthropic](https://console.anthropic.com/settings/keys) (Claude Haiku 5.5, the second best) or OpenAI. On the Mac, a ChatGPT Plus or Pro plan works too.
 
-On the Mac, setup has a switch for automatic updates. It is on, and you can turn it off there or later in Settings. On Windows and Linux, Benson asks once. New versions then install when you quit or when Benson is idle. Every update has to be signed by us.
+Setup has a switch for automatic updates. It is on, and you can turn it off there or later in Settings. New versions then install when you quit or when Benson is idle. Every update has to be signed by us.
 
 ## Learn more
 
 - [Guide](docs/guide.md): setup, costs, shortcuts, updates and troubleshooting
 - [How it works](docs/how-it-works.md): models, voice, privacy and the MCP server
 - [Build from source](docs/building.md), and the [Windows](windows/README.md) and [Linux](linux/README.md) apps
-- Optional local click model: [Swooplet-Omni-2B](https://huggingface.co/kareemgameel/Swooplet-Omni-2B) by [Kareem Gameel](https://github.com/kareem-g)
 
 [Report a bug](https://github.com/kenveroworks/benson/issues/new?template=bug.yml) or [send feedback](https://github.com/kenveroworks/benson/issues/new?template=feedback.yml). Pull requests are welcome too.
 

@@ -6,7 +6,7 @@ import Foundation
 /// What the script does decides, never what the user said. A script for anything else is turned down once in a task, so
 /// that the model looks for a step first, and only then does the user get to see a question about it.
 public enum DirectStepFirst {
-    static let ways = "Windows and full screen: `arrange_window` (a half, a corner or maximize; it also leaves full screen). Keys: `key` or `hotkey`. "
+    static let ways = "Windows and full screen: `arrange_window` (a half, a corner, maximize or full_screen; all others leave full screen). Keys: `key` or `hotkey`. "
         + "Buttons, fields and menus: `press`, `click`, `type_text`, `ax_menu`. Apps and pages: `open_app`, `open_url`"
 
     /// Whether the step is a script, also one that a terminal command carries.

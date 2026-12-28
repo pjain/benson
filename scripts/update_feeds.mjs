@@ -8,12 +8,14 @@
 //       Is the key in BENSON_UPDATE_PRIVATE_KEY the one Resources/update-public-key.txt belongs to?
 //   node scripts/update_feeds.mjs public-key
 //       Prints the public half of BENSON_UPDATE_PRIVATE_KEY (for the throwaway keys that tests and dry runs use).
+//   node scripts/update_feeds.mjs check-notes --version 0.6.0
+//       Does Resources/Shared/whats-new.json say what this version brings, for every system?
 //   node scripts/update_feeds.mjs make --version 0.6.0 --archives <folder> --download-url <url> --out <folder>
 //       Every file is checked against the public key again before this succeeds.
 //
-// Options: --public-key-file <file>, --bundle-id <id>, and --dry-run, which lets the Mac app carry another key (a dry
-// run of the release signs with a throwaway one). The private key is only ever read from the environment, and is
-// never printed or written to a file.
+// Options: --public-key-file <file>, --bundle-id <id>, --notes <file>, and --dry-run, which lets the Mac app carry
+// another key and the notes be about another version (a dry run of the release signs with a throwaway key). The private
+// key is only ever read from the environment, and is never printed or written to a file.
 
 import { execFileSync } from 'node:child_process';
 import { createHash, createPrivateKey, createPublicKey, sign, verify } from 'node:crypto';
@@ -62,6 +64,26 @@ function matchingKeys() {
     throw new Error(`BENSON_UPDATE_PRIVATE_KEY and the public key in the repository are not a pair. Every installed copy would refuse this release. Its public half is ${publicHalf(secret)}.`);
   }
   return [secret, known];
+}
+
+/** What this version brings, for the card that installed copies show. */
+function notes(version) {
+  const path = option('notes', 'Resources/Shared/whats-new.json');
+  const file = JSON.parse(readFileSync(path, 'utf8'));
+  const wrong = file.version === version ? [] : [`it is about ${file.version}`];
+  const isLine = (text) => typeof text === 'string' && text.trim() && text.length <= 120;
+  const systems = ['mac', 'windows', 'linux'];
+  for (const system of systems) {
+    const lines = file[system];
+    if (!Array.isArray(lines) || lines.length < 1 || lines.length > 4 || !lines.every(isLine)) wrong.push(`${system} needs one to four lines of at most 120 letters`);
+  }
+  if (file.important && !isLine(file.important)) wrong.push('the reason has more than 120 letters');
+  if (wrong.length) {
+    const text = `${path} does not say what is new in ${version}: ${wrong.join(', ')}.`;
+    if (!options.includes('--dry-run')) throw new Error(text);
+    console.log(`warning: ${text}`);
+  }
+  return Object.fromEntries(['important', ...systems].filter((key) => file[key]?.length).map((key) => [key, file[key]]));
 }
 
 function archive(folder, name) {
@@ -123,7 +145,7 @@ function make() {
     const { name, data, sha256 } = archive(folder, `Benson-v${version}-${ending}`);
     return { name, platform: ending.slice(0, ending.indexOf('.')), sha256, size: data.length, url: `${base}/${name}` };
   });
-  const manifest = Buffer.from(JSON.stringify({ files, format: 1, product: 'Benson', version }));
+  const manifest = Buffer.from(JSON.stringify({ files, format: 1, notes: notes(version), product: 'Benson', version }));
   const manifestPath = join(out, 'benson-update.json');
   writeFileSync(manifestPath, JSON.stringify({ manifest: manifest.toString('base64'), signature: sign(null, manifest, secret).toString('base64') }));
 
@@ -144,8 +166,11 @@ try {
     matchingKeys();
     console.log('The update key and the public key in the repository are a pair.');
   } else if (command === 'public-key') console.log(publicHalf(privateKey()));
-  else if (command === 'make') make();
-  else throw new Error('Use check-key, public-key or make (see the top of this file).');
+  else if (command === 'check-notes') {
+    notes(option('version'));
+    console.log('The notes are about this version, and there are some for every system.');
+  } else if (command === 'make') make();
+  else throw new Error('Use check-key, public-key, check-notes or make (see the top of this file).');
 } catch (error) {
   // GitHub shows a line that starts with ::error:: on the run's page.
   console.log(`${process.env.GITHUB_ACTIONS === 'true' ? '::error::' : 'error: '}${error.message}`);

@@ -70,7 +70,7 @@ internal static class TalkOverPolicy
     public static TalkOverVerdict Judge(TalkOverHeard heard, TalkOverContext context)
     {
         string text = heard.Text;
-        var words = Words(text);
+        var words = VoiceHoldPolicy.Words(text);
         var no = heard.IsOver ? TalkOverVerdict.Ignore : TalkOverVerdict.Wait;
         if (words.Count == 0) return no;
         bool isCertain = heard.Certainty >= Certain;
@@ -87,7 +87,7 @@ internal static class TalkOverPolicy
         if (wantsQuiet) return heard.IsOver ? TalkOverVerdict.Quiet : TalkOverVerdict.Hush;
         if (context.IsConfirming)
             return VoiceTurnPolicy.ConfirmationAnswer(text, VoiceLexicon.Active) == false && words.Count <= 4 ? TalkOverVerdict.TakeOver : no;
-        if (AddressesBenson(text, context.WakeWord)) return TalkOverVerdict.TakeOver;
+        if (VoiceHoldPolicy.AddressesBenson(text, context.WakeWord)) return TalkOverVerdict.TakeOver;
         if (context.NeedsWakeWord || addressee == OpenMicAddressee.Verdict.SideChatter) return no;
         // Before the first command it is not known how loud the user is.
         float? below = context.UsualLevel - heard.Level;
@@ -96,7 +96,7 @@ internal static class TalkOverPolicy
         if (words.Count == 1)
             return heard.IsOver && confidence >= Clear && VoiceEndpointPolicy.IsCompleteInstantCommand(text) ? TalkOverVerdict.TakeOver : no;
         if (addressee == OpenMicAddressee.Verdict.Addressed) return TalkOverVerdict.TakeOver;
-        if (StartsLikeCorrection(words) && !(below > NearnessOfCorrection)) return TalkOverVerdict.TakeOver;
+        if (VoiceHoldPolicy.StartsLikeCorrection(text, context.WakeWord) && !(below > NearnessOfCorrection)) return TalkOverVerdict.TakeOver;
         // The words alone do not say. After a reply such words are taken as meant for Benson; over one, only from where
         // the user usually speaks.
         return heard.IsOver && isCertain && words.Count >= 3 && below <= Nearness ? TalkOverVerdict.TakeOver : no;
@@ -112,7 +112,7 @@ internal static class TalkOverPolicy
     public static bool AsksForQuiet(string text, string wakeWord)
     {
         if (VoiceTurnPolicy.IsExplicitStopIntent(text, wakeWord)) return true;
-        var words = Words(text).Select(w => VoiceTurnPolicy.MatchesWakeToken(w, wakeWord) ? "wakeword" : w).ToList();
+        var words = VoiceHoldPolicy.Words(text).Select(w => VoiceTurnPolicy.MatchesWakeToken(w, wakeWord) ? "wakeword" : w).ToList();
         return words.Count <= 6 && words.Any(QuietWords.Contains) && words.All(w => QuietWords.Contains(w) || AroundQuiet.Contains(w));
     }
 
@@ -126,7 +126,7 @@ internal static class TalkOverPolicy
     /// <summary>Most of the words are the reply's, in its order: Benson hears itself.</summary>
     public static bool IsOwn(IReadOnlyList<string> heard, string reply)
     {
-        var said = Words(reply);
+        var said = VoiceHoldPolicy.Words(reply);
         if (said.Count == 0 || heard.Count == 0) return false;
         var row = new int[said.Count + 1];
         foreach (string h in heard)
@@ -142,46 +142,6 @@ internal static class TalkOverPolicy
         return row[said.Count] >= 0.6 * heard.Count;
     }
 
-    // MARK: - How a correction to Benson starts (the Mac app's VoiceHoldPolicy)
-
-    private static readonly HashSet<string> LeadWords =
-        ["no", "nope", "nah", "not", "wait", "actually", "instead", "wrong", "undo", "cancel", "different", "other", "another", "oops", "nevermind"];
-    private static readonly HashSet<string> AnswerWords = ["yes", "yeah", "yep", "yup", "sure", "ok", "okay", "correct", "right", "exactly"];
-    private static readonly HashSet<string> LeadPhrases =
-    [
-        "hold on", "hang on", "one sec", "one second", "just a", "go back", "never mind", "the other", "that one", "this one", "the first",
-        "the second", "the third", "the last", "the next", "the top", "the bottom", "the left", "the right", "not that", "not this", "do it",
-        "go ahead", "try again", "the blue", "the red", "the green", "the big", "the small"
-    ];
-    private static readonly HashSet<string> Fillers = ["um", "umm", "uhm", "uh", "uhh", "er", "erm", "ah", "oh", "hm", "hmm", "mm", "mhm"];
-
-    internal static List<string> Words(string text)
-    {
-        var words = new List<string>();
-        var word = new System.Text.StringBuilder();
-        foreach (char c in text.ToLowerInvariant() + " ")
-        {
-            if (char.IsLetterOrDigit(c)) word.Append(c);
-            else if (c != '\'' && word.Length > 0)
-            {
-                words.Add(word.ToString());
-                word.Clear();
-            }
-        }
-        return words;
-    }
-
-    private static bool StartsLikeCorrection(List<string> all)
-    {
-        var words = all.SkipWhile(Fillers.Contains).ToList();
-        if (words.Count == 0) return false;
-        return LeadWords.Contains(words[0]) || (words.Count <= 2 && AnswerWords.Contains(words[0]))
-            || (words.Count >= 2 && LeadPhrases.Contains(words[0] + " " + words[1]));
-    }
-
-    /// <summary>Benson is spoken to ("Benson, the other one"), not spoken about ("I told Benson").</summary>
-    private static bool AddressesBenson(string text, string wakeWord) => VoiceTurnPolicy.ClassifyDormantWake(text, wakeWord).IsDirect;
-
     // MARK: - The recognizer
 
     /// <summary>
@@ -191,7 +151,7 @@ internal static class TalkOverPolicy
     internal static Dictionary<string, float> Openings(string wakeWord)
     {
         var all = new Dictionary<string, float>();
-        foreach (string w in VoiceLexicon.Active.CoreActionVerbs.Concat(LeadWords).Concat(["can", "could", "what", "how"])) all[w] = LikelyOpening;
+        foreach (string w in VoiceLexicon.Active.CoreActionVerbs.Concat(VoiceHoldPolicy.LeadWords).Concat(["can", "could", "what", "how"])) all[w] = LikelyOpening;
         foreach (string w in VoiceLexicon.Active.StopWords.Concat(["wait", "no"])) all[w] = UsualOpening;
         if (wakeWord.Split(' ', StringSplitOptions.RemoveEmptyEntries) is [var first, ..]) all[first] = UsualOpening;
         return all;

@@ -185,17 +185,14 @@ public sealed class HeadlessRunTests
     /// </summary>
     internal sealed class FakeModelServer : IDisposable
     {
-        private readonly HttpListener _listener = new();
+        private readonly HttpListener _listener;
         private readonly Func<int, string> _plan;
         private int _turns;
 
         public FakeModelServer(Func<int, string> plan)
         {
             _plan = plan;
-            int port = FreePort();
-            BaseUrl = $"http://127.0.0.1:{port}/v1";
-            _listener.Prefixes.Add($"http://127.0.0.1:{port}/");
-            _listener.Start();
+            (_listener, BaseUrl) = WritingModel.Open();
             _ = Task.Run(LoopAsync);
         }
 
@@ -204,15 +201,6 @@ public sealed class HeadlessRunTests
         public bool Streams { get; init; }
         public int Turns => Volatile.Read(ref _turns);
         public System.Collections.Concurrent.ConcurrentQueue<string> Bodies { get; } = new();
-
-        private static int FreePort()
-        {
-            var l = new System.Net.Sockets.TcpListener(IPAddress.Loopback, 0);
-            l.Start();
-            int port = ((IPEndPoint)l.LocalEndpoint).Port;
-            l.Stop();
-            return port;
-        }
 
         private async Task LoopAsync()
         {
@@ -291,6 +279,12 @@ public sealed class HeadlessRunTests
                     }
                     ctx.Response.ContentType = "application/json";
                     await ctx.Response.OutputStream.WriteAsync(bytes);
+                    ctx.Response.Close();
+                }
+                // The plan can refuse the request with a status of its own.
+                catch (HttpRequestException refused) when (refused.StatusCode is { } status)
+                {
+                    ctx.Response.StatusCode = (int)status;
                     ctx.Response.Close();
                 }
                 catch
@@ -374,7 +368,7 @@ public sealed class HeadlessRunTests
     public async Task Run_ThatGoesOnWithoutARefusedStep_IsNotCalledCompleted()
     {
         using var server = new FakeModelServer(turn => turn == 1
-            ? "{\"actions\":[{\"op\":\"shell\",\"command\":\"rm -r old-notes\"},{\"op\":\"type_text\",\"text\":\"new notes\"}],\"done\":true,\"need_screenshot\":false,\"escalate_deep\":false}"
+            ? "{\"actions\":[{\"op\":\"shell\",\"label\":\"Delete the old notes\",\"command\":\"rm -r old-notes\"},{\"op\":\"type_text\",\"text\":\"new notes\"}],\"done\":true,\"need_screenshot\":false,\"escalate_deep\":false}"
             : turn == 2
                 ? "{\"actions\":[{\"op\":\"type_text\",\"text\":\"new notes\"}],\"done\":false,\"need_screenshot\":false,\"escalate_deep\":false}"
                 : "{\"say\":\"I did not delete the old notes.\",\"actions\":[],\"done\":true,\"need_screenshot\":false,\"escalate_deep\":false}");
@@ -477,7 +471,7 @@ public sealed class HeadlessRunTests
     internal class StubAx : IAccessibilityEngine
     {
         public bool HasPermission => true;
-        public bool IsSecureInputEnabled() => false;
+        public virtual bool IsSecureInputEnabled() => false;
         public virtual RunningAppInfo GetFrontmostApp() => new(4242, "Text Editor", "gnome-text-editor");
         public virtual string FocusedWindowHint(int pid) => "Untitled";
         public virtual FocusedField? ReadFocusedField() => null;
@@ -495,7 +489,6 @@ public sealed class HeadlessRunTests
         public ToolExecResult SetValue(int id, string value, bool backgroundOnly = false) => new(false, "");
         public AXNodeSnapshot? FindBestMatch(string query, AccessibilitySnapshot? snapshot = null) => null;
         public AXNodeSnapshot? FindBestTextField(string query, AccessibilitySnapshot? snapshot = null) => null;
-        public ToolExecResult ArrangeFrontmostWindow(WindowTileLayout layout) => new(true, "");
         public bool FillFrontmostWindowIfCompact(int pid) => false;
         public void ActivateWindow(IntPtr hwnd, string? processName = null) { }
     }
@@ -504,7 +497,7 @@ public sealed class HeadlessRunTests
     {
 #pragma warning disable CS0067
         public event Action? DoubleEscapeAbort;
-        public event Action? ManualWakeHotkey;
+        public event Action<ShortcutUse>? ShortcutPressed;
         public event Action? HumanMouseOverride;
         public event Action<PointD>? CursorGlideFrame;
         public event Action? PushToTalkDown;
@@ -518,7 +511,7 @@ public sealed class HeadlessRunTests
         public ulong BeginAgentActing() => 1;
         public void EndAgentActing(ulong token) { }
         public void SetAgentActing(bool acting) { }
-        public void UpdateHotkeys(CommandBarHotkey commandBar, AbortHotkey abort, PushToTalkTrigger pushToTalk) { }
+        public void UpdateHotkeys(IReadOnlyDictionary<ShortcutUse, KeyCombo> shortcuts, PushToTalkTrigger pushToTalk) { }
         public void StartHardwareMonitor() { }
         public void StopHardwareMonitor() { }
         public PointD CurrentMouseLocation() => new(10, 10);
@@ -530,7 +523,7 @@ public sealed class HeadlessRunTests
         public Task DragAsync(PointD start, PointD end, bool preserveCursor = false, CancellationToken ct = default) => Task.CompletedTask;
         public virtual void Scroll(int dx, int dy, PointD? at = null, bool preserveCursor = false) { }
         public int Scrolls { get; private set; }
-        public Task ScrollSmoothAsync(int dxPixels, int dyPixels, int steps, PointD? at = null, CancellationToken ct = default) { Scrolls++; return Task.CompletedTask; }
+        public virtual Task ScrollSmoothAsync(int dxPixels, int dyPixels, int steps, PointD? at = null, CancellationToken ct = default) { Scrolls++; return Task.CompletedTask; }
         public virtual Task TypeTextAsync(string text, CancellationToken ct = default)
         {
             lock (Typed) Typed.Add(text);
@@ -544,7 +537,8 @@ public sealed class HeadlessRunTests
             lock (Pressed) Pressed.Add(key);
         }
         public virtual void PressHotkey(IReadOnlyList<string> keys) => PressKey(string.Join('+', keys));
-        public void PostMediaKey(MediaKeyKind kind, int repeat = 1) { }
+        public System.Collections.Concurrent.ConcurrentQueue<MediaKeyKind> MediaKeys { get; } = new();
+        public void PostMediaKey(MediaKeyKind kind, int repeat = 1) => MediaKeys.Enqueue(kind);
         public void ReleaseAllModifiers() { }
         public void Dispose() { }
     }
@@ -578,6 +572,8 @@ public sealed class HeadlessRunTests
     internal class StubTools : ISystemToolsEngine
     {
         public string DefaultBrowserName() => "Firefox";
+        public List<string> Installed { get; } = [];
+        public IReadOnlyList<string> InstalledAppNames() => Installed;
         public virtual Task<ToolExecResult> OpenAppAsync(string nameOrPath, IReadOnlySet<string>? excludedAppNames = null, CancellationToken ct = default) => Task.FromResult(new ToolExecResult(true, "ok"));
         public List<string> Closed { get; } = [];
         public Task<ToolExecResult> CloseAppAsync(string name, IReadOnlySet<string>? excludedAppNames = null, CancellationToken ct = default)
@@ -587,12 +583,12 @@ public sealed class HeadlessRunTests
         }
         public virtual Task<(bool Ok, string Detail, bool ReusedTab)> OpenUrlAsync(string url, bool activateBrowser = true, bool allowTabReuse = true, int? cdpPort = null, CancellationToken ct = default) => Task.FromResult((true, "ok", false));
         public Task<ToolExecResult> CloseBrowserTabAsync(string urlOrHost, bool allowScriptReuse = true, int? cdpPort = null, CancellationToken ct = default) => Task.FromResult(new ToolExecResult(true, "ok"));
-        public string? GetClipboardIfSafe(bool redactSecrets = true) => null;
-        public void SetClipboard(string? text) { }
+        public virtual string? GetClipboardIfSafe(bool redactSecrets = true) => null;
+        public virtual void SetClipboard(string? text) { }
         public bool IsClipboardConcealed() => false;
         public IReadOnlyList<string> GetExplorerSelectedPaths(bool redactSecrets = true) => [];
         public virtual Task<ToolExecResult> RunShellAsync(string command, int timeoutSeconds = 15, bool sanitizedEnvironment = true, CancellationToken ct = default) => Task.FromResult(new ToolExecResult(true, "ran"));
-        public Task<ToolExecResult> RunScriptAsync(string script, int timeoutSeconds = 8, CancellationToken ct = default) => Task.FromResult(new ToolExecResult(true, ""));
+        public virtual Task<ToolExecResult> RunScriptAsync(string script, int timeoutSeconds = 8, CancellationToken ct = default) => Task.FromResult(new ToolExecResult(true, ""));
         public Task<ToolExecResult> SetDarkModeAsync(bool? enable, CancellationToken ct = default) => Task.FromResult(new ToolExecResult(true, ""));
         public Task<IReadOnlyList<CdpTabInfo>> ListCdpTabsAsync(int port, CancellationToken ct = default) => Task.FromResult<IReadOnlyList<CdpTabInfo>>([]);
         /// <summary>What a browser that lets Benson read its tabs would say.</summary>

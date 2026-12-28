@@ -7,6 +7,7 @@ namespace Benson.Core.Networking;
 /// <c>"say": "..."</c> string property (brace depth 1, outside arrays and nested objects).
 /// Ignores nested <c>"say"</c> keys, string values equal to <c>"say"</c>, and properly decodes
 /// chunk-split JSON escape sequences and UTF-16 surrogate pairs without emitting lone surrogates.
+/// What it says is <see cref="Unescaped"/>.
 /// </summary>
 /// <param name="holdsHowTo">Words that only tell how something is done come out with the whole reply, not before.</param>
 public sealed class StreamingSayScanner(bool holdsHowTo = false)
@@ -38,6 +39,7 @@ public sealed class StreamingSayScanner(bool holdsHowTo = false)
     private int _unicodeDigitsRead;
     private int _unicodeValue;
     private char? _pendingHighSurrogate;
+    private bool _pendingBackslash;
     private int _emittedChars;
 
     public bool IsFinished => _phase == Phase.Finished;
@@ -56,8 +58,12 @@ public sealed class StreamingSayScanner(bool holdsHowTo = false)
         _unicodeDigitsRead = 0;
         _unicodeValue = 0;
         _pendingHighSurrogate = null;
+        _pendingBackslash = false;
         _emittedChars = 0;
     }
+
+    /// <summary>Some models escape a quotation mark twice, and then the user would read \"this\".</summary>
+    public static string? Unescaped(string? say) => say?.Replace("\\\"", "\"", StringComparison.Ordinal);
 
     /// <summary>
     /// Feeds the next partial JSON delta and returns any newly decoded characters from the top-level <c>"say"</c> string.
@@ -68,6 +74,13 @@ public sealed class StreamingSayScanner(bool holdsHowTo = false)
             return string.Empty;
 
         StringBuilder? output = null;
+
+        void EmitSaid(char c)
+        {
+            if (_pendingBackslash && c != '"') EmitChar('\\');
+            _pendingBackslash = c == '\\';
+            if (!_pendingBackslash && _phase != Phase.Finished) EmitChar(c);
+        }
 
         void EmitChar(char c)
         {
@@ -117,8 +130,10 @@ public sealed class StreamingSayScanner(bool holdsHowTo = false)
             _emittedChars++;
         }
 
-        void FlushPendingSurrogate()
+        void FlushPending()
         {
+            if (_pendingBackslash) EmitChar('\\');
+            _pendingBackslash = false;
             if (_pendingHighSurrogate is not null && _emittedChars < MaxSayChars)
             {
                 output ??= new StringBuilder(4);
@@ -204,12 +219,12 @@ public sealed class StreamingSayScanner(bool holdsHowTo = false)
                     }
                     else if (ch == '"')
                     {
-                        FlushPendingSurrogate();
+                        FlushPending();
                         _phase = Phase.Finished;
                     }
                     else
                     {
-                        EmitChar(ch);
+                        EmitSaid(ch);
                     }
                     break;
 
@@ -235,7 +250,7 @@ public sealed class StreamingSayScanner(bool holdsHowTo = false)
                             _ => ch
                         };
                         _phase = Phase.ReadingSayString;
-                        EmitChar(decoded);
+                        EmitSaid(decoded);
                     }
                     break;
 
@@ -245,7 +260,7 @@ public sealed class StreamingSayScanner(bool holdsHowTo = false)
                     if (hex < 0)
                     {
                         // Malformed \u escape -> abort streaming cleanly.
-                        FlushPendingSurrogate();
+                        FlushPending();
                         _phase = Phase.Finished;
                         break;
                     }
@@ -255,7 +270,7 @@ public sealed class StreamingSayScanner(bool holdsHowTo = false)
                     {
                         char unit = (char)_unicodeValue;
                         _phase = Phase.ReadingSayString;
-                        EmitChar(unit);
+                        EmitSaid(unit);
                     }
                     break;
                 }

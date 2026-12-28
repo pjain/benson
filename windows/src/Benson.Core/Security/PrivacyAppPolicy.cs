@@ -31,10 +31,14 @@ public static class PrivacyAppPolicy
         }
     }
 
+    /// <summary>
+    /// The name to compare: lowercase, without its path, ".exe" and the invisible characters some apps put in it. The name
+    /// of WhatsApp starts with a left-to-right mark, and was taken for an app that sends no messages.
+    /// </summary>
     public static string NormalizeProcessName(string? name)
     {
         if (string.IsNullOrWhiteSpace(name)) return string.Empty;
-        var s = name.Trim();
+        var s = SafetyGate.StripFormatChars(name).Trim();
         int lastSep = s.LastIndexOfAny(['/', '\\']);
         if (lastSep >= 0) s = s[(lastSep + 1)..];
         s = Path.GetFileName(s).Trim().ToLowerInvariant();
@@ -47,13 +51,23 @@ public static class PrivacyAppPolicy
         if (pid is > 0 && pid.Value == SelfPid) return true;
         var low = NormalizeProcessName(processOrBundleId);
         if (string.IsNullOrEmpty(low)) return false;
-        if (low == "benson" || low == "benson.windows" || low == SelfProcessName && SelfProcessName.Contains("benson", StringComparison.Ordinal) ||
-            low == "com.kenveroworks.benson" || low == "com.jarvis.desktop")
-            return true;
+        if (IsOwnName(low)) return true;
         if (low is "com.apple.securityagent" or "com.apple.localauthentication.uiagent" or "com.apple.coreservicesuiagent" or "com.apple.keychainaccess")
             return true;
         return SystemSecurityProcessNames.Contains(low, StringComparer.Ordinal);
     }
+
+    /// <summary>Benson itself, and surely no window of the system: where the process is known, its name on the window does not count.</summary>
+    public static bool IsSelf(string? appName, string? processOrBundleId, int? pid = null)
+    {
+        if (pid is > 0 && pid.Value == SelfPid) return true;
+        var process = NormalizeProcessName(processOrBundleId);
+        return IsOwnName(process.Length > 0 ? process : NormalizeProcessName(appName));
+    }
+
+    private static bool IsOwnName(string low) =>
+        low is "benson" or "benson.windows" or "com.kenveroworks.benson" or "com.jarvis.desktop" ||
+        low == SelfProcessName && SelfProcessName.Contains("benson", StringComparison.Ordinal);
 
     private static bool MatchesPolicyToken(string candidate, string prefix) =>
         candidate == prefix ||

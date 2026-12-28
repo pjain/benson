@@ -214,22 +214,40 @@ public sealed class AppState : INotifyPropertyChanged
     private CancellationTokenSource? _drawingsHideCts;
     private DateTimeOffset _drawingsFadeAt = DateTimeOffset.MinValue;
     private bool _isReplyHoverPaused;
-    private double _lastReplyAutoHideSeconds = 6.0;
+    /// <summary>Until when somebody may still be reading the reply.</summary>
+    private DateTimeOffset? _replyReadUntil;
 
     private AppSettings _settings;
 
     public event PropertyChangedEventHandler? PropertyChanged;
-    public event Action<string>? ReplySpeakRequested;
+    /// <summary>Say this reply. False: it is still being written, and what is complete of it can be said already.</summary>
+    public event Action<string, bool>? ReplySpeakRequested;
+    /// <summary>The reply is only shown, whatever was said of it so far.</summary>
+    public event Action? ReplyGoesSilent;
+    /// <summary>Whatever is being said stops: spoken replies were turned off, or this one is no longer wanted.</summary>
     public event Action? VoiceReplyDisabled;
     public event Action? DrawingsChanged;
     public event Action? LogChanged;
 
     public PopoverMetricsState PopoverMetrics { get; } = new();
+    /// <summary>What the user is saying, for the bar.</summary>
+    public LiveCaption LiveCaption { get; } = new();
     public CursorOverlayState CursorOverlay { get; } = new();
     public VoiceMeterState VoiceMeter { get; } = new();
     public Func<RectD, double?>? RegionLuminanceSampler { get; set; }
+    /// <summary>The displays, without the bars of the system.</summary>
+    public Func<IReadOnlyList<RectD>>? GetDisplays { get; set; }
+    /// <summary>The room that words take in Benson's handwriting, in letters of a size.</summary>
+    public Func<string, double, SizeD>? MeasureInk { get; set; }
     public Func<int>? GetFrontmostPid { get; set; }
+    /// <summary>Whether Benson is saying something right now. A reply stays until it has been said.</summary>
+    public Func<bool>? IsSpeaking { get; set; }
+    /// <summary>Nobody would hear a spoken reply now: the sound is off, or there is nothing to play or say it with.</summary>
+    public Func<bool>? IsComputerSilent { get; set; }
+    /// <summary>Has a screen reader say something, at once if it is urgent.</summary>
+    public Action<string, bool>? Announce { get; set; }
     private int _drawingsOwnerPid;
+    private bool _areDrawingsAway;
 
     public AppState(ISecretStore secrets, bool earlybirdAvailable = false, string? settingsPath = null, string? eventsLogPath = null)
     {
@@ -252,10 +270,51 @@ public sealed class AppState : INotifyPropertyChanged
 
     // Runtime state
     private JarvisPhase _phase = JarvisPhase.Sleeping;
-    public JarvisPhase Phase { get => _phase; set => SetField(ref _phase, value); }
+    public JarvisPhase Phase
+    {
+        get => _phase;
+        set
+        {
+            var from = _phase;
+            if (!SetField(ref _phase, value)) return;
+            if (value != JarvisPhase.Acting) LiveStatusTarget = string.Empty;
+            if (ScreenReaderWords.For(from, value) is { } words) Announce?.Invoke(words, value == JarvisPhase.Error);
+        }
+    }
 
     private bool _isSessionAwake;
-    public bool IsSessionAwake { get => _isSessionAwake; set => SetField(ref _isSessionAwake, value); }
+    /// <summary>Listening without the name. <see cref="Audio.OpenMicWindow"/> says for how long.</summary>
+    public bool IsSessionAwake
+    {
+        get => _isSessionAwake;
+        set
+        {
+            if (!value) StaysOn = false;
+            SetField(ref _isSessionAwake, value);
+        }
+    }
+
+    /// <summary>Turned on with its key: awake until it is turned off, however long that is (<see cref="Audio.OnOff"/>).</summary>
+    public bool StaysOn { get; set; }
+
+    private bool _isMuted;
+    /// <summary>The microphone is off, but Benson is on: a task goes on, and you can type.</summary>
+    public bool IsMuted { get => _isMuted; set => SetField(ref _isMuted, value); }
+
+    private string? _barNote;
+    private int _barNotes;
+    /// <summary>Said by the bar for a moment, where it would otherwise be gone.</summary>
+    public string? BarNote { get => _barNote; set => SetField(ref _barNote, value); }
+
+    public void ShowBarNote(string text, double seconds = 1.4)
+    {
+        int shown = Interlocked.Increment(ref _barNotes);
+        BarNote = text;
+        _ = Task.Delay(TimeSpan.FromSeconds(seconds)).ContinueWith(_ =>
+        {
+            if (Volatile.Read(ref _barNotes) == shown) BarNote = null;
+        }, TaskScheduler.Default);
+    }
 
     private bool _isWakeListeningEnabled = true;
     public bool IsWakeListeningEnabled
@@ -265,8 +324,12 @@ public sealed class AppState : INotifyPropertyChanged
         {
             if (_isWakeListeningEnabled == value && _settings.ListeningEnabled == value) return;
             _isWakeListeningEnabled = value;
+            // Off is off, and on starts with the microphone on.
+            IsMuted = false;
             _settings.ListeningEnabled = value;
             Persist();
+            // Off is off, and on starts with the microphone on.
+            IsMuted = false;
             OnPropertyChanged();
             OnPropertyChanged(nameof(ListeningEnabled));
         }
@@ -302,6 +365,32 @@ public sealed class AppState : INotifyPropertyChanged
     private string? _replyText;
     public string? ReplyText { get => _replyText; set => SetField(ref _replyText, value); }
 
+    private bool _isReplyOnlySpoken;
+    /// <summary>The reply is heard and not shown as well, see <see cref="SpokenReplyPolicy"/>.</summary>
+    public bool IsReplyOnlySpoken { get => _isReplyOnlySpoken; private set => SetField(ref _isReplyOnlySpoken, value); }
+
+    /// <summary>The words of the reply card, if it is shown.</summary>
+    public string? ReplyCardText => IsReplyOnlySpoken ? null : ReplyText;
+
+    private bool IsEnoughToHear(string reply, bool hasButton = false, bool isError = false, bool looksAtSound = true) =>
+        VoiceReplyChoice != DarianVoiceChoice.Off
+        && !SpokenReplyPolicy.NeedsText(reply, hasButton, isError, looksAtSound && IsComputerSilent?.Invoke() == true);
+
+    private string? _lastReplyText;
+    /// <summary>What Benson said last, so that it can be shown again.</summary>
+    public string? LastReplyText { get => _lastReplyText; private set => SetField(ref _lastReplyText, value); }
+
+    /// <summary>How many replies were shown so far, also the same one again.</summary>
+    public int RepliesShown { get; private set; }
+
+    public void ClearLastReply() => LastReplyText = null;
+
+    /// <summary>Shows the last reply again, or says it again when spoken replies are on.</summary>
+    public void RecallLastReply(bool aloud = false)
+    {
+        if (LastReplyText is { Length: > 0 } last) ShowReply(last, speak: aloud);
+    }
+
     private PointD? _replyAnchorPoint;
     public PointD? ReplyAnchorPoint { get => _replyAnchorPoint; set => SetField(ref _replyAnchorPoint, value); }
 
@@ -325,12 +414,153 @@ public sealed class AppState : INotifyPropertyChanged
             DrawingsChanged?.Invoke();
         }
     }
+    /// <summary>The user is in another app than the one a picture was drawn on. It waits there for them.</summary>
+    public bool AreDrawingsAway
+    {
+        get => _areDrawingsAway;
+        private set
+        {
+            if (SetField(ref _areDrawingsAway, value)) DrawingsChanged?.Invoke();
+        }
+    }
+    public IReadOnlyList<HUDDrawing> DrawingsInSight => AreDrawingsAway ? [] : Drawings;
+    /// <summary>The request that the drawings were made for.</summary>
+    public object? DrawingsMadeBy { get; private set; }
 
     private PendingConfirmation? _pendingConfirmation;
-    public PendingConfirmation? PendingConfirmation { get => _pendingConfirmation; set => SetField(ref _pendingConfirmation, value); }
+    public PendingConfirmation? PendingConfirmation
+    {
+        get => _pendingConfirmation;
+        set
+        {
+            lock (_answerLock)
+            {
+                if (value is not null && value != _pendingConfirmation)
+                {
+                    AnsweredQuestion = null;
+                    QuestionAnswer = QuestionAnswer.None;
+                    CardTalk = CardTalkState.None;
+                }
+                if (!SetField(ref _pendingConfirmation, value) || value is null) return;
+            }
+            Announce?.Invoke(ScreenReaderWords.For(value), true);
+        }
+    }
+
+    private CardTalkState _cardTalk = CardTalkState.None;
+    /// <summary>What the user asked about the open card, and the answers. They stand below it.</summary>
+    public CardTalkState CardTalk { get => _cardTalk; set => SetField(ref _cardTalk, value); }
+
+    /// <summary>How long the tick or the cross on a button is there, and how long its card then takes to go.</summary>
+    public const double TickSeconds = 0.30, LeaveSeconds = 0.15;
+    private readonly object _answerLock = new();
+
+    private PendingConfirmation? _answeredQuestion;
+    /// <summary>The question that was just answered, while its card shows the tick or the cross. The task goes on meanwhile.</summary>
+    public PendingConfirmation? AnsweredQuestion { get => _answeredQuestion; private set => SetField(ref _answeredQuestion, value); }
+
+    private QuestionAnswer _questionAnswer;
+    public QuestionAnswer QuestionAnswer { get => _questionAnswer; private set => SetField(ref _questionAnswer, value); }
+
+    /// <summary>The question whose card is on the screen, answered or not.</summary>
+    public PendingConfirmation? QuestionOnScreen => PendingConfirmation ?? AnsweredQuestion;
+
+    /// <summary>The live words sound like a yes, or no longer do. The button shows it at once, before it is certain.</summary>
+    public void SoundsLikeYes(bool does)
+    {
+        lock (_answerLock)
+        {
+            if (PendingConfirmation is null || QuestionAnswer is not (QuestionAnswer.None or QuestionAnswer.Heard)) return;
+            QuestionAnswer = does ? QuestionAnswer.Heard : QuestionAnswer.None;
+        }
+    }
+
+    /// <summary>What the user answered. Call these before the question goes, so that its card never blinks.</summary>
+    public void ShowYes() => Show(QuestionAnswer.Yes, QuestionAnswer.YesLeaving);
+    public void ShowNo() => Show(QuestionAnswer.No, QuestionAnswer.NoLeaving);
+
+    private void Show(QuestionAnswer answer, QuestionAnswer leaving)
+    {
+        if (PendingConfirmation is not { } question) return;
+        lock (_answerLock)
+        {
+            QuestionAnswer = answer;
+            AnsweredQuestion = question;
+        }
+        _ = Task.Run(async () =>
+        {
+            await Task.Delay(TimeSpan.FromSeconds(TickSeconds)).ConfigureAwait(false);
+            if (!Goes(leaving)) return;
+            await Task.Delay(TimeSpan.FromSeconds(LeaveSeconds)).ConfigureAwait(false);
+            Goes(QuestionAnswer.None);
+        });
+
+        bool Goes(QuestionAnswer next)
+        {
+            lock (_answerLock)
+            {
+                // Another question has taken its place.
+                if (PendingConfirmation is not null || !ReferenceEquals(AnsweredQuestion, question)) return false;
+                if (next == QuestionAnswer.None) AnsweredQuestion = null;
+                QuestionAnswer = next;
+                return true;
+            }
+        }
+    }
 
     private string _liveStatusText = string.Empty;
-    public string LiveStatusText { get => _liveStatusText; set => SetField(ref _liveStatusText, value); }
+    public string LiveStatusText
+    {
+        get => _liveStatusText;
+        set
+        {
+            if (_liveStatusText == value) return;
+            // "Opening" gets the known app or site the command named, once. Every other verb is shown bare.
+            LiveStatusTarget = value == "Opening" ? Interlocked.Exchange(ref _nextStatusTarget, string.Empty) : string.Empty;
+            SetField(ref _liveStatusText, value);
+        }
+    }
+
+    private CancellationTokenSource? _notedCts;
+    private bool _isNoted;
+    /// <summary>For a second after something was said to Benson while it works: "Noted", in a bar with a green rim.</summary>
+    public bool IsNoted { get => _isNoted; private set => SetField(ref _isNoted, value); }
+
+    private bool _isHoldingForVoice;
+    /// <summary>Benson begins no new step because the user is speaking (see <see cref="VoiceHoldPolicy"/>).</summary>
+    public bool IsHoldingForVoice { get => _isHoldingForVoice; set => SetField(ref _isHoldingForVoice, value); }
+    /// <summary>Whether the user is saying something that an answer on its way does not know of.</summary>
+    public Func<bool>? IsHearingNewerWords { get; set; }
+
+    /// <summary>Benson took in what was said while it works.</summary>
+    public void FlashNoted(double seconds = 1)
+    {
+        var cts = new CancellationTokenSource();
+        Interlocked.Exchange(ref _notedCts, cts)?.Cancel();
+        IsNoted = true;
+        LiveStatusText = "Noted";
+        _ = Task.Run(async () =>
+        {
+            try { await Task.Delay(TimeSpan.FromSeconds(seconds), cts.Token).ConfigureAwait(false); }
+            catch (OperationCanceledException) { return; }
+            IsNoted = false;
+            if (LiveStatusText == "Noted") LiveStatusText = string.Empty;
+        });
+    }
+
+    /// <summary>Known app or site named by the current command, waiting for the first "Opening" step.</summary>
+    private string _nextStatusTarget = string.Empty;
+
+    private string _liveStatusTarget = string.Empty;
+    /// <summary>
+    /// "YouTube" in the bar's "Opening YouTube". Only ever an app or a site from Benson's own table, never words that were
+    /// said or are on the screen.
+    /// </summary>
+    public string LiveStatusTarget { get => _liveStatusTarget; private set => SetField(ref _liveStatusTarget, value); }
+
+    /// <summary>Looks for a known app or site in a command, for the bar's "Opening YouTube".</summary>
+    public void NoteStatusTarget(string command) =>
+        _nextStatusTarget = StatusPillPolicy.KnownTargetInCommand(command) ?? string.Empty;
 
     private byte[]? _backgroundPipThumbnail;
     public byte[]? BackgroundPipThumbnail { get => _backgroundPipThumbnail; set => SetField(ref _backgroundPipThumbnail, value); }
@@ -347,12 +577,23 @@ public sealed class AppState : INotifyPropertyChanged
     private string _lastTaskUndoSummary = string.Empty;
     public string LastTaskUndoSummary { get => _lastTaskUndoSummary; set => SetField(ref _lastTaskUndoSummary, value); }
 
+    private QuestionAnswer _undoAnswer;
+    /// <summary>What the undo chip shows of a click on it.</summary>
+    public QuestionAnswer UndoAnswer { get => _undoAnswer; private set => SetField(ref _undoAnswer, value); }
+
     private string? _availableUpdateTag;
     public string? AvailableUpdateTag { get => _availableUpdateTag; set => SetField(ref _availableUpdateTag, value); }
 
     private bool _canUpdateItself;
     /// <summary>This copy sits where it may replace itself, and was built with an update key.</summary>
     public bool CanUpdateItself { get => _canUpdateItself; set => SetField(ref _canUpdateItself, value); }
+
+    /// <summary>"Update now" can work, as far as anybody knows before it was tried.</summary>
+    public bool CanUpdateNow => CanUpdateItself && UpdateStatus.State != UpdateState.Manual;
+
+    private UpdateCard? _updateCard;
+    /// <summary>The card about an update, under the bar (<see cref="UpdateNews"/>).</summary>
+    public UpdateCard? UpdateCard { get => _updateCard; set => SetField(ref _updateCard, value); }
 
     /// <summary>
     /// The question about automatic updates still has to be asked, and makes sense here. Asking counts from the moment
@@ -365,7 +606,11 @@ public sealed class AppState : INotifyPropertyChanged
     public UpdateStatus UpdateStatus { get => _updateStatus; set => SetField(ref _updateStatus, value); }
 
     private string? _activeWatcherSummary;
+    /// <summary>What Benson keeps an eye on, or why it can't see it right now. Null while there is nothing.</summary>
     public string? ActiveWatcherSummary { get => _activeWatcherSummary; set => SetField(ref _activeWatcherSummary, value); }
+
+    /// <summary>What the bar says in place of "Ask Benson", and stays on the screen for.</summary>
+    public string? BarLine => BarNote ?? ActiveWatcherSummary ?? UpdateCard?.Title;
 
     private bool _isScreenRecording;
     public bool IsScreenRecording { get => _isScreenRecording; set => SetField(ref _isScreenRecording, value); }
@@ -600,12 +845,15 @@ public sealed class AppState : INotifyPropertyChanged
     }
     public string WakeWord { get => _settings.WakeWord; set { var v = string.IsNullOrWhiteSpace(value) ? "benson" : value.Trim(); if (_settings.WakeWord != v) { _settings.WakeWord = v; Persist(); OnPropertyChanged(); } } }
     public bool UpdateQuestionAsked { get => _settings.UpdateQuestionAsked; set { if (_settings.UpdateQuestionAsked != value) { _settings.UpdateQuestionAsked = value; Persist(); OnPropertyChanged(); } } }
+    public string LastRunVersion { get => _settings.LastRunVersion; set { if (_settings.LastRunVersion != value) { _settings.LastRunVersion = value; Persist(); } } }
+    public UpdateCardMemory UpdateCards { get => _settings.UpdateCards ?? new(); set { if (_settings.UpdateCards != value) { _settings.UpdateCards = value; Persist(); } } }
     public bool UpdatesAutomatically { get => _settings.UpdatesAutomatically; set { if (_settings.UpdatesAutomatically != value) { _settings.UpdatesAutomatically = value; Persist(); OnPropertyChanged(); } } }
     /// <summary>"Keep listening for", in minutes since Benson was last used: one of <c>OpenMicWindow.Choices</c>.</summary>
     public int OpenMicMinutes { get => OpenMicWindow.ChoiceClosestTo(_settings.OpenMicMinutes); set { if (_settings.OpenMicMinutes != value) { _settings.OpenMicMinutes = value; Persist(); OnPropertyChanged(); } } }
     /// <summary>How Benson words its replies, and what it calls the person. Nothing unless chosen.</summary>
     public Persona Persona { get => Personas.Parse(_settings.Persona); set { if (Persona != value) { _settings.Persona = value.ToString(); Persist(); OnPropertyChanged(); } } }
     public string CallMe { get => _settings.CallMe ?? ""; set { var v = Personas.CleanName(value); if (CallMe != v) { _settings.CallMe = v; Persist(); OnPropertyChanged(); } } }
+    public bool UsesMemory { get => _settings.UsesMemory; set { if (_settings.UsesMemory != value) { _settings.UsesMemory = value; Persist(); OnPropertyChanged(); } } }
     public bool EnableChimes { get => _settings.EnableChimes; set { if (_settings.EnableChimes != value) { _settings.EnableChimes = value; Persist(); OnPropertyChanged(); } } }
     /// <summary>"Voice on": the voice used last, else one of Benson's own, else the system's.</summary>
     public DarianVoiceChoice VoiceToTurnOn(Func<DarianVoiceChoice, bool> isInstalled) =>
@@ -669,8 +917,71 @@ public sealed class AppState : INotifyPropertyChanged
     public PushToTalkMode PushToTalkMode { get => _settings.PushToTalkMode; set { if (_settings.PushToTalkMode != value) { _settings.PushToTalkMode = value; Persist(); OnPropertyChanged(); } } }
     public bool EnableSystemAudioEar { get => _settings.EnableSystemAudioEar; set { if (_settings.EnableSystemAudioEar != value) { _settings.EnableSystemAudioEar = value; Persist(); OnPropertyChanged(); } } }
     public bool StealthOnScreenShare { get => _settings.StealthOnScreenShare; set { if (_settings.StealthOnScreenShare != value) { _settings.StealthOnScreenShare = value; Persist(); OnPropertyChanged(); } } }
-    public CommandBarHotkey CommandBarHotkey { get => _settings.CommandBarHotkey; set { if (_settings.CommandBarHotkey != value) { _settings.CommandBarHotkey = value; Persist(); OnPropertyChanged(); } } }
-    public AbortHotkey AbortHotkey { get => _settings.AbortHotkey; set { if (_settings.AbortHotkey != value) { _settings.AbortHotkey = value; Persist(); OnPropertyChanged(); } } }
+    /// <summary>Keeps the conversation over a restart (<see cref="Brain.ConversationMemory"/>). Off deletes what was kept.</summary>
+    public bool RemembersConversation { get => _settings.RemembersConversation; set { if (_settings.RemembersConversation != value) { _settings.RemembersConversation = value; Persist(); OnPropertyChanged(); } } }
+    /// <summary>The shortcuts. Null: the user wants no key for it.</summary>
+    public KeyCombo? TalkKeys
+    {
+        get => KeyCombo.Saved(_settings.CommandBarHotkey, ShortcutUse.Talk);
+        set
+        {
+            if (TalkKeys == value) return;
+            _settings.CommandBarHotkey = value?.Text ?? KeyCombo.None;
+            Persist();
+            OnPropertyChanged();
+        }
+    }
+    public KeyCombo? StopKeys
+    {
+        get => KeyCombo.Saved(_settings.AbortHotkey, ShortcutUse.Stop);
+        set
+        {
+            if (StopKeys == value) return;
+            _settings.AbortHotkey = value?.Text ?? KeyCombo.None;
+            Persist();
+            OnPropertyChanged();
+        }
+    }
+    public KeyCombo? OnOffKeys
+    {
+        get => KeyCombo.Saved(_settings.OnOffHotkey, ShortcutUse.OnOff);
+        set
+        {
+            if (OnOffKeys == value) return;
+            _settings.OnOffHotkey = value?.Text ?? KeyCombo.None;
+            Persist();
+            OnPropertyChanged();
+        }
+    }
+    public KeyCombo? MuteKeys
+    {
+        get => KeyCombo.Saved(_settings.MuteHotkey, ShortcutUse.Mute);
+        set
+        {
+            if (MuteKeys == value) return;
+            _settings.MuteHotkey = value?.Text ?? KeyCombo.None;
+            Persist();
+            OnPropertyChanged();
+        }
+    }
+    public KeyCombo? KeysFor(ShortcutUse use) => use switch
+    {
+        ShortcutUse.OnOff => OnOffKeys,
+        ShortcutUse.Mute => MuteKeys,
+        ShortcutUse.Talk => TalkKeys,
+        ShortcutUse.Stop => StopKeys,
+        _ => PushToTalkTrigger == PushToTalkTrigger.F13Key ? KeyCombo.Of(KeyModifiers.None, "F13") : null
+    };
+    public void SetKeys(ShortcutUse use, KeyCombo? keys)
+    {
+        if (use == ShortcutUse.OnOff) OnOffKeys = keys;
+        else if (use == ShortcutUse.Mute) MuteKeys = keys;
+        else if (use == ShortcutUse.Talk) TalkKeys = keys;
+        else if (use == ShortcutUse.Stop) StopKeys = keys;
+    }
+    /// <summary>Every shortcut that has a key.</summary>
+    public IReadOnlyDictionary<ShortcutUse, KeyCombo> Shortcuts =>
+        Enum.GetValues<ShortcutUse>().Where(use => KeysFor(use) is not null).ToDictionary(use => use, use => KeysFor(use)!);
     public string OpenAIFastModel { get => _settings.OpenAIFastModel; set { if (_settings.OpenAIFastModel != value) { _settings.OpenAIFastModel = value; Persist(); OnPropertyChanged(); } } }
     public string OpenAIVisionModel { get => _settings.OpenAIVisionModel; set { if (_settings.OpenAIVisionModel != value) { _settings.OpenAIVisionModel = value; Persist(); OnPropertyChanged(); } } }
     public string AnthropicFastModel { get => _settings.AnthropicFastModel; set { if (_settings.AnthropicFastModel != value) { _settings.AnthropicFastModel = value; Persist(); OnPropertyChanged(); } } }
@@ -740,7 +1051,9 @@ public sealed class AppState : INotifyPropertyChanged
             {
                 _settings.ListeningEnabled = value;
                 _isWakeListeningEnabled = value;
+                IsMuted = false;
                 Persist();
+                IsMuted = false;
                 OnPropertyChanged();
                 OnPropertyChanged(nameof(IsWakeListeningEnabled));
             }
@@ -755,6 +1068,36 @@ public sealed class AppState : INotifyPropertyChanged
             if (_settings.StatusPillPlacement != v) { _settings.StatusPillPlacement = v; Persist(); OnPropertyChanged(); }
         }
     }
+
+    public IReadOnlyDictionary<string, string> TopBarSpots => _settings.TopBarSpots;
+
+    public TopBarSpot TopBarSpotOn(string display) =>
+        TopBarSpot.Read(TopBarSpots.TryGetValue(display, out var written) ? written : StatusPillPlacement);
+
+    public void MoveTopBar(string display, TopBarSpot spot)
+    {
+        if (TopBarSpotOn(display) == spot) return;
+        _settings.TopBarSpots = new Dictionary<string, string>(_settings.TopBarSpots) { [display] = spot.Written };
+        Persist();
+        OnPropertyChanged(nameof(TopBarSpots));
+    }
+
+    public bool IsTopBarAtTopCenter =>
+        TopBarSpot.Read(StatusPillPlacement) == TopBarSpot.TopCenter && TopBarSpots.Values.All(spot => TopBarSpot.Read(spot) == TopBarSpot.TopCenter);
+
+    /// <summary>Back to the middle of the top, on every display.</summary>
+    public void ResetTopBarPosition()
+    {
+        _settings.TopBarSpots = new();
+        _settings.StatusPillPlacement = StatusPillPolicy.ToWireValue(Benson.Core.State.StatusPillPlacement.TopCenter);
+        Persist();
+        OnPropertyChanged(nameof(TopBarSpots));
+    }
+
+    private TopBarPlace? _topBarPlace;
+    /// <summary>Where the bar rests now, for what opens next to it.</summary>
+    public TopBarPlace? TopBarPlace { get => _topBarPlace; internal set => SetField(ref _topBarPlace, value); }
+
     public bool AlwaysShowCommandBar { get => _settings.AlwaysShowCommandBar; set { if (_settings.AlwaysShowCommandBar != value) { _settings.AlwaysShowCommandBar = value; Persist(); OnPropertyChanged(); } } }
 
     // MARK: - Automatic behaviour
@@ -948,6 +1291,8 @@ public sealed class AppState : INotifyPropertyChanged
     {
         var clean = PrivacyRedactor.RedactText(text).TrimStart();
         if (clean.Length == 0) return;
+        // An answer to older words does not come up while the user is saying newer ones.
+        if ((ReplyText is null || !IsReplyStreaming) && IsHearingNewerWords?.Invoke() == true) return;
 
         if (ReplyText is null && RegionLuminanceSampler is not null)
         {
@@ -957,12 +1302,19 @@ public sealed class AppState : INotifyPropertyChanged
             var luma = RegionLuminanceSampler(sampleRect);
             if (luma.HasValue) ReplyUseLightSurface = luma.Value < 0.44;
         }
-        if (ReplyText is null || !IsReplyStreaming || avoidRect is not null)
+        bool isNew = ReplyText is null || !IsReplyStreaming;
+        // Once shown, a reply stays shown while the rest of it comes in.
+        if (isNew || IsReplyOnlySpoken)
+            IsReplyOnlySpoken = IsEnoughToHear(clean, looksAtSound: isNew);
+        if (isNew || avoidRect is not null)
             ReplyAvoidRect = avoidRect;
         _replyHideCts?.Cancel();
+        ReplyActionLabel = null;
+        ReplyAction = null;
         IsReplyStreaming = true;
         ReplyAnchorPoint = anchor;
         ReplyText = clean;
+        if (VoiceReplyChoice != DarianVoiceChoice.Off) ReplySpeakRequested?.Invoke(clean, false);
     }
 
     public void RefreshReplySurfaceLuminance(RectD globalRect)
@@ -1009,9 +1361,10 @@ public sealed class AppState : INotifyPropertyChanged
         });
     }
 
+    /// <param name="autoHideAfter">The least a reply gets. The words themselves say how long they take to read (<see cref="ReadingTime"/>).</param>
     public void ShowReply(
         string text,
-        double autoHideAfter = 6.0,
+        double autoHideAfter = 0,
         bool speak = true,
         PointD? anchor = null,
         RectD? avoidRect = null,
@@ -1021,6 +1374,7 @@ public sealed class AppState : INotifyPropertyChanged
     {
         var clean = PrivacyRedactor.RedactText(text).Trim();
         if (clean.Length == 0) return;
+        RepliesShown++;
 
         bool invitesAnswer = ShortAnswerWindow.ReplyInvitesAnswer(clean);
         // Keep every reply card as one unified text block (what was heard stays in the log and tooltip).
@@ -1039,6 +1393,8 @@ public sealed class AppState : INotifyPropertyChanged
         }
 
         bool wasStreaming = IsReplyStreaming;
+        bool continues = wasStreaming || ReplyText is { Length: > 0 } before
+            && (clean.StartsWith(before, StringComparison.Ordinal) || before.StartsWith(clean, StringComparison.Ordinal));
         if (!wasStreaming && RegionLuminanceSampler is not null)
         {
             var sampleRect = anchor is { } a
@@ -1049,11 +1405,15 @@ public sealed class AppState : INotifyPropertyChanged
         }
         IsReplyStreaming = false;
         IsReplyError = isError;
-        ReplyActionLabel = string.IsNullOrWhiteSpace(actionLabel) ? null : actionLabel.Trim();
-        ReplyAction = action;
+        // A button needs both its word and something to do.
+        bool hasAction = !string.IsNullOrWhiteSpace(actionLabel) && action is not null;
+        ReplyActionLabel = hasAction ? actionLabel!.Trim() : null;
+        ReplyAction = hasAction ? action : null;
         ReplyAnchorPoint = anchor;
         ReplyAvoidRect = avoidRect;
+        IsReplyOnlySpoken = speak && (IsReplyOnlySpoken || !continues) && IsEnoughToHear(clean, hasAction, isError);
         ReplyText = display;
+        LastReplyText = display;
 
         if (invitesAnswer)
             ShortAnswerWindow.Open(Math.Max(autoHideAfter, 15.0));
@@ -1061,20 +1421,28 @@ public sealed class AppState : INotifyPropertyChanged
             ShortAnswerWindow.Close();
 
         if (speak && VoiceReplyChoice != DarianVoiceChoice.Off)
-            ReplySpeakRequested?.Invoke(clean);
+        {
+            ReplySpeakRequested?.Invoke(clean, true);
+        }
+        else
+        {
+            ReplyGoesSilent?.Invoke();
+            Announce?.Invoke(ReplyMarkup.Plain(clean), isError);
+        }
 
-        double effective = Math.Max(autoHideAfter, Math.Min(14.0, clean.Length * 0.045 + 2.5));
-        _lastReplyAutoHideSeconds = effective;
+        double reading = ReadingTime.Seconds(clean);
+        double readTime = Math.Max(Math.Max(autoHideAfter, reading), !isError ? 0 : hasAction ? 9.0 : 6.5);
+        _replyReadUntil = DateTimeOffset.UtcNow.AddSeconds(reading);
 
         if (Drawings.Any(d => !d.Persist))
-            ExtendEphemeralDrawings(effective + 1.0);
+            ExtendEphemeralDrawings(readTime + 1.0);
 
         if (_isReplyHoverPaused)
         {
             _replyHideCts?.Cancel();
             return;
         }
-        ScheduleReplyAutoHide(display, effective, isError);
+        ScheduleReplyAutoHide(display, readTime, isError);
     }
 
     public void InvokeReplyAction()
@@ -1094,8 +1462,8 @@ public sealed class AppState : INotifyPropertyChanged
         }
         else if (!IsReplyStreaming && ReplyText is { Length: > 0 } current)
         {
-            double resume = Math.Clamp(_lastReplyAutoHideSeconds * 0.6, 2.5, 6.0);
-            ScheduleReplyAutoHide(current, resume, IsReplyError);
+            double left = (_replyReadUntil - DateTimeOffset.UtcNow)?.TotalSeconds ?? 0;
+            ScheduleReplyAutoHide(current, Math.Max(3.5, left), IsReplyError);
         }
     }
 
@@ -1109,6 +1477,8 @@ public sealed class AppState : INotifyPropertyChanged
             try
             {
                 await Task.Delay(TimeSpan.FromSeconds(delaySeconds), cts.Token).ConfigureAwait(false);
+                // Not before Benson has finished saying it.
+                while (IsSpeaking?.Invoke() == true) await Task.Delay(300, cts.Token).ConfigureAwait(false);
                 if (!cts.IsCancellationRequested && !IsReplyStreaming && !_isReplyHoverPaused && ReplyText == expectedText)
                 {
                     ReplyText = null;
@@ -1130,10 +1500,14 @@ public sealed class AppState : INotifyPropertyChanged
         });
     }
 
-    public void HideReply()
+    /// <summary>What is final is said to the end. A reply that was still being written was not one after all.</summary>
+    public void HideReply() => HideReply(isSaidToTheEnd: !IsReplyStreaming);
+
+    private void HideReply(bool isSaidToTheEnd)
     {
         _replyHideCts?.Cancel();
         bool wasError = IsReplyError;
+        _replyReadUntil = null;
         _isReplyHoverPaused = false;
         IsReplyStreaming = false;
         IsReplyError = false;
@@ -1145,9 +1519,28 @@ public sealed class AppState : INotifyPropertyChanged
         ShortAnswerWindow.Close();
         if (wasError)
             DismissErrorPill();
+        if (!isSaidToTheEnd) VoiceReplyDisabled?.Invoke();
     }
 
-    public void DismissReply() => HideReply();
+    /// <summary>The user is done with it, so it is not said to the end either.</summary>
+    public void DismissReply() => HideReply(isSaidToTheEnd: false);
+
+    /// <summary>
+    /// The user says something new. A reply that there was no time to read yet stays until there was, or until the next
+    /// reply takes its place.
+    /// </summary>
+    public void DismissReplyOnceRead()
+    {
+        double left = (_replyReadUntil - DateTimeOffset.UtcNow)?.TotalSeconds ?? 0;
+        if (ReplyText is not { Length: > 0 } reply || IsReplyStreaming || left <= 0.5)
+        {
+            DismissReply();
+            return;
+        }
+        ShortAnswerWindow.Close();
+        VoiceReplyDisabled?.Invoke();
+        if (!_isReplyHoverPaused) ScheduleReplyAutoHide(reply, left, IsReplyError);
+    }
 
     private int SafeGetFrontmostPid()
     {
@@ -1155,13 +1548,42 @@ public sealed class AppState : INotifyPropertyChanged
         catch { return 0; }
     }
 
+    /// <summary>New drawings for a request. What was on screen stays when they add to it, see <see cref="DrawingsOnScreen.Kept"/>.</summary>
+    public void Draw(IReadOnlyList<HUDDrawing> items, object? request, int? ownerPid = null)
+    {
+        if (items.Count == 0) return;
+        var kept = DrawingsOnScreen.Kept(Drawings, items, sameTask: request is not null && Equals(request, DrawingsMadeBy));
+        if (kept.Count == 0) ClearDrawings();
+        else Drawings = kept;
+        DrawingsMadeBy = request;
+        AddDrawings(items, ownerPid: ownerPid);
+    }
+
+    /// <summary>These and no others.</summary>
     public void SetDrawings(
         IReadOnlyList<HUDDrawing> items,
         double ephemeralFadeSeconds = DefaultDrawingFadeSeconds,
         int? ownerPid = null,
         bool trackOwner = true)
     {
-        if (items.Count == 0 || !trackOwner)
+        _drawingsHideCts?.Cancel();
+        _drawingsFadeAt = DateTimeOffset.MinValue;
+        DrawingsMadeBy = null;
+        ShowDrawings(items, items, ephemeralFadeSeconds, ownerPid, trackOwner);
+    }
+
+    public void AddDrawings(
+        IReadOnlyList<HUDDrawing> items,
+        double ephemeralFadeSeconds = DefaultDrawingFadeSeconds,
+        int? ownerPid = null,
+        bool trackOwner = true)
+    {
+        if (items.Count > 0) ShowDrawings([.. Drawings, .. items], items, ephemeralFadeSeconds, ownerPid, trackOwner);
+    }
+
+    private void ShowDrawings(IReadOnlyList<HUDDrawing> all, IReadOnlyList<HUDDrawing> added, double ephemeralFadeSeconds, int? ownerPid, bool trackOwner)
+    {
+        if (all.Count == 0 || !trackOwner)
         {
             _drawingsOwnerPid = 0;
         }
@@ -1172,26 +1594,17 @@ public sealed class AppState : INotifyPropertyChanged
             if (resolved > 0 && resolved != own)
                 _drawingsOwnerPid = resolved;
         }
-        Drawings = items;
-        _drawingsHideCts?.Cancel();
-        _drawingsFadeAt = DateTimeOffset.MinValue;
-        if (items.Any(d => !d.Persist))
-            ScheduleEphemeralDrawingsFade(ephemeralFadeSeconds);
+        _areDrawingsAway = false;
+        Drawings = all;
+        if (added.Any(d => !d.Persist))
+            ScheduleEphemeralDrawingsFade(Math.Max(ephemeralFadeSeconds, DrawingsOnScreen.SecondsToLook(all)));
     }
 
-    public void AddDrawings(
-        IReadOnlyList<HUDDrawing> items,
-        double ephemeralFadeSeconds = DefaultDrawingFadeSeconds,
-        int? ownerPid = null,
-        bool trackOwner = true)
+    public void MoveDrawings(double dx, double dy)
     {
-        if (items.Count == 0) return;
-        var combined = new List<HUDDrawing>(Drawings.Count + items.Count);
-        combined.AddRange(Drawings);
-        combined.AddRange(items);
-        if (combined.Count > 24)
-            combined.RemoveRange(0, combined.Count - 24);
-        SetDrawings(combined, ephemeralFadeSeconds, ownerPid, trackOwner);
+        Drawings = [.. Drawings.Select(d => d.MovedBy(dx, dy))];
+        // Moved to be looked at: the time starts again.
+        ExtendEphemeralDrawings(DrawingsOnScreen.SecondsToLook(Drawings));
     }
 
     public void ExtendEphemeralDrawings(double fadeSeconds)
@@ -1202,25 +1615,30 @@ public sealed class AppState : INotifyPropertyChanged
         ScheduleEphemeralDrawingsFade(Math.Max(0.5, fadeSeconds));
     }
 
+    /// <summary>How long the drawings that go by themselves still have.</summary>
+    public double? SecondsUntilDrawingsFade => _drawingsFadeAt == DateTimeOffset.MinValue ? null : (_drawingsFadeAt - DateTimeOffset.UtcNow).TotalSeconds;
+
+    /// <summary>Only ever later than it was: a short reply beside a picture does not take it away sooner.</summary>
     private void ScheduleEphemeralDrawingsFade(double fadeSeconds)
     {
         _drawingsHideCts?.Cancel();
-        var clamped = Math.Max(0.5, fadeSeconds);
-        _drawingsFadeAt = DateTimeOffset.UtcNow.AddSeconds(clamped);
+        var end = DateTimeOffset.UtcNow.AddSeconds(Math.Max(0.5, fadeSeconds));
+        if (end > _drawingsFadeAt) _drawingsFadeAt = end;
         var cts = new CancellationTokenSource();
         _drawingsHideCts = cts;
         _ = Task.Run(async () =>
         {
             try
             {
-                await Task.Delay(TimeSpan.FromSeconds(clamped), cts.Token).ConfigureAwait(false);
-                if (!cts.IsCancellationRequested)
+                while (true)
                 {
-                    _drawingsFadeAt = DateTimeOffset.MinValue;
-                    var remaining = Drawings.Where(d => d.Persist).ToList();
-                    if (remaining.Count == 0) _drawingsOwnerPid = 0;
-                    Drawings = remaining;
+                    double left = (_drawingsFadeAt - DateTimeOffset.UtcNow).TotalSeconds;
+                    // Something is being done, maybe to the drawing: it doesn't go in the middle of that.
+                    bool isBusy = Phase is JarvisPhase.Thinking or JarvisPhase.Acting or JarvisPhase.Confirming;
+                    if (left <= 0 && !isBusy) break;
+                    await Task.Delay(TimeSpan.FromSeconds(Math.Max(left, isBusy ? 2 : 0.05)), cts.Token).ConfigureAwait(false);
                 }
+                if (!cts.IsCancellationRequested) ClearEphemeralDrawings();
             }
             catch (OperationCanceledException) { }
         });
@@ -1230,9 +1648,13 @@ public sealed class AppState : INotifyPropertyChanged
     {
         _drawingsHideCts?.Cancel();
         _drawingsFadeAt = DateTimeOffset.MinValue;
-        if (Drawings.Count == 0) { _drawingsOwnerPid = 0; return; }
         var remaining = Drawings.Where(d => d.Persist).ToList();
-        if (remaining.Count == 0) _drawingsOwnerPid = 0;
+        if (remaining.Count == 0)
+        {
+            _drawingsOwnerPid = 0;
+            _areDrawingsAway = false;
+            DrawingsMadeBy = null;
+        }
         if (remaining.Count != Drawings.Count)
             Drawings = remaining;
     }
@@ -1242,12 +1664,33 @@ public sealed class AppState : INotifyPropertyChanged
         _drawingsHideCts?.Cancel();
         _drawingsFadeAt = DateTimeOffset.MinValue;
         _drawingsOwnerPid = 0;
+        _areDrawingsAway = false;
+        DrawingsMadeBy = null;
         if (Drawings.Count > 0)
             Drawings = [];
     }
 
+    /// <summary>For a timer of the app, while something is drawn.</summary>
+    public void WatchDrawings(int activePid)
+    {
+        int? gone = AreDrawingsAway && _drawingsOwnerPid is > 0 and var owner && !IsRunning(owner) ? owner : null;
+        HandleForegroundAppChanged(activePid, terminatedPid: gone);
+    }
+
+    private static bool IsRunning(int pid)
+    {
+        try
+        {
+            using var process = System.Diagnostics.Process.GetProcessById(pid);
+            return !process.HasExited;
+        }
+        catch (ArgumentException) { return false; }
+        catch { return true; }
+    }
+
     /// <summary>
-    /// Auto-clears on-screen annotations when the app they were drawn on loses focus or exits (ignoring Benson itself).
+    /// Drawings lie over the app they were made on, and nowhere else. A mark or two is gone when the user leaves; a picture
+    /// waits for them, for the time it has. Benson itself doesn't count.
     /// </summary>
     public void HandleForegroundAppChanged(int activePid, int? terminatedPid = null, int? ownPid = null)
     {
@@ -1258,11 +1701,18 @@ public sealed class AppState : INotifyPropertyChanged
             ClearDrawings();
             return;
         }
+        if (activePid <= 0) return;
         int selfPid = ownPid ?? Environment.ProcessId;
-        if (activePid > 0 && activePid != selfPid && activePid != owner)
+        bool isElsewhere = activePid == selfPid ? AreDrawingsAway : activePid != owner;
+        if (isElsewhere && !DrawingsOnScreen.IsPicture(Drawings))
         {
             ClearDrawings();
+            return;
         }
+        if (isElsewhere == AreDrawingsAway) return;
+        // Back again: there is time to look, however little was left.
+        if (!isElsewhere) ExtendEphemeralDrawings(10);
+        AreDrawingsAway = isElsewhere;
     }
 
     /// <summary>The user has asked the system for less movement.</summary>
@@ -1351,10 +1801,46 @@ public sealed class AppState : INotifyPropertyChanged
         CursorOverlay.AgentCursorPoint = null;
     }
 
+    /// <summary>How long Undo is offered: at least as long as it takes to read what it would take back.</summary>
+    public double UndoChipSeconds { get; private set; } = 4.2;
+    private long _undoEndsAt;
+    private double _undoSecondsLeft;
+    private bool _isUndoHoverPaused;
+
+    /// <summary>The part of that time that is left, from 1 to 0: the line under the chip. It stands still while the mouse is on it.</summary>
+    public double UndoChipLeft => !CanUndoLastTask ? 0
+        : Math.Clamp((_isUndoHoverPaused ? _undoSecondsLeft : (_undoEndsAt - Environment.TickCount64) / 1000.0) / UndoChipSeconds, 0, 1);
+
     public void ShowUndoChip(string summary, double durationSeconds = 4.2)
     {
+        UndoChipSeconds = Math.Max(Math.Max(0.5, durationSeconds), ReadingTime.Seconds(summary));
+        _isUndoHoverPaused = false;
+        HideUndoChipAfter(UndoChipSeconds);
         LastTaskUndoSummary = summary;
+        UndoAnswer = QuestionAnswer.None;
         CanUndoLastTask = true;
+    }
+
+    /// <summary>The chip waits while the mouse is on it.</summary>
+    public void SetUndoHoverPaused(bool paused)
+    {
+        if (_isUndoHoverPaused == paused || !CanUndoLastTask || UndoAnswer != QuestionAnswer.None) return;
+        if (paused)
+        {
+            _undoHideCts?.Cancel();
+            _undoSecondsLeft = Math.Max(0.8, UndoChipLeft * UndoChipSeconds);
+            _isUndoHoverPaused = true;
+        }
+        else
+        {
+            HideUndoChipAfter(Math.Min(UndoChipSeconds, Math.Max(1.2, _undoSecondsLeft)));
+            _isUndoHoverPaused = false;
+        }
+    }
+
+    private void HideUndoChipAfter(double seconds)
+    {
+        _undoEndsAt = Environment.TickCount64 + (long)(seconds * 1000);
         _undoHideCts?.Cancel();
         var cts = new CancellationTokenSource();
         _undoHideCts = cts;
@@ -1362,8 +1848,8 @@ public sealed class AppState : INotifyPropertyChanged
         {
             try
             {
-                await Task.Delay(TimeSpan.FromSeconds(durationSeconds), cts.Token).ConfigureAwait(false);
-                if (!cts.IsCancellationRequested)
+                await Task.Delay(TimeSpan.FromSeconds(seconds), cts.Token).ConfigureAwait(false);
+                if (!cts.IsCancellationRequested && !_isUndoHoverPaused)
                 {
                     CanUndoLastTask = false;
                     LastTaskUndoSummary = string.Empty;
@@ -1373,9 +1859,49 @@ public sealed class AppState : INotifyPropertyChanged
         });
     }
 
+    /// <summary>
+    /// Keeps the chip there while things are taken back, and ticks it off when something was. What there is to say is said at
+    /// once: the tick holds nothing up. Null when an undo is under way already.
+    /// </summary>
+    public async Task<Rewound?> UndoingAsync(Func<Task<Rewound>> takeBack)
+    {
+        lock (_answerLock)
+        {
+            if (UndoAnswer != QuestionAnswer.None) return null;
+            UndoAnswer = QuestionAnswer.Heard;
+        }
+        _undoHideCts?.Cancel();
+        Rewound result;
+        try { result = await takeBack().ConfigureAwait(false); }
+        catch
+        {
+            HideUndoChip();
+            throw;
+        }
+        // A new command has put the chip away.
+        if (UndoAnswer != QuestionAnswer.Heard) return result;
+        if (!result.TookBack || !CanUndoLastTask)
+        {
+            HideUndoChip();
+            return result;
+        }
+        UndoAnswer = QuestionAnswer.Yes;
+        var cts = new CancellationTokenSource();
+        _undoHideCts = cts;
+        _ = Task.Run(async () =>
+        {
+            try { await Task.Delay(TimeSpan.FromSeconds(TickSeconds + LeaveSeconds), cts.Token).ConfigureAwait(false); }
+            catch (OperationCanceledException) { return; }
+            HideUndoChip();
+        });
+        return result;
+    }
+
     public void HideUndoChip()
     {
         _undoHideCts?.Cancel();
+        _isUndoHoverPaused = false;
+        UndoAnswer = QuestionAnswer.None;
         CanUndoLastTask = false;
         LastTaskUndoSummary = string.Empty;
     }

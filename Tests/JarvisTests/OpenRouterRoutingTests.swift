@@ -41,7 +41,7 @@ final class OpenRouterRoutingTests: XCTestCase {
     func testClaudeGetsNoRoutingAtAll() {
         // Even though the lists show ZDR endpoints for Haiku (Vertex, Bedrock): Claude keeps Anthropic's endpoint.
         for privacy in [nil, lists] {
-            for model in [OpenRouterCatalog.defaultModel, " Anthropic/Claude-Sonnet-5.5 ", "anthropic/claude-opus-5.5"] {
+            for model in [OpenRouterCatalog.haikuModel, " Anthropic/Claude-Sonnet-5.5 ", "anthropic/claude-opus-5.5"] {
                 XCTAssertEqual(OpenRouterRouting.automatic(modelID: model, privacy: privacy), .off, model)
             }
         }
@@ -74,16 +74,16 @@ final class OpenRouterRoutingTests: XCTestCase {
         XCTAssertEqual(OpenRouterRouting.automatic(modelID: deepSeek, privacy: gone), expected)
 
         let pick = OpenRouterCatalog.quickPicks.first { $0.id == deepSeek }
-        XCTAssertEqual(pick?.title, "DeepSeek V4.1 Flash (fastest)")
+        XCTAssertEqual(pick?.title, "DeepSeek V4.1 Flash (recommended)")
         XCTAssertEqual(OpenRouterCatalog.quickPicks.first?.id, OpenRouterCatalog.defaultModel)
     }
 
     // MARK: - Request bodies
 
     func testHaikuBodyOnOpenRouterIsUnchanged() throws {
-        let routing = OpenRouterRouting.automatic(modelID: OpenRouterCatalog.defaultModel, privacy: lists)
-        let routed = payload(model: OpenRouterCatalog.defaultModel, baseURL: OpenRouterCatalog.baseURL, routing: routing)
-        let plain = payload(model: OpenRouterCatalog.defaultModel, baseURL: OpenRouterCatalog.baseURL)
+        let routing = OpenRouterRouting.automatic(modelID: OpenRouterCatalog.haikuModel, privacy: lists)
+        let routed = payload(model: OpenRouterCatalog.haikuModel, baseURL: OpenRouterCatalog.baseURL, routing: routing)
+        let plain = payload(model: OpenRouterCatalog.haikuModel, baseURL: OpenRouterCatalog.baseURL)
         let body = AnthropicClient.shared.buildRequestBody(routed)
         XCTAssertNil(body["provider"])
         XCTAssertEqual(Set(body.keys), Set(AnthropicClient.shared.buildRequestBody(plain).keys))

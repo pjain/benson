@@ -54,16 +54,17 @@ internal sealed class UpdateLab : IDisposable
         return JsonSerializer.SerializeToUtf8Bytes(new { manifest = message, signature });
     }
 
-    public static string ManifestText(string version, byte[] archive, string name = "Benson.tar.gz", string platform = Platform, string? sha256 = null, long? size = null, string baseUrl = BaseUrl, string product = "Benson") =>
+    public static string ManifestText(string version, byte[] archive, string name = "Benson.tar.gz", string platform = Platform, string? sha256 = null, long? size = null, string baseUrl = BaseUrl, string product = "Benson", object? notes = null) =>
         JsonSerializer.Serialize(new
         {
             format = 1,
             product,
             version,
+            notes,
             files = new[] { new { platform, name, url = baseUrl + name, size = size ?? archive.Length, sha256 = sha256 ?? Convert.ToHexString(SHA256.HashData(archive)).ToLowerInvariant() } }
         });
 
-    public byte[] Manifest(string version, byte[] archive) => Sign(ManifestText(version, archive));
+    public byte[] Manifest(string version, byte[] archive, object? notes = null) => Sign(ManifestText(version, archive, notes: notes));
 
     /// <summary>A release the way release.yml packs the Linux one: a folder around everything.</summary>
     public static byte[] TarGz(params (string Name, string Text)[] files) => TarGz("Benson-v9/", files);
@@ -517,6 +518,7 @@ public class AutoUpdaterTests
     private readonly List<bool> _helpers = [];
     private readonly List<string> _log = [];
     private readonly Dictionary<string, byte[]> _web = [];
+    private readonly List<string> _opened = [];
     private DateTimeOffset _now;
     private UpdateActivity _activity = null!;
     private int _quits;
@@ -532,6 +534,7 @@ public class AutoUpdaterTests
         _helpers.Clear();
         _log.Clear();
         _web.Clear();
+        _opened.Clear();
         _quits = 0;
         _questions = 0;
         _usedByAnother = false;
@@ -683,19 +686,181 @@ public class AutoUpdaterTests
         Assert.That(_helpers, Is.EqualTo(new[] { true }));
     }
 
-    [Test]
-    public async Task SaysOnceWhichVersionItIsNowOn()
+    // ---------------- "Update now" ----------------
+
+    private UpdateNews NewsOf(AutoUpdater updater) => UpdateNews.For(_state, updater, new UpdateNews.Shell
     {
-        _lab.Swapped();
-        using (var updater = NewUpdater("0.6.0"))
+        Activity = () => _activity,
+        IsAskingAboutUpdates = () => false,
+        SecondsSinceInput = () => 0,
+        IsFilmOrTalk = () => false,
+        IsPointerOnCard = () => false,
+        Open = page => _opened.Add(page.AbsoluteUri),
+        Write = () => _opened.Add("the form"),
+        OnAppThread = run => run()
+    });
+
+    /// <summary>The card about an update, once it is there.</summary>
+    private async Task<UpdateCard?> Card(UpdateNews news)
+    {
+        for (int i = 0; i < 200 && _state.UpdateCard is null; i++, await Task.Delay(5)) news.Tick();
+        return _state.UpdateCard;
+    }
+
+    private void SwitchedOff(string version = "0.6.0")
+    {
+        _state.UpdatesAutomatically = false;
+        _state.UpdateQuestionAsked = true;
+        Publish(version);
+    }
+
+    private readonly UpdateActivity _working = new(new KeyboardAbortActivity(JarvisPhase.Acting, HasRunningTask: true));
+
+    [Test]
+    public async Task WithTheSwitchOffACardAsksAndUpdateNowGetsThatOneVersion()
+    {
+        SwitchedOff();
+        using var updater = NewUpdater();
+        var news = NewsOf(updater);
+        await Run(updater, TimeSpan.FromMinutes(2));
+        var card = await Card(news);
+        Assert.That((card?.Title, card?.Yes), Is.EqualTo(("Benson 0.6 is out", "Update now")));
+        Assert.That(_requests.Any(r => r.RequestUri!.AbsolutePath.EndsWith(".tar.gz")), Is.False, "nothing is downloaded before the yes");
+
+        news.Answer(yes: true);
+        Assert.That(updater.IsUpdatingNow, Is.True);
+        _activity = _working;
+        await Run(updater, TimeSpan.FromMinutes(5));
+        Assert.That(_state.UpdateStatus, Is.EqualTo(new UpdateStatus(UpdateState.Ready, "0.6.0")));
+        Assert.That(_helpers, Is.Empty, "never in the middle of a task");
+        _activity = new UpdateActivity(new KeyboardAbortActivity(JarvisPhase.Sleeping), HasConversation: true, IsWindowInUse: true);
+        await Run(updater, TimeSpan.FromSeconds(30));
+        Assert.That(_helpers, Is.EqualTo(new[] { true }), "at once then, and it comes back");
+        Assert.That(_quits, Is.EqualTo(1));
+        Assert.That(_state.UpdatesAutomatically, Is.False);
+    }
+
+    [Test]
+    public async Task UpdateNowSaysWhenItCameToNothing()
+    {
+        SwitchedOff();
+        var archive = UpdateLab.TarGz(UpdateLab.NewFiles);
+        foreach (var (what, publish, title) in new (string, Action, string)[]
         {
-            await Run(updater, TimeSpan.FromMinutes(1));
-            Assert.That(_state.ReplyText, Is.EqualTo("Benson is now on 0.6.0."));
+            ("no network", () => _web.Clear(), "Benson 0.6 could not be installed"),
+            ("nothing newer", () => Publish("0.5.12"), "Benson 0.6 could not be installed"),
+            ("tampered with", () => Publish("0.6.0", archive[..^1], _lab.Manifest("0.6.0", archive)), "Update refused")
+        })
+        {
+            publish();
+            using var updater = NewUpdater();
+            var news = NewsOf(updater);
+            await news.UpdateAsync("v0.6.0");
+            Assert.That(_state.UpdateCard?.Kind, Is.EqualTo(UpdateCardKind.Updating), what);
+            await Run(updater, TimeSpan.FromMinutes(3));
+            Assert.That(_state.UpdateCard?.Title, Is.EqualTo(title), what);
+            Assert.That(updater.IsUpdatingNow, Is.False, what);
+            Assert.That(_state.AvailableUpdateTag, Is.Null, what);
+            news.Answer(yes: title == "Update refused");
+            updater.OnQuit();
         }
+        Assert.That(_helpers, Is.Empty);
+        Assert.That(_opened, Is.Empty);
+        _lab.AssertOld();
+    }
+
+    [Test]
+    public async Task WhatWasAskedForGoesOnWhateverTheSwitchSays()
+    {
+        SwitchedOff();
+        _activity = _working;
+        using var updater = NewUpdater();
+        Assert.That(updater.UpdateNow(), Is.True);
+        await Run(updater, TimeSpan.FromMinutes(2));
+        _state.UpdatesAutomatically = true;
+        _state.UpdatesAutomatically = false;
+        await Run(updater, TimeSpan.FromMinutes(2));
+        Assert.That(_state.UpdateStatus.State, Is.EqualTo(UpdateState.Ready));
+        updater.OnQuit();
+        Assert.That(_helpers, Is.EqualTo(new[] { false }), "quitting installs it too");
+    }
+
+    [Test]
+    public async Task UpdateNowWaitsForAnotherAppAndSaysSoOnce()
+    {
+        SwitchedOff();
+        _usedByAnother = true;
+        using var updater = NewUpdater();
+        var news = NewsOf(updater);
+        await news.UpdateAsync("v0.6.0");
+        await Run(updater, TimeSpan.FromMinutes(3));
+        Assert.That(_state.UpdateCard, Is.Null);
+        Assert.That(_state.ReplyText, Is.EqualTo(UpdateText.UsedByAnother));
         _state.HideReply();
-        using var next = NewUpdater("0.6.0");
-        await Run(next, TimeSpan.FromMinutes(1));
-        Assert.That(_state.ReplyText, Is.Null.Or.Empty, "a normal start says nothing");
+        await Run(updater, TimeSpan.FromMinutes(30));
+        Assert.That(_state.ReplyText, Is.Null.Or.Empty);
+        Assert.That(_quits, Is.Zero);
+        updater.InstallNow();
+        Assert.That(_state.ReplyText, Is.EqualTo(UpdateText.UsedByAnother), "\"Restart to update\" is there with the switch off too");
+        _usedByAnother = false;
+        updater.InstallNow();
+        Assert.That(_helpers, Is.EqualTo(new[] { true }));
+    }
+
+    [Test]
+    public async Task ACopyThatCannotUpdateItselfOnlyOpensThePage()
+    {
+        SwitchedOff();
+        using var updater = NewUpdater(singleFile: false);
+        var news = NewsOf(updater);
+        Assert.That(updater.UpdateNow(), Is.False);
+        await Run(updater, TimeSpan.FromMinutes(2));
+        Assert.That((await Card(news))?.Yes, Is.EqualTo("Open the page"));
+        news.Answer(yes: true);
+        await news.UpdateAsync("v0.6.0");
+        Assert.That(_opened, Is.EqualTo(new[] { UpdateChecker.ReleasesPageUrl, UpdateChecker.ReleasesPageUrl }));
+        Assert.That(_state.UpdateCard, Is.Null);
+    }
+
+    [Test]
+    public async Task AnUpdateThatShouldNotWaitAsksEverybody()
+    {
+        var archive = UpdateLab.TarGz(UpdateLab.NewFiles);
+        Publish("0.6.0", archive, _lab.Manifest("0.6.0", archive, new { important = "It fixes a bug that could delete files.", linux = new[] { "A" } }));
+        using var updater = NewUpdater();
+        var news = NewsOf(updater);
+        await Run(updater, TimeSpan.FromMinutes(2));
+        var card = await Card(news);
+        Assert.That((card?.Title, card?.Message), Is.EqualTo(("Important update", "It fixes a bug that could delete files.")));
+        _state.Phase = JarvisPhase.Listening;
+        Assert.That(_state.UpdateCard, Is.Null, "it makes room for the user");
+        _state.Phase = JarvisPhase.Sleeping;
+        Assert.That(await Card(news), Is.SameAs(card), "and comes back");
+        news.Answer(yes: true);
+        Assert.That(_helpers, Is.EqualTo(new[] { true }), "it was downloaded already");
+    }
+
+    [Test]
+    public async Task TurnedOnTheCardGoesAndTheUpdateComesByItself()
+    {
+        SwitchedOff();
+        using var updater = NewUpdater();
+        var news = NewsOf(updater);
+        await Run(updater, TimeSpan.FromMinutes(2));
+        Assert.That(await Card(news), Is.Not.Null);
+        _state.UpdatesAutomatically = true;
+        Assert.That(_state.UpdateCard, Is.Null);
+        await Run(updater, TimeSpan.FromMinutes(1));
+        Assert.That(_state.UpdateStatus.State, Is.EqualTo(UpdateState.Ready));
+    }
+
+    [Test]
+    public void TheWordsAboutAnUpdate()
+    {
+        const string off = "Benson looks for a newer release every hour and tells you. It installs nothing by itself.";
+        Assert.That(UpdateText.Describe(new(UpdateState.Idle), automatic: false, installsWhenIdle: true), Is.EqualTo(off));
+        Assert.That(UpdateText.Describe(new(UpdateState.Manual), automatic: false, installsWhenIdle: true), Is.EqualTo(off));
+        Assert.That(UpdateText.Describe(new(UpdateState.Downloading, "0.6.0"), automatic: false, installsWhenIdle: true), Does.StartWith("Downloading Benson 0.6.0"), "\"Update now\" shows what it does");
     }
 
     [Test]
@@ -801,9 +966,39 @@ public class AutoUpdaterTests
         using var updater = NewUpdater(installsWhenIdle: false);
         await Run(updater, TimeSpan.FromHours(3));
         Assert.That(_helpers, Is.Empty, "never while running, when a relaunch could ask the user something");
+        Assert.That(updater.InstallsWhenIdle, Is.False);
         updater.OnQuit();
         Assert.That(_helpers, Is.EqualTo(new[] { false }));
         Assert.That(_quits, Is.Zero);
+    }
+
+    /// <summary>The whole way: found, downloaded, said on the card, and installed with its button.</summary>
+    [Test]
+    public async Task ACardSaysThatItIsReadyWhereBensonDoesNotRestartByItself()
+    {
+        Publish("0.6.0");
+        using var updater = NewUpdater(installsWhenIdle: false);
+        var news = UpdateNews.For(_state, updater, new UpdateNews.Shell
+        {
+            Activity = () => _activity,
+            IsAskingAboutUpdates = () => false,
+            SecondsSinceInput = () => 0,
+            IsFilmOrTalk = () => false,
+            IsPointerOnCard = () => false,
+            Open = _ => { },
+            Write = () => { },
+            OnAppThread = action => action()
+        });
+        await Run(updater, TimeSpan.FromHours(2));
+        for (int i = 0; i < 200 && _state.UpdateCard is null; i++)
+        {
+            await Task.Delay(5);
+            news.Tick();
+        }
+        Assert.That((_state.UpdateCard?.Kind, _state.UpdateCard?.Notes.Version), Is.EqualTo((UpdateCardKind.IsReady, "0.6.0")));
+        Assert.That((_helpers.Count, _quits), Is.EqualTo((0, 0)));
+        news.Answer(yes: true);
+        Assert.That((_helpers.Single(), _quits), Is.EqualTo((true, 1)), "it comes back as the new version");
     }
 
     [Test]

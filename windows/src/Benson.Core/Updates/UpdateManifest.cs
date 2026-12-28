@@ -56,7 +56,13 @@ public sealed record UpdateManifest(string Version, IReadOnlyList<UpdateFile> Fi
 {
     public const int MaxBytes = 262_144;
 
+    /// <summary>What it says about the release for the people who use it.</summary>
+    private JsonElement Notes { get; init; }
+
     public string Tag => "v" + Version;
+
+    /// <summary>The lines for this system. None when the release has none, and that never makes it unusable.</summary>
+    public UpdateNotes NotesFor(string platform) => UpdateNotes.In(Notes, Version, platform);
 
     public UpdateFile? FileFor(string platform) =>
         Files.FirstOrDefault(f => string.Equals(f.Platform, platform, StringComparison.Ordinal));
@@ -110,7 +116,7 @@ public sealed record UpdateManifest(string Version, IReadOnlyList<UpdateFile> Fi
                 if (!safeUrl || f.Size <= 0 || f.Sha256.Length != 64 || f.Name != Path.GetFileName(f.Name))
                     throw new UpdateRefusedException("The update manifest lists an unusable file.");
             }
-            return new UpdateManifest(version, files);
+            return new UpdateManifest(version, files) { Notes = root.TryGetProperty("notes", out var notes) ? notes.Clone() : default };
         }
         catch (Exception ex) when (ex is JsonException or KeyNotFoundException or FormatException or InvalidOperationException or ArgumentException)
         {

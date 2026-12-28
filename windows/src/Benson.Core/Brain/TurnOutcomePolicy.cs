@@ -315,6 +315,26 @@ public static class IdleTurnPolicy
 }
 
 /// <summary>
+/// What to do when one step after the other fails. A person who watches wants to hear after the second try what is in the
+/// way, not to see Benson try everything it can think of.
+/// </summary>
+public static class StuckPolicy
+{
+    /// <summary>Failed turns in a row after which the model is told to say what is in the way.</summary>
+    public const int SayAfter = 2;
+    /// <summary>Failed turns in a row after which the task ends.</summary>
+    public const int EndAfter = 5;
+
+    public static string? Note(int failedInARow) => failedInARow < SayAfter ? null
+        : $"The last {failedInARow} tries failed. Go on only if a clearly different direct step will do it. If not, stop: no actions, `more_steps: false`, and one short sentence in `say` about what is in the way.";
+
+    public static bool ShouldEnd(int failedInARow) => failedInARow >= EndAfter;
+
+    /// <summary>What Benson says when it gives up and the model had no words of its own for it.</summary>
+    public static string Reply(int failedInARow) => $"I stopped: the last {failedInARow} tries didn\u2019t work. What should I try instead?";
+}
+
+/// <summary>
 /// Thread-safe hold for streamed actions on an open-mic first turn: actions are buffered until the plan's
 /// <c>ignore</c> flag is known, released in order when false, and dropped when true.
 /// </summary>
@@ -323,11 +343,19 @@ public sealed class OpenMicActionGate
     private readonly object _lock = new();
     private bool _isOpen;
     private bool _sealed;
+    private readonly bool _pageUnseen;
+    private bool _stopped;
     private readonly List<ActionStep> _buffered = [];
 
-    public OpenMicActionGate(bool open)
+    /// <param name="open">Steps pass at once instead of waiting for <c>ignore: false</c>.</param>
+    /// <param name="pageUnseen">
+    /// The page this turn is about is still opening, so only steps that do not need to see it pass
+    /// (<see cref="OpeningPagePolicy"/>).
+    /// </param>
+    public OpenMicActionGate(bool open, bool pageUnseen = false)
     {
         _isOpen = open;
+        _pageUnseen = pageUnseen;
     }
 
     public bool IsOpen
@@ -347,7 +375,22 @@ public sealed class OpenMicActionGate
     {
         lock (_lock)
         {
-            if (_sealed) return [];
+            if (_sealed || _stopped) return [];
+            if (step.Op == SpokenPause.Op)
+            {
+                // Half a sentence: nothing of this answer is used.
+                _stopped = true;
+                return [];
+            }
+            if (_pageUnseen)
+            {
+                if (OpeningPagePolicy.IsWait(step.Op)) return [];
+                if (!OpeningPagePolicy.RunsUnseen(step.Op))
+                {
+                    _stopped = true;
+                    return [];
+                }
+            }
             if (_isOpen) return [step];
             _buffered.Add(step);
             return [];

@@ -20,7 +20,7 @@ public enum Tier0Phrases {
     /// names in these are settled by `NameMatcher`, and only there.
     public static func namedTarget(fromCommand command: String) -> String? {
         guard let target = openTarget(fromCommand: command), (1...4).contains(target.split(separator: " ").count),
-              !JarvisOrchestrator.looksLikeMultiStepGoal(target) else { return nil }
+              !PageLoadPolicy.mayHoldAnotherStep(target) else { return nil }
         return target
     }
 

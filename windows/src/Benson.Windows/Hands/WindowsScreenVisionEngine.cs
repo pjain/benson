@@ -6,6 +6,7 @@ using Benson.Core.Brain;
 using Benson.Core.Models;
 using Benson.Core.Security;
 using Benson.Core.Vision;
+using Benson.Core.Watching;
 using Benson.Windows.Audio;
 using Benson.Windows.Native;
 using NAudio.Wave;
@@ -285,6 +286,72 @@ public sealed class WindowsScreenVisionEngine : IScreenVisionEngine
 
         byte[] pixels = CopyBitmapToBgra(bmp, out int bw, out int bh, out int bs);
         return VisionMath.ComputeRegionLuminanceBgra(pixels, bw, bh, bs, new RectI(0, 0, bw, bh));
+    }
+
+    public Task<byte[]?> TakePictureAsync(CancellationToken ct = default) => Task.Run<byte[]?>(() =>
+    {
+        try
+        {
+            var displays = GetDisplayRects();
+            if (displays.Length == 0) return null;
+            PointD cursor = Win32.GetCursorPos(out var at) ? new PointD(at.X, at.Y) : default;
+            var screen = displays[VisionMath.SelectDisplayIndex(displays, TryResolveWindowRect(null), cursor)];
+            using var bmp = new Drawing.Bitmap(Math.Max(1, (int)Math.Round(screen.Width)), Math.Max(1, (int)Math.Round(screen.Height)), Imaging.PixelFormat.Format32bppRgb);
+            using (var g = Drawing.Graphics.FromImage(bmp))
+                g.CopyFromScreen((int)Math.Round(screen.X), (int)Math.Round(screen.Y), 0, 0, bmp.Size, Drawing.CopyPixelOperation.SourceCopy);
+            using var png = new MemoryStream();
+            bmp.Save(png, Imaging.ImageFormat.Png);
+            return png.ToArray();
+        }
+        catch
+        {
+            return null;
+        }
+    }, ct);
+
+    // ---------------- one window by itself ----------------
+
+    public string? WhyNoWindowPictures => null;
+
+    /// <summary>Browsers on Windows know when nothing of them can be seen, and save the work then.</summary>
+    public bool CoveredPagesStandStill => true;
+
+    public Task<WindowLook> LookAtAsync(IntPtr window, CancellationToken ct = default) => Task.Run(() => WindowsWindowCamera.LookAt(window), ct);
+
+    public async Task<byte[]> ForAIAsync(WindowPicture picture, bool hidesSecrets, CancellationToken ct = default)
+    {
+        byte[] bgra = picture.Pixels.ToArray();
+        for (int i = 3; i < bgra.Length; i += 4) bgra[i] = 255;
+        using var whole = CreateBitmapFromBgra(bgra, picture.Width, picture.Height);
+        if (hidesSecrets && await RunOcrAsync(bgra, picture.Width, picture.Height, ct).ConfigureAwait(false) is { Count: > 0 } lines)
+        {
+            ct.ThrowIfCancellationRequested();
+            using var g = Drawing.Graphics.FromImage(whole);
+            using var brush = new Drawing.SolidBrush(MaskColor);
+            foreach (var box in PrivacyRedactor.ComputeSecretRedactionBoxes(lines, picture.Width, picture.Height))
+                g.FillRectangle(brush, (float)box.X, (float)box.Y, (float)Math.Max(1, box.Width), (float)Math.Max(1, box.Height));
+        }
+        double scale = (double)WindowPicture.LongestSideForAI / Math.Max(picture.Width, picture.Height);
+        if (scale >= 1) return EncodeJpeg(whole, ScreenshotPolicy.StandardJpegQuality);
+        using var small = ResizeBitmap(whole, Math.Max(1, (int)Math.Round(picture.Width * scale)), Math.Max(1, (int)Math.Round(picture.Height * scale)));
+        return EncodeJpeg(small, ScreenshotPolicy.StandardJpegQuality);
+    }
+
+    public byte[]? Cut(byte[] jpeg, RectI part)
+    {
+        try
+        {
+            using var file = new MemoryStream(jpeg, writable: false);
+            using var screen = new Drawing.Bitmap(file);
+            var area = Drawing.Rectangle.Intersect(new(part.X, part.Y, part.Width, part.Height), new(0, 0, screen.Width, screen.Height));
+            if (area.Width < 1 || area.Height < 1) return null;
+            using var cut = screen.Clone(area, Imaging.PixelFormat.Format32bppArgb);
+            return EncodeJpeg(cut, ScreenshotPolicy.StandardJpegQuality);
+        }
+        catch
+        {
+            return null;
+        }
     }
 
     public async Task<CapturedFrame> CaptureActiveContextAsync(

@@ -2,7 +2,7 @@ import AppKit
 
 /// "Switch back": the words that mean the app that was in front before this one, and nothing else.
 public enum SwitchBackCommand {
-    private static let turning: Set<String> = ["switch", "swap", "flip", "jump"]
+    static let turning: Set<String> = ["switch", "swap", "flip", "jump"]
     private static let earlier: Set<String> = ["previous", "last", "other"]
     private static let apps: Set<String> = ["app", "application", "program"]
 
@@ -79,6 +79,11 @@ public final class PreviousApp {
         // Benson's own windows and helpers without a Dock icon are not apps the user was in.
         guard let app, app.activationPolicy == .regular, app.processIdentifier != ProcessInfo.processInfo.processIdentifier else { return }
         order.cameToFront(app.processIdentifier)
+    }
+
+    /// The app that was last in front and can be again. Benson itself never counts.
+    var lastInFront: NSRunningApplication? {
+        order.pids.lazy.compactMap { NSRunningApplication(processIdentifier: $0) }.first { !$0.isTerminated && !$0.isHidden }
     }
 
     /// The app before this one, or nil when there is none or it is hidden from Benson.

@@ -1,4 +1,5 @@
 using System.Text;
+using System.Text.RegularExpressions;
 using Benson.Core.Models;
 using Benson.Core.Security;
 using Benson.Core.State;
@@ -82,13 +83,23 @@ public sealed record WakePhraseChoice(bool IsCustom, string? Preset = null)
     {
         if (string.IsNullOrWhiteSpace(preset))
             return string.Empty;
-        string[] words = preset.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+        string[] words = preset.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
         for (int i = 0; i < words.Length; i++)
         {
             string w = words[i];
             words[i] = char.ToUpperInvariant(w[0]) + (w.Length > 1 ? w[1..] : string.Empty);
         }
         return string.Join(" ", words);
+    }
+
+    /// <summary>What the user calls it: by the wake phrase, or by the name in it. Woken by "hey Athena", it is also just Athena.</summary>
+    public static IReadOnlyCollection<string> Names(string wakeWord) => new HashSet<string> { wakeWord, AssistantName(wakeWord).ToLowerInvariant() };
+
+    /// <summary>What the assistant is called in "Ask Benson…": the wake phrase as a name, without the "hey" in front of it.</summary>
+    public static string AssistantName(string wakeWord)
+    {
+        string name = DisplayNameForPreset(wakeWord);
+        return name.StartsWith("Hey ", StringComparison.Ordinal) ? name["Hey ".Length..] : name;
     }
 }
 
@@ -119,14 +130,14 @@ public sealed record DiagnosticsSnapshot(
 /// Provider readiness diagnostics and share-safe "Copy Diagnostics" report builder.
 /// Never includes API keys or private custom endpoint hostnames, and reduces spoken/replied log text to word counts.
 /// </summary>
-public static class DiagnosticsReport
+public static partial class DiagnosticsReport
 {
     private static readonly string[] SpokenPrefixes =
     [
-        "User:", "Jarvis:", "Jarvis (hidden):", "Benson:", "Steer:", "Steering:",
-        "STT", "Live dictated", "Live scrolled", "Mid-task triage", "Speculative",
-        "Command:", "Reminder:", "Running scheduled item:", "Completion check:", "Cancelled:",
-        "Watcher started:", "Watcher fired:", "Watcher expired after "
+        "User:", "Jarvis:", "Jarvis (hidden):", "Jarvis (while working):", "Benson:", "Steer:", "Steering:",
+        "STT", "Live dictated", "Live scrolled", "Scrolled while working:", "Mid-task triage", "Speculative", "Ignored",
+        "Command:", "Reminder:", "Running scheduled item:", "Scheduled ", "Timed command ", "Completion check:", "Cancelled:", "Stopped after ",
+        "Watching"
     ];
 
     public sealed record Snapshot(
@@ -190,8 +201,11 @@ public static class DiagnosticsReport
             return $"{stamp}{redactedHead}: [{words} {unit}]";
         }
 
-        return PrivacyRedactor.RedactText(stamp + body);
+        // What stands in quotes was said, or is a name on their screen.
+        return PrivacyRedactor.RedactText(stamp + Quoted().Replace(body, "[text]"));
     }
+
+    [GeneratedRegex("\".*\"", RegexOptions.Singleline)] private static partial Regex Quoted();
 
     /// <summary>
     /// Pure provider setup/readiness summary for diagnostics (never exposes API keys or private custom URLs).
@@ -579,15 +593,15 @@ public static class DiagnosticsReport
         return lines.Count == 0 ? null : string.Join("\n", lines);
     }
 
-    public static string TrayAccessibilityLabel(JarvisPhase phase, bool listening) => phase switch
+    public static string TrayAccessibilityLabel(JarvisPhase phase, bool listening, bool isMuted = false) => phase switch
     {
-        JarvisPhase.Sleeping => listening ? "Benson, ready" : "Benson, listening off",
-        JarvisPhase.Listening => "Benson, listening",
-        JarvisPhase.Thinking => "Benson, thinking",
-        JarvisPhase.Acting => "Benson, working",
-        JarvisPhase.Confirming => "Benson, waiting for confirmation",
-        JarvisPhase.Paused => "Benson, paused",
-        JarvisPhase.Error => "Benson, problem",
-        _ => "Benson"
+        JarvisPhase.Sleeping => isMuted ? $"{AssistantName.Current}, microphone muted" : listening ? $"{AssistantName.Current}, ready" : $"{AssistantName.Current}, listening off",
+        JarvisPhase.Listening => $"{AssistantName.Current}, listening",
+        JarvisPhase.Thinking => $"{AssistantName.Current}, thinking",
+        JarvisPhase.Acting => $"{AssistantName.Current}, working",
+        JarvisPhase.Confirming => $"{AssistantName.Current}, waiting for confirmation",
+        JarvisPhase.Paused => $"{AssistantName.Current}, paused",
+        JarvisPhase.Error => $"{AssistantName.Current}, problem",
+        _ => AssistantName.Current
     };
 }

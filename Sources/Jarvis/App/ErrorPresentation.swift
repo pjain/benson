@@ -52,6 +52,7 @@ public enum ErrorPresenter {
         case .anthropic, .auto: return "Anthropic"
         case .openAI: return "OpenAI"
         case .openRouter: return "OpenRouter"
+        case .chatGPT: return "ChatGPT"
         case .custom: return "custom endpoint"
         }
     }
@@ -61,6 +62,7 @@ public enum ErrorPresenter {
         case .anthropic, .auto: return "https://console.anthropic.com/settings/billing"
         case .openAI: return "https://platform.openai.com/settings/organization/billing/overview"
         case .openRouter: return "https://openrouter.ai/credits"
+        case .chatGPT: return ChatGPTOAuth.usageURL.absoluteString
         case .custom: return nil
         }
     }
@@ -103,7 +105,7 @@ public enum ErrorPresenter {
         if low.hasPrefix("no api key") {
             return FriendlyError(
                 kind: .missingKey,
-                message: "Benson needs an API key before it can act. Add an Anthropic, OpenAI, or OpenRouter key in Settings.",
+                message: "\(AssistantName.current) needs an API key before it can act. Add an Anthropic, OpenAI, or OpenRouter key in Settings.",
                 pillLabel: "No API key",
                 actionLabel: "Add Key",
                 action: .openSettings
@@ -112,6 +114,11 @@ public enum ErrorPresenter {
 
         guard low.hasPrefix("api error:") || low.hasPrefix("llm error:") else { return nil }
         let status = httpStatus(in: trimmed)
+        // The plan has no key and no credits, so none of the wording below fits it.
+        if provider == .chatGPT, let status,
+           let error = ChatGPTPlanError.explained(LLMClientError.httpError(status, trimmed)) as? ChatGPTPlanError {
+            return present(classification: LLMErrorClassifier.present(error, provider: name), provider: provider)
+        }
         // Before the 503 "overloaded" and 404 "model" cases, which share these statuses.
         if (status == 404 || status == 503), OpenRouterRouting.isNoMatchingProviderError(trimmed) {
             return noMatchingProvider(message: OpenRouterRouting.noMatchingProviderMessage(routing: openRouterRouting))
@@ -196,7 +203,7 @@ public enum ErrorPresenter {
         if offlineCues.contains(where: { low.contains($0) }) {
             return FriendlyError(
                 kind: .offline,
-                message: "Benson can't reach \(name). Check your internet connection and try again.",
+                message: "\(AssistantName.current) can't reach \(name). Check your internet connection and try again.",
                 pillLabel: "Offline"
             )
         }
@@ -239,7 +246,7 @@ public enum ErrorPresenter {
         case .missingKey:
             return FriendlyError(
                 kind: .missingKey,
-                message: message(fallback: "Benson needs an API key before it can act. Add an Anthropic, OpenAI, or OpenRouter key in Settings."),
+                message: message(fallback: "\(AssistantName.current) needs an API key before it can act. Add an Anthropic, OpenAI, or OpenRouter key in Settings."),
                 pillLabel: "No API key",
                 actionLabel: "Add Key",
                 action: .openSettings
@@ -292,7 +299,7 @@ public enum ErrorPresenter {
         case .network:
             return FriendlyError(
                 kind: .offline,
-                message: message(fallback: "Benson can't reach \(name). Check your internet connection and try again."),
+                message: message(fallback: "\(AssistantName.current) can't reach \(name). Check your internet connection and try again."),
                 pillLabel: "Offline"
             )
         case .timeout:
@@ -312,6 +319,30 @@ public enum ErrorPresenter {
         case .noMatchingProvider:
             return noMatchingProvider(
                 message: message(fallback: OpenRouterRouting.noMatchingProviderMessage(routing: .off))
+            )
+        case .signInNeeded:
+            return FriendlyError(
+                kind: .missingKey,
+                message: message(fallback: "Sign in to ChatGPT in Settings."),
+                pillLabel: "Not signed in",
+                actionLabel: "Sign In",
+                action: .openSettings
+            )
+        case .planLimit:
+            return FriendlyError(
+                kind: .noCredits,
+                message: message(fallback: "You reached a ChatGPT usage limit."),
+                pillLabel: "Limit reached",
+                actionLabel: "Manage Usage",
+                action: .openURL(ChatGPTOAuth.usageURL.absoluteString)
+            )
+        case .planNotAllowed:
+            return FriendlyError(
+                kind: .rejectedKey,
+                message: message(fallback: "This ChatGPT account does not let Benson use its plan."),
+                pillLabel: "Plan not allowed",
+                actionLabel: "Open Settings",
+                action: .openSettings
             )
         case .requestTooLarge:
             return FriendlyError(
@@ -502,17 +533,17 @@ public enum AccessibilityAnnouncer {
     public nonisolated static func phaseAnnouncement(from old: JarvisPhase, to new: JarvisPhase) -> String? {
         switch new {
         case .listening:
-            return "Benson is listening"
+            return "\(AssistantName.current) is listening"
         case .thinking:
-            return old == .acting ? nil : "Benson is thinking"
+            return old == .acting ? nil : "\(AssistantName.current) is thinking"
         case .acting:
-            return old == .thinking || old == .listening || old == .sleeping ? "Benson is working" : nil
+            return old == .thinking || old == .listening || old == .sleeping ? "\(AssistantName.current) is working" : nil
         case .confirming:
             return nil // The confirmation card announces itself with the action summary.
         case .error:
-            return "Benson hit a problem"
+            return "\(AssistantName.current) hit a problem"
         case .sleeping:
-            return (old == .acting || old == .thinking) ? "Benson is done" : nil
+            return (old == .acting || old == .thinking) ? "\(AssistantName.current) is done" : nil
         }
     }
 

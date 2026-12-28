@@ -113,13 +113,12 @@ final class VoiceModelMeasurementTests: XCTestCase {
         }
 
         func target(baseMs: Int, probability: Float, partial: String) -> Int {
-            let trailing = WakeAndSTTManager.hasTrailingContinuationWord(partial)
             let adjusted = Int(SmartTurnController.adjustedSilenceMs(baseMs: Double(baseMs), probability: probability).rounded())
             switch self {
             case .previous:
-                return (trailing && probability < 0.72) ? max(baseMs, adjusted) : adjusted
+                return adjusted
             case .guardAndMinimumWords:
-                return trailing ? max(baseMs, adjusted) : adjusted
+                return adjusted
             case .shipped:
                 return SmartTurnController.targetSilenceMs(baseMs: baseMs, probability: probability, partial: partial)
             }

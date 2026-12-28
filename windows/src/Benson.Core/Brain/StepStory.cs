@@ -20,7 +20,7 @@ public static class StepStory
     {
         var parts = new List<string> { step.Op };
         if (step.Id is { } id) parts.Add($"#{id}");
-        foreach (string? part in new[] { step.Label, step.Target, step.Text, step.Url, step.Query, step.Path, step.Command, step.Key, step.Keys is { Count: > 0 } keys ? string.Join('+', keys) : null })
+        foreach (string? part in new[] { step.Label, step.Target, step.Text, step.Url, step.Query, step.Path, step.Destination, step.Layout, step.Command, step.Key, step.Keys is { Count: > 0 } keys ? string.Join('+', keys) : null })
             if (OneLine(part, MaxName) is { Length: > 0 } words && !parts.Contains(words)) parts.Add(words);
         if (step.X is { } x && step.Y is { } y) parts.Add(string.Create(CultureInfo.InvariantCulture, $"{x:0.###},{y:0.###}"));
         if (step is { Op: "zoom", Width: { } w, Height: { } h }) parts.Add(string.Create(CultureInfo.InvariantCulture, $"{w:0.###}x{h:0.###}"));

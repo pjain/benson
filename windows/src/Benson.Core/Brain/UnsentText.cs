@@ -26,6 +26,9 @@ internal sealed class UnsentText(TimeProvider? clock = null)
         public bool IsBeingReworded;
         /// <summary>Another page was opened since.</summary>
         public bool IsOnEarlierPage;
+        public bool WentWithBreak;
+        /// <summary>It was there already when the user spoke last.</summary>
+        public bool WasThereWhenTheySpoke;
         public long TypedAt;
     }
 
@@ -42,7 +45,8 @@ internal sealed class UnsentText(TimeProvider? clock = null)
         _latest = null;
     }
 
-    public void Add(string app, string? text)
+    /// <param name="isPasted">A terminal can hold back the line break at the end of what is pasted.</param>
+    public void Add(string app, string? text, bool isPasted = false)
     {
         string part = (text ?? string.Empty).Trim();
         if (part.Length == 0) return;
@@ -57,6 +61,8 @@ internal sealed class UnsentText(TimeProvider? clock = null)
         draft.InField.Clear();
         draft.IsBeingReworded = false;
         draft.IsOnEarlierPage = false;
+        draft.WentWithBreak = !isPasted && text![^1] is '\n' or '\r';
+        draft.WasThereWhenTheySpoke = false;
         draft.TypedAt = _clock.GetTimestamp();
         _drafts.Remove(draft);
         _drafts.Add(draft);
@@ -66,6 +72,18 @@ internal sealed class UnsentText(TimeProvider? clock = null)
 
     /// <summary>What waits to be sent in this app. Empty when nothing does.</summary>
     public string In(string app) => For(app) is { } draft ? Joined(draft.Parts) : string.Empty;
+
+    /// <summary>What was typed last ended with a line break, which sends it in a terminal. The user has seen it by then.</summary>
+    public bool WentWithBreak(string app) => For(app) is { WentWithBreak: true };
+
+    /// <summary>The user speaks. What waits now is what they may mean with "send it".</summary>
+    public void TheySpeak()
+    {
+        foreach (var draft in _drafts) draft.WasThereWhenTheySpoke = true;
+    }
+
+    /// <summary>Whether they had this message in front of them when they spoke last: it was typed before, and is in the field that was read last.</summary>
+    public bool WasSeen(string app) => _drafts.Find(d => d.App == app) is { WasThereWhenTheySpoke: true } draft && draft.InField.Contains(draft.Parts[^1]);
 
     /// <summary>
     /// What is about to be sent, as the user should see it. The field itself is right when it can be read: it also has

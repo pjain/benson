@@ -152,7 +152,7 @@ public sealed class PinnedFileTests
     }
 
     private static IEnumerable<PinnedFile> All =>
-        Enum.GetValues<ParakeetModelChoice>().SelectMany(VoicePackFiles.For).Append(VoicePackFiles.SpeechDetection);
+        Enum.GetValues<ParakeetModelChoice>().SelectMany(VoicePackFiles.For).Append(VoicePackFiles.SpeechDetection).Append(VoicePackFiles.VoiceModel);
 
     [Test]
     public void TheVoicePackComesFromWhereNobodyCanReplaceIt()

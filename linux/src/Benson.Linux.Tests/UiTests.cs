@@ -2,6 +2,7 @@ using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Headless;
 using Avalonia.LogicalTree;
+using Avalonia.Media;
 using Avalonia.Themes.Fluent;
 using Benson.Core.Brain;
 using Benson.Core.Models;
@@ -47,7 +48,20 @@ public sealed class UiTests
         try { Directory.Delete(_dir, true); } catch { }
     }
 
-    private Task Ui(Action action) => _session!.Dispatch(action, CancellationToken.None);
+    private async Task Ui(Action action)
+    {
+        // When the session is cleaned up after a check that failed, that can fail too, and would hide the check.
+        System.Runtime.ExceptionServices.ExceptionDispatchInfo? failed = null;
+        try
+        {
+            await _session!.Dispatch(() =>
+            {
+                try { action(); }
+                catch (Exception ex) { failed = System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(ex); }
+            }, CancellationToken.None);
+        }
+        finally { failed?.Throw(); }
+    }
 
     private (AppState State, GuideModeController Guide) NewState() => NewState(_dir);
 
@@ -61,7 +75,10 @@ public sealed class UiTests
         return (state, guide);
     }
 
-    internal static TopBarWindow NewBar(AppState state, GuideModeController guide, Func<bool>? running = null, List<string>? submitted = null) =>
+    /// <summary>Everything in a window, each once: what is on the tab in front is listed under the tab and under the page.</summary>
+    private static IEnumerable<Avalonia.LogicalTree.ILogical> PartsOf(Window window) => window.GetLogicalDescendants().Distinct();
+
+    internal static TopBarWindow NewBar(AppState state, GuideModeController guide, Func<bool>? running = null, List<string>? submitted = null, Action? stopWatching = null) =>
         new(state, guide,
             hasRunningTask: running ?? (() => false),
             onStop: () => { },
@@ -72,7 +89,8 @@ public sealed class UiTests
             onSteer: _ => { },
             onVoiceTap: () => { },
             onEndOpenSession: () => { },
-            onTypingShown: () => { });
+            onTypingShown: () => { },
+            onStopWatching: stopWatching ?? (() => { }));
 
     // Every window is exercised inside one dispatch. Between dispatches the headless test harness resets
     // services, which leaves Avalonia's font cache stale once a window has rendered text; the real app runs
@@ -85,47 +103,121 @@ public sealed class UiTests
         await Ui(() =>
         {
             // Top bar: resting bar, typing, a confirmation, an error.
-            var bar = NewBar(state, guide);
+            int stoppedWatching = 0;
+            AssistantName.Follow(state);
+            var bar = NewBar(state, guide, stopWatching: () => stoppedWatching++);
             Assert.That(bar.IsVisible, Is.True, "the resting bar shows when idle");
             Assert.That(bar.Title, Is.EqualTo("Benson"));
+            List<string?> Texts() => bar.GetLogicalDescendants().OfType<TextBlock>().Where(t => t.IsEffectivelyVisible).Select(t => t.Text).ToList();
+            Assert.That(Texts(), Does.Contain("Ask Benson\u2026"));
+            state.WakeWord = "hey athena";
+            Avalonia.Threading.Dispatcher.UIThread.RunJobs();
+            Assert.That(Texts(), Does.Contain("Ask Athena\u2026"), "it has the name the person chose");
+            state.AlwaysShowCommandBar = false;
+            state.IsMuted = true;
+            Avalonia.Threading.Dispatcher.UIThread.RunJobs();
+            Assert.That(bar.IsVisible, Is.True, "muted, the bar stays");
+            Assert.That(Texts(), Does.Contain("Muted. Click to type\u2026"));
+            state.BarNote = "Off. Press F6 to turn on";
+            Avalonia.Threading.Dispatcher.UIThread.RunJobs();
+            Assert.That(Texts(), Does.Contain("Off. Press F6 to turn on"));
+            state.BarNote = null;
+            state.IsMuted = false;
+
+            // What it keeps an eye on, and the x that ends it.
+            state.ActiveWatcherSummary = "Watching Files: until the copy is done";
+            Avalonia.Threading.Dispatcher.UIThread.RunJobs();
+            Assert.That(bar.IsVisible, Is.True);
+            Assert.That(Texts(), Does.Contain("Watching Files: until the copy is done"));
+            bar.GetLogicalDescendants().OfType<Button>().Single(b => b.IsEffectivelyVisible).RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
+            Assert.That(stoppedWatching, Is.EqualTo(1));
+            state.AlwaysShowCommandBar = true;
+            state.ActiveWatcherSummary = null;
+            Avalonia.Threading.Dispatcher.UIThread.RunJobs();
+            Assert.That(bar.GetLogicalDescendants().OfType<Button>().Any(b => b.IsEffectivelyVisible), Is.False);
+
+            // The words that are being said, and only while Benson listens for a command.
+            state.LiveCaption.Update("Open my calendar and", "find");
+            Avalonia.Threading.Dispatcher.UIThread.RunJobs();
+            Assert.That(Texts(), Does.Not.Contain("find"), "only its name wakes it");
+            (state.IsWakeListeningEnabled, state.IsSessionAwake) = (true, true);
+            Avalonia.Threading.Dispatcher.UIThread.RunJobs();
+            Assert.That(Texts(), Is.SupersetOf(new[] { "Open my calendar and", "find" }), "the key makes room for them");
+            Assert.That(Texts(), Does.Not.Contain("Ask Athena\u2026"));
+            state.LiveCaption.Update("Open my calendar and find out when the meeting with the people from the bakery", "is");
+            Avalonia.Threading.Dispatcher.UIThread.RunJobs();
+            Assert.That(Texts().Single(t => t?.StartsWith('\u2026') == true), Does.EndWith("the bakery"), "the newest words stay");
+            state.LiveCaption.Update("Open my calendar and", "find");
+            Avalonia.Threading.Dispatcher.UIThread.RunJobs();
+            state.Phase = JarvisPhase.Listening;
+            Avalonia.Threading.Dispatcher.UIThread.RunJobs();
+            Assert.That(Texts(), Does.Contain("find"));
+            state.LiveCaption.Clear();
+            Avalonia.Threading.Dispatcher.UIThread.RunJobs();
+            Assert.That(Texts(), Does.Contain("Listening"));
+            (state.Phase, state.IsSessionAwake) = (JarvisPhase.Sleeping, false);
+            Avalonia.Threading.Dispatcher.UIThread.RunJobs();
             bar.EnterTypingMode();
             Avalonia.Threading.Dispatcher.UIThread.RunJobs();
             Assert.That(bar.IsTypingMode, Is.True);
+            var typed = bar.GetLogicalDescendants().OfType<TextBox>().Single(t => t.IsEffectivelyVisible);
+            Assert.That(Avalonia.Automation.AutomationProperties.GetName(typed), Is.EqualTo("Command for Athena"));
+            state.WakeWord = "benson";
             bar.ExitTypingMode(restoreFocus: false);
             Avalonia.Threading.Dispatcher.UIThread.RunJobs();
             Assert.That(bar.IsTypingMode, Is.False);
             state.Phase = JarvisPhase.Acting;
             state.LiveStatusText = "Typing";
+            bool ShowsMuted() => bar.GetLogicalDescendants().OfType<Border>().Any(b => b.IsEffectivelyVisible && Avalonia.Automation.AutomationProperties.GetName(b) == "Microphone muted");
+            Avalonia.Threading.Dispatcher.UIThread.RunJobs();
+            Assert.That(ShowsMuted(), Is.False);
+            state.IsMuted = true;
+            Avalonia.Threading.Dispatcher.UIThread.RunJobs();
+            Assert.That(ShowsMuted(), Is.True, "it works on, and shows that it hears nothing");
+            Assert.That(Texts(), Does.Contain("Typing"));
+            state.IsMuted = false;
             state.PendingConfirmation = new PendingConfirmation("Run shell: rm a b c", "Potentially destructive, privileged, or data-exfiltrating shell", "rm a b c");
             Avalonia.Threading.Dispatcher.UIThread.RunJobs();
-            List<string?> Texts() => bar.GetLogicalDescendants().OfType<TextBlock>().Where(t => t.IsEffectivelyVisible).Select(t => t.Text).ToList();
             var shown = Texts();
             Assert.That(shown, Does.Contain("Waiting for you"));
             Assert.That(shown, Does.Contain("Run this command?"));
-            Assert.That(shown, Does.Contain("rm a b c"));
-            Assert.That(shown, Does.Contain("Or just say \u201Callow\u201D or \u201Cdeny\u201D."));
+            Assert.That(shown.Any(t => t?.Contains("rm a b c") == true), Is.False, "nobody should have to read a command");
+            Assert.That(shown.Any(t => t?.EndsWith("Benson can\u2019t tell everything this does.") == true), Is.True);
+            Assert.That(shown, Does.Contain("Say \u201Callow\u201D or \u201Cgo ahead\u201D, or ask me about it."));
             Assert.That(bar.GetLogicalDescendants().OfType<Button>().Where(b => b.IsEffectivelyVisible).Select(b => b.Content),
                 Is.EquivalentTo(new[] { "Stop", "Deny", "Allow" }));
             bar.EnterTypingMode();
             Avalonia.Threading.Dispatcher.UIThread.RunJobs();
             Assert.That(bar.IsTypingMode, Is.False, "a command is not answered by typing");
 
-            // With words for what it does, those are the question, and the command is one click away.
+            // A question about the card is answered below it, and the next card starts without that.
+            state.CardTalk = state.CardTalk with { IsThinking = true };
+            Avalonia.Threading.Dispatcher.UIThread.RunJobs();
+            Assert.That(Texts(), Is.SupersetOf(new[] { "Run this command?", "Thinking\u2026" }));
+            state.CardTalk = state.CardTalk.With("what is in them?", "Three lists of names.");
+            Avalonia.Threading.Dispatcher.UIThread.RunJobs();
+            Assert.That(Texts(), Is.SupersetOf(new[] { "Run this command?", "Three lists of names." }).And.Not.Contain("Thinking\u2026"));
+
+            // With words for what it does, those are the question.
             state.PendingConfirmation = new PendingConfirmation("Run shell: rm a b c", "Potentially destructive, privileged, or data-exfiltrating shell", "rm a b c", Purpose: "Delete three old files");
             Avalonia.Threading.Dispatcher.UIThread.RunJobs();
-            Assert.That(Texts(), Does.Contain("Delete three old files?").And.Not.Contain("rm a b c"));
-            var show = bar.GetLogicalDescendants().OfType<Button>().Single(b => b.IsEffectivelyVisible && b.Content as string == "Show the command");
-            show.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
+            Assert.That(Texts(), Does.Contain("Delete three old files?"));
+            Assert.That(Texts(), Does.Not.Contain("Three lists of names."));
+            Assert.That(Texts().Any(t => t?.Contains("rm a b c") == true), Is.False);
+            Assert.That(bar.GetLogicalDescendants().OfType<Button>().Where(b => b.IsEffectivelyVisible).Select(b => b.Content),
+                Is.EquivalentTo(new[] { "Stop", "Deny", "Allow" }), "nothing offers to show the command");
+
+            // After reading a page the model's words are only quoted, and the command is there to see.
+            state.PendingConfirmation = new PendingConfirmation("Run shell: rm a b c", "Command requested in web-tainted session (prompt-injection guard)", "rm a b c", Purpose: "Delete three old files");
             Avalonia.Threading.Dispatcher.UIThread.RunJobs();
-            Assert.That(Texts(), Does.Contain("rm a b c"));
-            Assert.That(show.Content, Is.EqualTo("Hide the command"));
+            Assert.That(Texts(), Is.SupersetOf(new[] { "Run this command?", "rm a b c" }));
 
             // A message has its own buttons, and what to change can be typed while it stays in view.
             state.PendingConfirmation = new PendingConfirmation("Send in Slack: Anna", "Sends this message. Confirm before sending.", "Lunch on Friday?", IsMessage: true);
             Avalonia.Threading.Dispatcher.UIThread.RunJobs();
             Assert.That(Texts(), Is.SupersetOf(new[]
             {
-                "Shall I send this?", "Slack: Anna", "Lunch on Friday?", "Say \u201CBenson, yes\u201D, or tell me what to change."
+                "How does that look?", "Slack: Anna", "Lunch on Friday?", "Say \u201CBenson, yes\u201D, or tell me what to change."
             }));
             Assert.That(bar.GetLogicalDescendants().OfType<Button>().Where(b => b.IsEffectivelyVisible).Select(b => b.Content),
                 Is.EquivalentTo(new[] { "Stop", "Not now", "Send" }));
@@ -133,9 +225,26 @@ public sealed class UiTests
             Avalonia.Threading.Dispatcher.UIThread.RunJobs();
             Assert.That(bar.IsTypingMode, Is.True);
             Assert.That(Texts(), Does.Contain("Lunch on Friday?"));
+            // A sensitive one gets the full card, and says why.
+            state.PendingConfirmation = new PendingConfirmation("Post in Firefox: Home", "Everyone can read it once it is posted.", "Hello all", IsMessage: true, IsSensitive: true);
+            Avalonia.Threading.Dispatcher.UIThread.RunJobs();
+            Assert.That(Texts(), Is.SupersetOf(new[] { "Post this?", "Firefox: Home\nEveryone can read it once it is posted.", "Hello all" }));
+            Assert.That(bar.GetLogicalDescendants().OfType<Button>().Where(b => b.IsEffectivelyVisible).Select(b => b.Content), Is.SupersetOf(new[] { "Deny", "Allow" }));
             state.PendingConfirmation = new PendingConfirmation("Run shell: rm a", "Potentially destructive, privileged, or data-exfiltrating shell", "rm a");
             Avalonia.Threading.Dispatcher.UIThread.RunJobs();
             Assert.That(bar.IsTypingMode, Is.False, "another question closes the text bar");
+
+            // After an answer its card stays for the tick or the cross. No click counts any more.
+            TickView? Tick() => bar.GetLogicalDescendants().OfType<TickView>().SingleOrDefault(t => t.IsEffectivelyVisible);
+            Assert.That(Tick(), Is.Null);
+            state.ShowNo();
+            Avalonia.Threading.Dispatcher.UIThread.RunJobs();
+            Assert.That(Tick()?.IsCross, Is.True);
+            state.ShowYes();
+            state.PendingConfirmation = null;
+            Avalonia.Threading.Dispatcher.UIThread.RunJobs();
+            Assert.That(Tick()?.IsCross, Is.False);
+            Assert.That(Texts(), Does.Contain("Run this command?").And.Not.Contain("rm a"));
             state.PendingConfirmation = null;
             state.Phase = JarvisPhase.Error;
             state.ErrorPillLabel = "Key rejected";
@@ -147,18 +256,25 @@ public sealed class UiTests
             var quiet = NewBar(quietState, quietGuide);
             Assert.That(quiet.IsVisible, Is.False);
 
-            // Reply card follows the reply.
+            // Off is off: the idle bar goes too.
+            var (offState, offGuide) = NewState();
+            offState.IsWakeListeningEnabled = false;
+            Assert.That(NewBar(offState, offGuide).IsVisible, Is.False);
+
+            // A reply waits until the card with the tick is gone. Then its own card follows it.
+            Assert.That(SpinWait.SpinUntil(() => state.QuestionOnScreen is null, 5000), Is.True);
             var card = new ReplyCardWindow(state, () => new RectD(500, 0, 300, 44), _ => { });
             state.ShowReply("The build finished with 2 warnings.", autoHideAfter: 30, speak: false);
             card.Sync();
             Assert.That(card.IsVisible, Is.True);
+            TheReplyCardCanBeReadOnBothSurfaces(state, card);
             state.HideReply();
             card.Sync();
             Assert.That(card.IsVisible, Is.False);
 
             // Overlay draws every kind of drawing, a guide step, a confirmation spotlight and the cursor.
             var screen = bar.Screens.Primary ?? bar.Screens.All.First();
-            var overlay = new OverlayWindow(screen);
+            var overlay = new OverlayWindow(screen, state);
             var drawings = Enum.GetValues<HUDDrawingKind>()
                 .Select((k, i) => new HUDDrawing(Guid.NewGuid(), k, 100 + i * 40, 100, 300, 200, 60, 40, "label", "blue"))
                 .ToList();
@@ -167,10 +283,17 @@ public sealed class UiTests
             Assert.That(overlay.Render([], null, null, string.Empty, null), Is.False);
             overlay.Show();
 
+            TimedCommandsCanBeMadeAndChanged();
+            TheCardAboutAnUpdateIsUnderTheBar();
+
             // Settings opens, rebuilds and switches tabs repeatedly; windows created afterwards still work.
             bool startsWithDesktop = false;
             int restarts = 0;
             string? maskingWarning = PrivacyMaskingStatus.Describe(true, tesseractInstalled: false, isWayland: false, "sudo apt install tesseract-ocr");
+            var shortcuts = new VoiceShortcutStore(Path.Combine(_dir, "shortcuts.md"));
+            var opened = new List<AboutBenson.Link>();
+            int updates = 0;
+            var news = new UpdateNews(NewsMeans(state, onUpdate: () => updates++));
             var host = new SettingsHost(
                 State: state,
                 Secrets: new InMemorySecretStore(),
@@ -193,14 +316,18 @@ public sealed class UiTests
                 RestartToUpdate: () => restarts++,
                 InstallGnomeShortcuts: () => Task.FromResult("ok"),
                 RefusedShortcuts: () => string.Empty,
+                DesktopHoldsShortcuts: true,
                 PreviewVoice: () => { },
                 Quit: () => { },
-                PrivacyMaskingWarning: () => maskingWarning);
+                PrivacyMaskingWarning: () => maskingWarning,
+                VoiceShortcuts: shortcuts,
+                OpenLink: opened.Add,
+                News: news);
             var settings = new SettingsWindow(host);
             settings.Show();
             settings.Rebuild();
             settings.Rebuild();
-            for (int tab = 0; tab < 5; tab++) settings.ShowTab(tab);
+            for (int tab = 0; tab < 6; tab++) settings.ShowTab(tab);
             Avalonia.Threading.Dispatcher.UIThread.RunJobs();
             state.ProviderChoice = LLMProviderChoice.Custom;
             settings.Rebuild();
@@ -213,7 +340,7 @@ public sealed class UiTests
             // The masking line shows in Setup and Privacy while it applies, and hides when it no longer does.
             settings.Rebuild();
             Avalonia.Threading.Dispatcher.UIThread.RunJobs();
-            var maskingLines = settings.GetLogicalDescendants().OfType<TextBlock>().Where(t => t.Text == maskingWarning).ToList();
+            var maskingLines = PartsOf(settings).OfType<TextBlock>().Where(t => t.Text == maskingWarning).ToList();
             Assert.That(maskingLines, Has.Count.EqualTo(2), "one line in Setup and one in Privacy");
             maskingWarning = null;
             settings.RefreshPrivacyMasking();
@@ -221,7 +348,7 @@ public sealed class UiTests
             Assert.That(maskingLines.All(t => !t.IsEffectivelyVisible || string.IsNullOrEmpty(t.Text)), Is.True);
 
             // An update says that it is downloading, then offers the restart, then says that it restarts.
-            var restart = settings.GetLogicalDescendants().OfType<Button>().Distinct().Single(b => b.Content as string == UpdateText.Restart);
+            var restart = PartsOf(settings).OfType<Button>().Distinct().Single(b => b.Content as string == UpdateText.Restart);
             var progress = restart.GetLogicalParent()!.GetLogicalChildren().OfType<ProgressBar>().Single();
             state.UpdatesAutomatically = true;
             foreach (var (update, downloading, ready) in new[]
@@ -238,9 +365,24 @@ public sealed class UiTests
             Assert.That(restarts, Is.EqualTo(1));
             state.UpdateStatus = new UpdateStatus(UpdateState.Idle);
 
+            // A newer version that does not come by itself has a button of its own.
+            void Press(string label) => PartsOf(settings).OfType<Button>().Single(b => b.Content as string == label)
+                .RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
+            Assert.That(PartsOf(settings).OfType<Button>().Any(b => b.Content as string == UpdateText.UpdateNow), Is.False);
+            state.CanUpdateItself = true;
+            state.AvailableUpdateTag = "v9.9.9";
+            Avalonia.Threading.Dispatcher.UIThread.RunJobs();
+            Assert.That(PartsOf(settings).OfType<TextBlock>().Any(t => t.Text == UpdateText.Available("v9.9.9")), Is.True);
+            Press(UpdateText.UpdateNow);
+            Assert.That((updates, state.UpdateCard?.Kind), Is.EqualTo((1, UpdateCardKind.Updating)));
+            state.CanUpdateItself = false;
+            state.AvailableUpdateTag = null;
+            Avalonia.Threading.Dispatcher.UIThread.RunJobs();
+            Assert.That(PartsOf(settings).OfType<Button>().Any(b => b.Content as string == UpdateText.UpdateNow), Is.False);
+
             // A first setup shows "Launch at login" on, registers nothing by itself, and keeps a no when the page is rebuilt.
-            ToggleSwitch LaunchSwitch() => settings.GetLogicalDescendants().OfType<ToggleSwitch>().Single(t => t.Name == "LaunchAtLogin");
-            void PressFinishSetup() => settings.GetLogicalDescendants().OfType<Button>().Single(b => b.Content as string == "Finish setup")
+            ToggleSwitch LaunchSwitch() => PartsOf(settings).OfType<ToggleSwitch>().Single(t => t.Name == "LaunchAtLogin");
+            void PressFinishSetup() => PartsOf(settings).OfType<Button>().Single(b => b.Content as string == "Finish setup")
                 .RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
             bool setupWasDone = state.HasCompletedOnboarding;
             state.HasCompletedOnboarding = false;
@@ -258,24 +400,126 @@ public sealed class UiTests
             startsWithDesktop = false;
             PressFinishSetup();
             Assert.That(startsWithDesktop, Is.True, "Finish setup applies the switch");
+
+            // So does the switch for updates: on from the start, and nothing counts before Finish setup.
+            ToggleSwitch? UpdatesSwitch() => PartsOf(settings).OfType<ToggleSwitch>().SingleOrDefault(t => t.Name == "UpdatesSwitch");
+            state.CanUpdateItself = true;
+            foreach (bool wanted in new[] { false, true })
+            {
+                (state.UpdateQuestionAsked, state.UpdatesAutomatically, state.HasCompletedOnboarding) = (false, false, false);
+                settings.Rebuild();
+                if (!wanted)
+                {
+                    Assert.That(UpdatesSwitch()?.IsChecked, Is.True);
+                    UpdatesSwitch()!.IsChecked = false;
+                    settings.Rebuild();
+                }
+                Assert.That(UpdatesSwitch()?.IsChecked, Is.False, "a rebuilt page keeps the choice");
+                UpdatesSwitch()!.IsChecked = wanted;
+                Assert.That((state.UpdatesAutomatically, state.UpdateQuestionAsked), Is.EqualTo((false, false)), "not before Finish setup");
+                PressFinishSetup();
+                Assert.That((state.UpdatesAutomatically, state.UpdateQuestionAsked), Is.EqualTo((wanted, true)));
+            }
+            // People who already did setup get the same switch in a window, and closing it is a no.
+            foreach (bool presses in new[] { false, true })
+            {
+                state.UpdatesAutomatically = false;
+                var question = new UpdateQuestionWindow(state, installsWhenIdle: presses);
+                Assert.That(question.GetLogicalDescendants().OfType<TextBlock>().Select(t => t.Text), Does.Contain(UpdateText.QuestionDetail(presses)));
+                question.Show();
+                Assert.That(question.GetLogicalDescendants().OfType<ToggleSwitch>().Single().IsChecked, Is.True);
+                if (presses)
+                    question.GetLogicalDescendants().OfType<Button>().Single(b => b.Name == "UpdatesContinue")
+                        .RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
+                else
+                    question.Close();
+                Assert.That(state.UpdatesAutomatically, Is.EqualTo(presses));
+            }
+            (state.CanUpdateItself, state.UpdatesAutomatically) = (false, false);
             state.HasCompletedOnboarding = setupWasDone;
             settings.Show();
 
+            // On Wayland a window comes before the desktop's own question, and closing it is a no.
+            foreach (bool presses in new[] { false, true })
+            {
+                bool? answer = null;
+                var before = new DesktopQuestionWindow(goesOn => answer = goesOn);
+                before.Show();
+                if (presses)
+                    before.GetLogicalDescendants().OfType<Button>().Single(b => b.Name == "DesktopQuestionContinue")
+                        .RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
+                else
+                    before.Close();
+                Assert.That(answer, Is.EqualTo(presses));
+            }
+
+            // A first setup has what talking needs on its page: the wake phrase, the microphone and the voice pack.
+            Border? VoiceSetup() => PartsOf(settings).OfType<Border>().SingleOrDefault(b => b.Name == "VoiceSetup");
+            state.HasCompletedOnboarding = false;
+            settings.Rebuild();
+            var voiceTexts = VoiceSetup()!.GetLogicalDescendants().OfType<TextBlock>().Select(t => t.Text).ToList();
+            Assert.That(voiceTexts, Does.Contain("Wake phrase").And.Contain("Microphone ready."));
+            VoiceSetup()!.GetLogicalDescendants().OfType<ComboBox>().Single().SelectedIndex = 1;
+            Assert.That(state.WakeWord, Is.EqualTo("hey benson"));
+            state.WakeWord = "benson";
+            state.HasCompletedOnboarding = true;
+            settings.Rebuild();
+            Assert.That(VoiceSetup(), Is.Null);
+
+            // A name of one's own: the phrase stays until one is typed.
+            ComboBox Phrases() => PartsOf(settings).OfType<ComboBox>().Single(c => c.Name == "WakePhrase");
+            var ownName = PartsOf(settings).OfType<TextBox>().Single(b => b.Name == "OwnWakePhrase");
+            var ownRow = (Control)ownName.GetLogicalParent()!;
+            Assert.That(Phrases().Items.OfType<ComboBoxItem>().Select(i => i.Content), Is.EqualTo(new[] { "Benson", "Hey Benson", "Custom\u2026" }));
+            Assert.That(ownRow.IsVisible, Is.False);
+            Phrases().SelectedIndex = 2;
+            Assert.That(ownRow.IsVisible, Is.True);
+            Assert.That(state.WakeWord, Is.EqualTo("benson"));
+            ownName.Text = " Athena ";
+            ownName.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Avalonia.Input.InputElement.LostFocusEvent));
+            Assert.That(state.WakeWord, Is.EqualTo("Athena"));
+            settings.Rebuild();
+            Assert.That(Phrases().SelectedIndex, Is.EqualTo(2));
+            Phrases().SelectedIndex = 0;
+            Assert.That(state.WakeWord, Is.EqualTo("benson"));
+
+            // Without a key a first setup starts on OpenRouter, where signing in takes one approval in the browser.
+            StackPanel? SignIn() => PartsOf(settings).OfType<StackPanel>().SingleOrDefault(p => p.Name == "OpenRouterSignIn");
+            ComboBox Provider() => PartsOf(settings).OfType<ComboBox>().Single(c => c.Name == "ProviderCombo");
+            var providerBefore = state.ProviderChoice;
+            state.ProviderChoice = LLMProviderChoice.Anthropic;
+            settings.Rebuild();
+            Assert.That(SignIn(), Is.Null, "after setup the page shows the provider in use");
+            state.HasCompletedOnboarding = false;
+            settings.Rebuild();
+            Assert.That(((ComboBoxItem)Provider().SelectedItem!).Content, Is.EqualTo("OpenRouter"));
+            var signInButtons = SignIn()!.GetLogicalDescendants().OfType<Button>().ToList();
+            Assert.That(signInButtons.Where(b => b.IsVisible).Select(b => b.Content), Is.EqualTo(new[] { "Sign in with OpenRouter" }));
+            signInButtons[0].RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
+            Avalonia.Threading.Dispatcher.UIThread.RunJobs();
+            Assert.That(SignIn()!.GetLogicalDescendants().OfType<TextBlock>().Select(t => t.Text), Does.Contain("Benson could not open your browser. Paste a key instead."));
+            Provider().SelectedIndex = 1;
+            Avalonia.Threading.Dispatcher.UIThread.RunJobs();
+            Assert.That(SignIn(), Is.Null);
+            Assert.That(((ComboBoxItem)Provider().SelectedItem!).Content, Is.EqualTo("Anthropic"));
+            state.ProviderChoice = providerBefore;
+            state.HasCompletedOnboarding = setupWasDone;
+
             // The helper model sits under the provider once setup is done, with the words and the key of the one picked.
-            List<string> HelperTexts() => settings.GetLogicalDescendants().OfType<Border>().Where(b => b.Name == "HelperModelSection")
+            List<string> HelperTexts() => PartsOf(settings).OfType<Border>().Where(b => b.Name == "HelperModelSection")
                 .SelectMany(b => b.GetLogicalDescendants().OfType<TextBlock>()).Select(t => t.Text ?? string.Empty).ToList();
             state.HasCompletedOnboarding = false;
             settings.Rebuild();
             Assert.That(HelperTexts(), Is.Empty);
             state.HasCompletedOnboarding = true;
-            foreach (var (provider, start) in new[] { (LLMProviderChoice.OpenRouter, "Optional."), (LLMProviderChoice.OpenAI, "Recommended.") })
+            foreach (var (provider, start) in new[] { (LLMProviderChoice.OpenRouter, "Optional."), (LLMProviderChoice.OpenAI, "A small, fast model") })
             {
                 state.ProviderChoice = provider;
                 settings.Rebuild();
                 Assert.That(HelperTexts(), Has.Some.StartsWith(start));
                 Assert.That(HelperTexts(), Does.Contain(HelperModelChoice.Google.Note()));
             }
-            settings.GetLogicalDescendants().OfType<ComboBox>().Single(c => c.Name == "HelperModelCombo").SelectedIndex = 1;
+            PartsOf(settings).OfType<ComboBox>().Single(c => c.Name == "HelperModelCombo").SelectedIndex = 1;
             Avalonia.Threading.Dispatcher.UIThread.RunJobs();
             Assert.That(state.HelperModel, Is.EqualTo(HelperModelChoice.Jev));
             Assert.That(HelperTexts(), Does.Contain(HelperModelChoice.Jev.Note()));
@@ -285,7 +529,7 @@ public sealed class UiTests
             state.ProviderChoice = LLMProviderChoice.Anthropic;
             settings.Rebuild();
             Avalonia.Threading.Dispatcher.UIThread.RunJobs();
-            var labels = settings.GetLogicalDescendants().OfType<TextBlock>().Select(t => t.Text ?? string.Empty).ToList();
+            var labels = PartsOf(settings).OfType<TextBlock>().Select(t => t.Text ?? string.Empty).ToList();
             foreach (var gone in new[]
                      {
                          "Reasoning effort", "Check the screen after each task", "Pause while locked or asleep", "Engine", "Voice pack",
@@ -297,56 +541,257 @@ public sealed class UiTests
             }
             Assert.That(labels, Does.Contain("Hidden apps and sites (comma separated)"));
             Assert.That(labels, Does.Contain("Claude Haiku 5.5"), "Anthropic uses the tuned model, not a free-text field");
-            Assert.That(settings.GetLogicalDescendants().OfType<TabItem>().Select(t => (t.Header as TextBlock)?.Text),
-                Is.EqualTo(new[] { "Setup", "Voice", "Shortcuts", "Privacy & Safety", "About" }));
+            Assert.That(PartsOf(settings).OfType<TabItem>().Select(t => (t.Header as TextBlock)?.Text),
+                Is.EqualTo(new[] { "Setup", "Voice", "Shortcuts", "Schedule", "Privacy & Safety", "About" }));
 
-            var effortCombo = settings.GetLogicalDescendants().OfType<ComboBox>().Single(c => c.Name == "EffortCombo");
+            var effortCombo = PartsOf(settings).OfType<ComboBox>().Single(c => c.Name == "EffortCombo");
             Assert.That(effortCombo.Items.OfType<ComboBoxItem>().Select(i => i.Content as string), Is.EqualTo(new[] { "Fast", "Balanced", "Thorough" }));
 
-            var advanced = settings.GetLogicalDescendants().OfType<Expander>().Single(x => x.Name == "AdvancedSection");
+            var advanced = PartsOf(settings).OfType<Expander>().Single(x => x.Name == "AdvancedSection");
             Assert.That(advanced.IsExpanded, Is.False, "Advanced starts collapsed");
             var advancedLabels = advanced.GetLogicalDescendants().OfType<TextBlock>().Select(t => t.Text ?? string.Empty).ToList();
             Assert.That(advancedLabels, Does.Contain("Stop shortcut"));
             Assert.That(advancedLabels, Does.Contain("Terminal and script commands"));
             Assert.That(advancedLabels, Does.Contain("Use the browser's debugging port"));
-            Assert.That(advanced.GetLogicalDescendants().OfType<ToggleSwitch>().Count(), Is.EqualTo(2));
+            Assert.That(advancedLabels, Does.Contain("Background mode"));
+            Assert.That(advanced.GetLogicalDescendants().OfType<ToggleSwitch>().Count(), Is.EqualTo(3));
 
-            var privacyTab = settings.GetLogicalDescendants().OfType<TabItem>().Single(t => (t.Header as TextBlock)?.Text == "Privacy & Safety");
-            Assert.That(privacyTab.GetLogicalDescendants().OfType<ToggleSwitch>().Count(), Is.EqualTo(1), "only Confirm risky actions: Privacy Shield is always on");
-            var voiceTab = settings.GetLogicalDescendants().OfType<TabItem>().Single(t => (t.Header as TextBlock)?.Text == "Voice");
+            // The one option that only matters for the provider in use is shown only for it, and never in a first setup.
+            List<string> Labels() => PartsOf(settings).OfType<TextBlock>().Select(t => t.Text ?? string.Empty).ToList();
+            foreach (var (provider, option) in new[] { (LLMProviderChoice.Anthropic, "Server-side web search"), (LLMProviderChoice.OpenAI, "GPT-6.1 Terra for screenshots") })
+            {
+                state.ProviderChoice = provider;
+                state.HasCompletedOnboarding = true;
+                settings.Rebuild();
+                Assert.That(Labels().Where(l => l is "Server-side web search" or "GPT-6.1 Terra for screenshots"), Is.EqualTo(new[] { option }));
+                state.HasCompletedOnboarding = false;
+                settings.Rebuild();
+                Assert.That(Labels(), Does.Not.Contain(option));
+            }
+            state.ProviderChoice = LLMProviderChoice.Anthropic;
+
+            // "Run setup again" shows what a first setup shows, until the window is closed.
+            state.HasCompletedOnboarding = true;
+            settings.Rebuild();
+            PartsOf(settings).OfType<Button>().Single(b => b.Content as string == "Open setup\u2026")
+                .RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
+            Avalonia.Threading.Dispatcher.UIThread.RunJobs();
+            Assert.That(VoiceSetup(), Is.Not.Null);
+            Assert.That(state.HasCompletedOnboarding, Is.True);
+            settings.Hide();
+            settings.Show();
+            settings.Rebuild();
+            Assert.That(VoiceSetup(), Is.Null);
+            Assert.That(Labels(), Does.Contain("Personal memory").And.Contain("Avalonia").And.Contain(ThingsToTry.HowToStop(seesInput: true)));
+            foreach (var link in AboutBenson.Links)
+                PartsOf(settings).OfType<Button>().Single(b => Avalonia.Automation.AutomationProperties.GetName(b) == $"{link.Title}: open")
+                    .RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
+            Assert.That(opened, Is.EqualTo(AboutBenson.Links).And.Contains(AboutBenson.Bug).And.Contains(AboutBenson.Feedback));
+
+            // What this version brought can be read again.
+            PartsOf(settings).OfType<TextBlock>().Single(t => t.Text == AboutBenson.WhatIsNew(SettingsWindow.Version)).GetLogicalParent()!.GetLogicalParent()!
+                .GetLogicalChildren().OfType<Button>().Single().RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
+            Assert.That((state.UpdateCard?.Kind, state.UpdateCard?.Notes.Version), Is.EqualTo((UpdateCardKind.IsHere, SettingsWindow.Version)));
+            news.Answer(yes: true);
+            Assert.That(state.UpdateCard, Is.Null);
+            shortcuts.Save("good morning", "open Mail");
+            Assert.That(Labels(), Does.Contain(VoiceShortcutStore.Title).And.Contain(VoiceShortcutStore.Detail));
+            PartsOf(settings).OfType<Button>().Single(b => b.Name == "ClearVoiceShortcuts")
+                .RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
+            Assert.That(shortcuts.All(), Is.Empty);
+            Assert.That(Labels(), Does.Contain(VoiceShortcutStore.Cleared));
+            state.HasCompletedOnboarding = setupWasDone;
+            settings.Rebuild();
+
+            // The activity log fills while the window is open.
+            state.AppendLog("The kettle is on");
+            Avalonia.Threading.Dispatcher.UIThread.RunJobs();
+            Assert.That(Labels(), Has.Some.Contains("The kettle is on"));
+
+            // What Benson has cost is kept up to date while the window is open.
+            state.HasCompletedOnboarding = true;
+            settings.Rebuild();
+            state.RecordUsage(1_000, 0, 100, 1.234);
+            Avalonia.Threading.Dispatcher.UIThread.RunJobs();
+            Assert.That(Labels(), Does.Contain("This session").And.Contain("Last 30 days").And.Contain(state.MonthlyUsageStats.FormattedCost));
+            Assert.That(state.MonthlyUsageStats.FormattedCost, Does.StartWith("$1.2"));
+            state.HasCompletedOnboarding = setupWasDone;
+            settings.Rebuild();
+
+            var privacyTab = PartsOf(settings).OfType<TabItem>().Single(t => (t.Header as TextBlock)?.Text == "Privacy & Safety");
+            Assert.That(privacyTab.GetLogicalDescendants().OfType<ToggleSwitch>().Count(), Is.EqualTo(2), "Remember conversations and Confirm risky actions: Privacy Shield is always on");
+            Assert.That(privacyTab.GetLogicalDescendants().OfType<TextBlock>().Select(t => t.Text), Does.Contain(ConversationMemory.Title));
+            var voiceTab = PartsOf(settings).OfType<TabItem>().Single(t => (t.Header as TextBlock)?.Text == "Voice");
             Assert.That(voiceTab.GetLogicalDescendants().OfType<ToggleSwitch>().Count(), Is.EqualTo(2), "Listen for the wake word and Chimes");
 
             // OpenRouter and Custom keep a free-text model field.
             state.ProviderChoice = LLMProviderChoice.OpenRouter;
             settings.Rebuild();
             Avalonia.Threading.Dispatcher.UIThread.RunJobs();
-            Assert.That(settings.GetLogicalDescendants().OfType<TextBox>().Any(b => b.Text == state.OpenRouterModelId), Is.True);
+            Assert.That(PartsOf(settings).OfType<TextBox>().Any(b => b.Text == state.OpenRouterModelId), Is.True);
             foreach (var pick in OpenRouterCatalog.QuickPicks.Reverse())
             {
-                settings.GetLogicalDescendants().OfType<Button>().Single(b => b.Content as string == pick.Title)
+                PartsOf(settings).OfType<Button>().Single(b => b.Content as string == pick.Title)
                     .RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
                 Avalonia.Threading.Dispatcher.UIThread.RunJobs();
                 Assert.That(state.OpenRouterModelId, Is.EqualTo(pick.Id));
-                Assert.That(settings.GetLogicalDescendants().OfType<TextBox>().Any(b => b.Text == pick.Id), Is.True);
+                Assert.That(PartsOf(settings).OfType<TextBox>().Any(b => b.Text == pick.Id), Is.True);
             }
             state.ProviderChoice = LLMProviderChoice.Custom;
             settings.Rebuild();
             Avalonia.Threading.Dispatcher.UIThread.RunJobs();
-            Assert.That(settings.GetLogicalDescendants().OfType<TextBox>().Any(b => b.Text == state.CustomModelId), Is.True);
-            Assert.That(settings.GetLogicalDescendants().OfType<TextBox>().Any(b => b.Text == state.CustomBaseUrl), Is.True);
+            Assert.That(PartsOf(settings).OfType<TextBox>().Any(b => b.Text == state.CustomModelId), Is.True);
+            Assert.That(PartsOf(settings).OfType<TextBox>().Any(b => b.Text == state.CustomBaseUrl), Is.True);
 
             // The hidden list shows sites too, stored as hosts.
             state.ExcludedPrivacyApps = "1Password, online.mybank.com";
             settings.Rebuild();
             Avalonia.Threading.Dispatcher.UIThread.RunJobs();
-            var hiddenBox = settings.GetLogicalDescendants().OfType<TextBox>().Single(b => b.Name == "HiddenAppsAndSites");
+            var hiddenBox = PartsOf(settings).OfType<TextBox>().Single(b => b.Name == "HiddenAppsAndSites");
             Assert.That(hiddenBox.Text, Is.EqualTo("1Password, online.mybank.com"));
 
-            var lateOverlay = new OverlayWindow(screen);
+            var lateOverlay = new OverlayWindow(screen, state);
             lateOverlay.Show();
             var lateCard = new ReplyCardWindow(state, () => null, _ => { });
             lateCard.Show();
         });
+    }
+
+    private static UpdateNews.Means NewsMeans(AppState state, Action? onUpdate = null, Action? onPage = null) => new()
+    {
+        IsRightMoment = () => true,
+        IsPointerOnCard = () => false,
+        Show = card => state.UpdateCard = card,
+        Notes = () => Task.FromResult<UpdateNotes?>(new UpdateNotes("9.9.9", lines: ["It watches a window", "It is quicker"])),
+        CanUpdate = () => state.CanUpdateNow,
+        Update = () => { onUpdate?.Invoke(); return true; },
+        OpenPage = onPage ?? (() => { }),
+        Write = () => { },
+        Log = _ => { },
+        Recall = () => state.UpdateCards,
+        Remember = kept => state.UpdateCards = kept
+    };
+
+    /// <summary>The card is light over a dark desktop and dark over a light one. Its words and buttons stand out on both.</summary>
+    private static void TheReplyCardCanBeReadOnBothSurfaces(AppState state, ReplyCardWindow card)
+    {
+        static double Light(Color c)
+        {
+            static double Part(byte v) => v / 255.0 <= 0.04045 ? v / 255.0 / 12.92 : Math.Pow((v / 255.0 + 0.055) / 1.055, 2.4);
+            return 0.2126 * Part(c.R) + 0.7152 * Part(c.G) + 0.0722 * Part(c.B);
+        }
+        static Color Of(IBrush? brush) => ((ISolidColorBrush)brush!).Color;
+        static double Contrast(Color a, Color b) => (Math.Max(Light(a), Light(b)) + 0.05) / (Math.Min(Light(a), Light(b)) + 0.05);
+
+        foreach (bool light in new[] { true, false })
+        {
+            state.ReplyUseLightSurface = light;
+            card.Sync();
+            var surface = Of(((Border)card.Content!).Background);
+            Assert.That(Light(surface) > 0.5, Is.EqualTo(light));
+            Assert.That(Contrast(Of(card.GetLogicalDescendants().OfType<TextBlock>().First().Foreground), surface), Is.GreaterThan(4.5));
+            foreach (string label in new[] { "Copy", "Close" })
+                Assert.That(Contrast(Of(card.GetLogicalDescendants().OfType<Button>().Single(b => b.Content as string == label).Foreground), surface), Is.GreaterThan(4.5), $"{label}, light: {light}");
+            Assert.That(card.ActualThemeVariant, Is.EqualTo(light ? Avalonia.Styling.ThemeVariant.Light : Avalonia.Styling.ThemeVariant.Dark), "for the button under the pointer");
+        }
+    }
+
+    /// <summary>The card about an update: what is new, its buttons, and it makes room for typing and for a question.</summary>
+    private void TheCardAboutAnUpdateIsUnderTheBar()
+    {
+        var (state, guide) = NewState();
+        int updates = 0, pages = 0;
+        var bar = NewBar(state, guide);
+        var news = bar.News = new UpdateNews(NewsMeans(state, () => updates++, () => pages++));
+        void Settle() => Avalonia.Threading.Dispatcher.UIThread.RunJobs();
+        List<string?> Texts() => PartsOf(bar).OfType<TextBlock>().Where(t => t.IsEffectivelyVisible).Select(t => t.Text).ToList();
+        List<Button> Buttons() => PartsOf(bar).OfType<Button>().Where(b => b.IsEffectivelyVisible && b.Content is string).ToList();
+        void Press(string label) => Buttons().Single(b => b.Content as string == label).RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
+
+        state.CanUpdateItself = true;
+        news.ShowWhatIsOutAsync("v9.9.9").GetAwaiter().GetResult();
+        Settle();
+        Assert.That(Texts(), Is.SupersetOf(new[] { "Benson 9.9.9 is out", "It watches a window", "It is quicker" }));
+        Assert.That(Buttons().Select(b => b.Content), Is.EqualTo(new[] { "Later", "Update now", "Everything new in 9.9.9" }));
+
+        bar.EnterTypingMode();
+        Settle();
+        Assert.That(Texts(), Does.Not.Contain("Benson 9.9.9 is out"), "typing needs the room");
+        bar.ExitTypingMode(restoreFocus: false);
+        state.PendingConfirmation = new PendingConfirmation("Delete the file", "It goes for good", string.Empty);
+        Settle();
+        Assert.That(Texts(), Does.Not.Contain("Benson 9.9.9 is out"), "one question at a time");
+        state.PendingConfirmation = null;
+        Settle();
+        Assert.That(Texts(), Does.Contain("Benson 9.9.9 is out"));
+
+        Press("Everything new in 9.9.9");
+        Assert.That((pages, state.UpdateCard is not null), Is.EqualTo((1, true)), "reading more is not an answer");
+        Press("Update now");
+        Settle();
+        Assert.That(updates, Is.EqualTo(1));
+        Assert.That((Texts().Contains("Getting Benson 9.9.9\u2026"), Buttons().Count), Is.EqualTo((true, 0)));
+        news.UpdateFailed(wasRefused: true);
+        Settle();
+        Assert.That(Texts(), Does.Contain("Update refused"));
+        Assert.That(Buttons().Select(b => b.Content), Is.EqualTo(new[] { "OK" }), "nothing may point to it then");
+        Press("OK");
+        Settle();
+        Assert.That(state.UpdateCard, Is.Null);
+        Assert.That(Texts(), Does.Not.Contain("Update refused"));
+        bar.Close();
+    }
+
+    /// <summary>The Schedule page: make one, see what is missing, change it, pause it, run it now and delete it.</summary>
+    private static void TimedCommandsCanBeMadeAndChanged()
+    {
+        using var scheduler = new LocalScheduler();
+        var ran = new List<string>();
+        var window = new Window { Width = 600, Height = 700, Content = new SchedulePage(scheduler, item => ran.Add(item.Label)) };
+        window.Show();
+        void Settle() => Avalonia.Threading.Dispatcher.UIThread.RunJobs();
+        List<string?> Texts() => PartsOf(window).OfType<TextBlock>().Where(t => t.IsEffectivelyVisible).Select(t => t.Text).ToList();
+        TextBox Field(string name) => PartsOf(window).OfType<TextBox>().Single(t => Avalonia.Automation.AutomationProperties.GetName(t) == name);
+        void Press(string label)
+        {
+            PartsOf(window).OfType<Button>().Single(b => b.IsEffectivelyVisible && b.Content as string == label).RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
+            Settle();
+        }
+        void Choose(string label)
+        {
+            var more = PartsOf(window).OfType<Button>().Single(b => b.Flyout is MenuFlyout);
+            ((MenuFlyout)more.Flyout!).Items.OfType<MenuItem>().Single(i => i.Header as string == label).RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(MenuItem.ClickEvent));
+            Settle();
+        }
+        Settle();
+        Assert.That(Texts(), Is.SupersetOf(new[] { ScheduleText.Title, ScheduleText.EmptyTitle, ScheduleText.Footer }));
+
+        Press("New\u2026");
+        Press("Save");
+        Assert.That(Texts(), Does.Contain(ScheduleText.Of(ScheduleProblem.NothingToDo)));
+        Field("What Benson does or reminds you of").Text = "open my calendar";
+        PartsOf(window).OfType<ComboBox>().Single(c => c.Items.OfType<ComboBoxItem>().Any(i => i.Content as string == "Weekdays")).SelectedIndex = 2;
+        Settle();
+        Assert.That(Field("What Benson does or reminds you of").Text, Is.EqualTo("open my calendar"), "what was written stays");
+        Field("Time").Text = "9:15";
+        Press("Save");
+        var made = scheduler.Items.Single();
+        Assert.That((made.Command, made.Repeats), Is.EqualTo(("open my calendar", new ScheduleRepeat(ScheduleRepeat.Weekdays, 9, 15))));
+        Assert.That(Texts(), Does.Contain("open my calendar").And.Contain(ScheduleText.Detail(made)).And.Not.Contain(ScheduleText.EmptyTitle));
+
+        PartsOf(window).OfType<ToggleSwitch>().Single().IsChecked = false;
+        Settle();
+        Assert.That(scheduler.Items.Single().IsPaused, Is.True);
+        Assert.That(Texts().Any(t => t?.StartsWith("Off. ", StringComparison.Ordinal) == true), Is.True);
+        Choose("Run Now");
+        Assert.That(ran, Is.EqualTo(new[] { "open my calendar" }));
+        Choose("Edit\u2026");
+        Assert.That((Field("What Benson does or reminds you of").Text, Field("Time").Text), Is.EqualTo(("open my calendar", "09:15")));
+        Press("Cancel");
+        Choose("Delete");
+        Assert.That(scheduler.Items, Is.Empty);
+        Assert.That(Texts(), Does.Contain(ScheduleText.EmptyTitle));
+        window.Close();
     }
 
     [Test]
@@ -380,16 +825,20 @@ public sealed class BarSnapshotTests
             await session.Dispatch(() =>
             {
                 Save("ready", _ => { });
-                Save("mic-off", s => s.IsWakeListeningEnabled = false);
+                Save("mic-paused", s => s.IsListeningPausedForLock = true);
                 Save("open-mic", s => { s.IsWakeListeningEnabled = true; s.IsSessionAwake = true; });
                 Save("listening", s => { s.Phase = JarvisPhase.Listening; s.VoiceMeter.Update(0.6f); });
+                Save("update-ready", s => s.UpdateCard = new UpdateCard(UpdateCardKind.IsReady, new UpdateNotes("1.2.2", lines: ["It watches a window for you", "It is quicker"])));
                 Save("thinking", s => s.Phase = JarvisPhase.Thinking);
                 Save("working", s => { s.Phase = JarvisPhase.Acting; s.LiveStatusText = "Clicking"; });
                 Save("paused", s => { s.Phase = JarvisPhase.Acting; s.PausedByUserTakeover = true; });
+                Save("undo", s => s.ShowUndoChip("Typed text in Notes"));
                 Save("error", s => { s.Phase = JarvisPhase.Error; s.ErrorPillLabel = "Offline"; });
                 Save("confirm", s => { s.Phase = JarvisPhase.Confirming; s.PendingConfirmation = new PendingConfirmation("Send in Slack: design team", "Sends this message. Confirm before sending.", "See you all at six", IsMessage: true); });
+                Save("confirm-sensitive", s => { s.Phase = JarvisPhase.Confirming; s.PendingConfirmation = new PendingConfirmation("Send in Slack: design team", "It has private details in it, so have a look before it goes.", "The door code is 48213", IsMessage: true, IsSensitive: true); });
                 Save("confirm-plain", s => { s.Phase = JarvisPhase.Confirming; s.PendingConfirmation = new PendingConfirmation("Run shell: mv ~/Downloads/a.pdf ~/Receipts", "Non-read-only shell command requires confirmation", "mv ~/Downloads/*.pdf ~/Documents/Receipts", Purpose: "Move the two PDFs into Receipts"); });
-                Save("confirm-command", s => { s.Phase = JarvisPhase.Confirming; s.PendingConfirmation = new PendingConfirmation("Run shell: rm -rf ~/old", "Potentially destructive, privileged, or data-exfiltrating shell", "rm -rf ~/old\n" + string.Join('\n', Enumerable.Range(1, 9).Select(i => $"echo step {i}"))); });
+                Save("confirm-unknown", s => { s.Phase = JarvisPhase.Confirming; s.PendingConfirmation = new PendingConfirmation("Run shell: tidyup --all", "Non-read-only shell command requires confirmation", "tidyup --all"); });
+                Save("confirm-command", s => { s.Phase = JarvisPhase.Confirming; s.PendingConfirmation = new PendingConfirmation("Run shell: rm -rf ~/old", "Command requested in web-tainted session (prompt-injection guard)", "rm -rf ~/old\n" + string.Join('\n', Enumerable.Range(1, 9).Select(i => $"echo step {i}"))); });
             }, CancellationToken.None);
         }
         finally

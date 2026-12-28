@@ -9,6 +9,8 @@ public enum LLMProviderChoice: String, CaseIterable, Identifiable, Codable, Send
     case anthropic = "anthropic"
     case openAI = "openai"
     case openRouter = "openrouter"
+    /// OpenAI on the user's ChatGPT plan, signed in to instead of paid for by key (`ChatGPTPlanClient`).
+    case chatGPT = "chatgpt"
     case custom = "custom"
 
     public var id: String { rawValue }
@@ -19,9 +21,13 @@ public enum LLMProviderChoice: String, CaseIterable, Identifiable, Codable, Send
         case .anthropic: return "Anthropic"
         case .openAI: return "OpenAI"
         case .openRouter: return "OpenRouter"
+        case .chatGPT: return "ChatGPT"
         case .custom: return "Custom"
         }
     }
+
+    /// Where it stands in a list of providers: OpenAI is there once, and its API key or the ChatGPT plan is chosen inside.
+    public var listed: LLMProviderChoice { self == .chatGPT ? .openAI : self }
 }
 
 public enum JarvisPhase: String, Sendable, Equatable {
@@ -135,7 +141,7 @@ struct CommandBarShortcut {
 
     var warning: String? {
         guard isFailed, let selected else { return nil }
-        return "Benson couldn’t register \(selected.name). Another app may be using it. Choose a different shortcut, or type to Benson from its menu."
+        return "\(AssistantName.current) couldn’t register \(selected.name). Another app may be using it. Choose a different shortcut, or type to \(AssistantName.current) from its menu."
     }
 }
 
@@ -162,17 +168,24 @@ enum QuestionAnswer: Equatable {
     case none
     /// It sounded like a yes and is being checked: the button is pressed in.
     case heard
+    /// A clear yes was said, and nothing has followed it so far. It looks like `yes` already.
+    case coming
     /// The button turns green and a tick is drawn on it.
     case yes(always: Bool)
     case leaving(always: Bool)
+    /// The other button turns red, with a cross.
+    case no(isLeaving: Bool)
 
     static let tickSeconds = 0.30
+    static let leastTickSeconds = 0.12
     static let leaveSeconds = 0.15
 
     var isYes: Bool { isYesOnce || isYesAlways }
-    var isYesOnce: Bool { self == .yes(always: false) || self == .leaving(always: false) }
+    var isYesOnce: Bool { self == .coming || self == .yes(always: false) || self == .leaving(always: false) }
     var isYesAlways: Bool { self == .yes(always: true) || self == .leaving(always: true) }
-    var isLeaving: Bool { self == .leaving(always: false) || self == .leaving(always: true) }
+    var isNo: Bool { self == .no(isLeaving: false) || self == .no(isLeaving: true) }
+    var isGiven: Bool { (isYes || isNo) && self != .coming }
+    var isLeaving: Bool { self == .leaving(always: false) || self == .leaving(always: true) || self == .no(isLeaving: true) }
 }
 
 public struct PendingConfirmation: Sendable, Equatable {
@@ -190,6 +203,8 @@ public struct PendingConfirmation: Sendable, Equatable {
     public let plain: PlainWords?
     /// Benson's own question about the message.
     public let question: String?
+    /// `SafetyRisk.isMinor`.
+    public let isMinor: Bool
 
     public init(
         summary: String,
@@ -200,8 +215,10 @@ public struct PendingConfirmation: Sendable, Equatable {
         isMessage: Bool = false,
         isSensitive: Bool = false,
         plain: PlainWords? = nil,
-        question: String? = nil
+        question: String? = nil,
+        isMinor: Bool = false
     ) {
+        self.isMinor = isMinor
         self.summary = summary
         self.reason = reason
         self.commandPreview = commandPreview
@@ -453,17 +470,20 @@ public final class CursorOverlayState: ObservableObject {
 }
 
 /// Isolated ~20 Hz listening voice-level state so following the voice moves ONLY the rings of Benson's mark
-/// while `phase == .listening` (0% idle cost when sleeping, thinking, or acting).
+/// while `phase == .listening`, and the wave on a card that waits for an answer (0% idle cost when sleeping, thinking, or acting).
 @MainActor
 public final class VoiceMeterState: ObservableObject {
     public static let shared = VoiceMeterState()
 
     @Published public var level: Float = 0
+    /// The last few levels, the newest first: a wave shows them side by side.
+    private(set) var recent: [Float] = [0, 0, 0]
 
     private init() {}
 
     public func update(_ raw: Float) {
         let clamped: Float = raw.isFinite ? min(1, max(0, raw)) : 0
+        recent = clamped == 0 ? [0, 0, 0] : [clamped] + recent.dropLast()
         if abs(level - clamped) > 0.002 || (clamped == 0 && level != 0) || (clamped == 1 && level != 1) {
             level = clamped
         }
@@ -485,7 +505,9 @@ public final class AppState: ObservableObject {
     /// Turned on with its key: `isSessionAwake` until it is turned off, however long that is (`OnOff`).
     var staysOn = false
     /// The microphone is off, but Benson is on: a task goes on, and you can type.
-    @Published public var isMuted = false
+    @Published public var isMuted = false {
+        didSet { if oldValue, !isMuted { WakeAndSTTManager.shared.microphoneIsWantedAgain() } }
+    }
     /// Said by the bar for a moment, where it would otherwise be gone.
     @Published var barNote: String?
     private var barNoteTask: Task<Void, Never>?
@@ -494,7 +516,7 @@ public final class AppState: ObservableObject {
         didSet {
             UserDefaults.standard.set(isWakeListeningEnabled, forKey: "jarvis.wakeListeningEnabled")
             // Off is off, and on starts with the microphone on.
-            if oldValue != isWakeListeningEnabled { isMuted = false }
+            if oldValue != isWakeListeningEnabled { isMuted = false; OnOff.comesBackMuted = false }
         }
     }
     /// Set while the microphone cannot be started, so the failure is visible instead of only logged.
@@ -518,6 +540,7 @@ public final class AppState: ObservableObject {
     /// Voice ID has just taken what was said for someone else's voice. The bar says so, or it would look as if Benson
     /// had stopped working.
     @Published public private(set) var isVoiceIDRejectionShown = false
+    private(set) var voiceIDRejectionNote = ""
 
     /// Backwards-compatible accessors routed to isolated `PopoverMetricsState` (zero `AppState` invalidations!).
     public var lastHeardPreview: String {
@@ -530,7 +553,13 @@ public final class AppState: ObservableObject {
     }
 
     /// Shown ONLY when Jarvis asks a clarifying question, answers a factual question, explains a drawing, or hits an error.
-    @Published public var replyText: String? = nil
+    @Published public var replyText: String? = nil {
+        didSet { if replyText != oldValue { replyTip = nil } }
+    }
+    /// What stands small under the reply (`Tip`), and goes with it.
+    @Published private(set) var replyTip: String?
+    /// The button on the reply belongs to a tip, so nothing is lost when the reply goes.
+    var isReplyButtonATips: Bool { replyTip != nil || Tip.allCases.contains { $0.text == replyText } }
     /// The reply is heard and not shown as well (`SpokenReplyPolicy`).
     @Published public private(set) var isReplyOnlySpoken = false
     /// The reply as the card shows it.
@@ -576,26 +605,43 @@ public final class AppState: ObservableObject {
     }
     /// What the user asked about the open card, and the answers. They stand below it.
     @Published var cardTalk = CardTalk.State()
-    /// The question that just got a yes, while its card shows the tick. What was asked for goes ahead meanwhile.
+    /// The question that was just answered, while its card shows the tick or the cross. The task goes on meanwhile.
     @Published private(set) var answeredQuestion: PendingConfirmation?
     @Published private(set) var questionAnswer: QuestionAnswer = .none
     /// The question whose card is on the screen, answered or not.
     var questionOnScreen: PendingConfirmation? { pendingConfirmation ?? answeredQuestion }
+    /// An answer said out loud is heard: the microphone is on.
+    var hearsAnswers: Bool { isWakeListeningEnabled && !isMuted && !isListeningPausedForLock }
 
     /// The live words sound like a yes, or no longer do. The button shows it at once, before it is certain.
     func soundsLikeYes(_ does: Bool) {
         let answer: QuestionAnswer = does ? .heard : .none
-        guard pendingConfirmation != nil, questionAnswer != answer else { return }
+        // The live words come late: a clear yes may have turned the button green already.
+        guard pendingConfirmation != nil, questionAnswer != answer, questionAnswer != .coming else { return }
         questionAnswer = answer
     }
 
-    /// Call before the question goes, so that its card never blinks.
-    func showYes(always: Bool) {
+    /// A clear yes was said: the button turns green at once, a moment before the yes counts. It goes back when more follows.
+    func yesIsComing(_ does: Bool) {
+        guard pendingConfirmation != nil, (questionAnswer == .coming) != does else { return }
+        questionAnswer = does ? .coming : .none
+        greenSince = does ? .now : nil
+    }
+    private var greenSince: ContinuousClock.Instant?
+
+    /// Call these before the question goes, so that its card never blinks.
+    func showYes(always: Bool) { show(.yes(always: always), then: .leaving(always: always)) }
+    func showNo() { show(.no(isLeaving: false), then: .no(isLeaving: true)) }
+
+    private func show(_ answer: QuestionAnswer, then leaving: QuestionAnswer) {
         guard let question = pendingConfirmation else { return }
-        questionAnswer = .yes(always: always)
+        // The tick is there already when the yes was seen coming.
+        let shown = questionAnswer == .coming ? greenSince.map { (ContinuousClock.now - $0) / .seconds(1) } ?? 0 : 0
+        let rest = max(QuestionAnswer.leastTickSeconds, QuestionAnswer.tickSeconds - shown)
+        questionAnswer = answer
         answeredQuestion = question
         Task { @MainActor [weak self] in
-            for (seconds, next) in [(QuestionAnswer.tickSeconds, QuestionAnswer.leaving(always: always)), (QuestionAnswer.leaveSeconds, .none)] {
+            for (seconds, next) in [(rest, leaving), (QuestionAnswer.leaveSeconds, .none)] {
                 try? await Task.sleep(for: .seconds(seconds))
                 // Another question has taken its place.
                 guard let self, self.pendingConfirmation == nil, self.answeredQuestion == question else { return }
@@ -649,7 +695,7 @@ public final class AppState: ObservableObject {
     /// The undo chip after its press: held in while things are taken back, then a tick.
     @Published private(set) var undoAnswer: QuestionAnswer = .none
     @Published public var isUndoHoverPaused: Bool = false
-    /// C15: Active zero-token local screen watcher summary (nil when none active).
+    /// What Benson keeps an eye on (`WatchDesk`). nil when nothing.
     @Published public var activeWatcherSummary: String? = nil
     /// Voice screen recording state + optional countdown seconds.
     @Published public var isScreenRecording: Bool = false
@@ -725,6 +771,8 @@ public final class AppState: ObservableObject {
     @Published public var updateStatus: UpdateStatus = .idle
     /// The version Benson was updated to right before this start.
     @Published public var updatedToVersion: String?
+    /// The card about an update, under the bar (`UpdateNews`).
+    @Published var updateCard: UpdateCard?
     /// "Update automatically": install new releases on quit or when idle. Off until the user says yes; Benson then only
     /// tells them about new releases.
     @Published public var updatesAutomatically: Bool {
@@ -733,7 +781,19 @@ public final class AppState: ObservableObject {
 
     // Persisted preferences (non-secret)
     @Published public var providerChoice: LLMProviderChoice {
-        didSet { UserDefaults.standard.set(providerChoice.rawValue, forKey: "jarvis.providerChoice") }
+        didSet {
+            UserDefaults.standard.set(providerChoice.rawValue, forKey: "jarvis.providerChoice")
+            if providerChoice.listed == .openAI { UserDefaults.standard.set(providerChoice == .chatGPT, forKey: Self.openAIUsesPlanKey) }
+            // The model goes with the choice. Without this, the next start took somebody new for somebody who had always
+            // worked with Haiku, and changed their model.
+            if providerChoice == .openRouter { UserDefaults.standard.set(openRouterModelID, forKey: "jarvis.openRouter.modelID") }
+        }
+    }
+    private static let openAIUsesPlanKey = "jarvis.openAI.usesPlan"
+    /// Takes a provider from a list that has OpenAI once. How OpenAI was used last, by key or on the plan, comes back.
+    public func pickProvider(_ picked: LLMProviderChoice) {
+        let usedPlan = UserDefaults.standard.object(forKey: Self.openAIUsesPlanKey) as? Bool
+        providerChoice = picked == .openAI && (usedPlan ?? (hasChatGPTSignIn && !hasOpenAIKey)) ? .chatGPT : picked
     }
     /// Fast, Balanced or Thorough (stored as Lowest, Medium or High). Any other level is folded into the nearest
     /// of the three, so an old saved value or a spoken "max effort" can never select a level with no setting.
@@ -745,10 +805,14 @@ public final class AppState: ObservableObject {
                 reasoningEffort = folded
             }
             UserDefaults.standard.set(reasoningEffort.rawValue, forKey: "jarvis.reasoningEffort")
+            if SimpleEffortLevel(effort: oldValue) == .fast, reasoningEffort != oldValue { Tips.shared.wasUsed(.balanced) }
         }
     }
     @Published public var wakeWord: String {
-        didSet { UserDefaults.standard.set(wakeWord, forKey: "jarvis.wakeWord") }
+        didSet {
+            UserDefaults.standard.set(wakeWord, forKey: "jarvis.wakeWord")
+            AssistantName.follow(wakeWord: wakeWord)
+        }
     }
     /// "Personal memory" and "Skills" in Settings. Off means nothing new is saved and nothing saved is used or sent.
     @Published public var usesMemory: Bool {
@@ -966,6 +1030,31 @@ public final class AppState: ObservableObject {
     public var activeOpenRouterRouting: OpenRouterRouting {
         providerChoice == .openRouter ? OpenRouterPrivacyStore.shared.routing(forModel: openRouterModelID) : .off
     }
+    /// The model on the user's ChatGPT plan, one of `chatGPTModels`.
+    @Published public var chatGPTModelID: String {
+        didSet { UserDefaults.standard.set(chatGPTModelID, forKey: "jarvis.chatGPT.modelID") }
+    }
+    /// Sooner answers that use more of the plan. Only some models have it.
+    @Published public var chatGPTFastMode: Bool {
+        didSet { UserDefaults.standard.set(chatGPTFastMode, forKey: "jarvis.chatGPT.fastMode") }
+    }
+    /// What the signed-in account may use, from the last time OpenAI was asked.
+    @Published public internal(set) var chatGPTModels: [ChatGPTPlanModel]
+    public var chatGPTModel: ChatGPTPlanModel? { chatGPTModels.first { $0.id == chatGPTModelID } }
+
+    var chatGPTPlanOptions: ChatGPTPlanOptions {
+        ChatGPTPlanOptions(
+            offeredEfforts: chatGPTModel?.efforts ?? [],
+            fastMode: chatGPTFastMode && chatGPTModel?.offersFastMode == true
+        )
+    }
+    /// Takes over a new list, and another model when the chosen one is no longer on it.
+    func takeChatGPTModels(_ models: [ChatGPTPlanModel]) {
+        chatGPTModels = models
+        ChatGPTPlanCatalog.save(models)
+        chatGPTModelID = ChatGPTPlanCatalog.selection(chatGPTModelID, in: models)
+    }
+
     @Published public var customBaseURL: String {
         didSet { UserDefaults.standard.set(customBaseURL, forKey: "jarvis.custom.baseURL") }
     }
@@ -981,6 +1070,7 @@ public final class AppState: ObservableObject {
     @Published public var hasAnthropicKey: Bool = false
     @Published public var hasCustomKey: Bool = false
     @Published public var hasOpenRouterKey: Bool = false
+    @Published public var hasChatGPTSignIn: Bool = false
     @Published public var hasJevKey: Bool = false
     @Published public var hasGeminiDecisionKey: Bool = false
     /// Who judges whether a sentence with Benson's name in it was said to Benson (`JevClient`). An OpenRouter key is
@@ -999,7 +1089,7 @@ public final class AppState: ObservableObject {
         CloudTranscriptionPolicy.provider(hasOpenRouterKey: hasOpenRouterKey, hasOpenAIKey: hasOpenAIKey, hasGroqKey: hasGroqKey)
     }
 
-    /// The mode actually in effect: a cloud mode without any cloud key stays on this Mac.
+    /// The mode actually in effect: without any cloud key, speech stays on this Mac.
     public var effectiveTranscriptionMode: TranscriptionMode {
         cloudTranscriptionProvider == nil ? .local : transcriptionMode
     }
@@ -1029,11 +1119,13 @@ public final class AppState: ObservableObject {
         let savedProvider = LLMProviderChoice(rawValue: defaults.string(forKey: "jarvis.providerChoice") ?? "")
         self.providerChoice = (savedProvider == nil || savedProvider == .auto) ? .anthropic : savedProvider!
         self.reasoningEffort = SimpleEffortLevel.startingEffort(saved: defaults.string(forKey: "jarvis.reasoningEffort"))
-        self.wakeWord = defaults.string(forKey: "jarvis.wakeWord") ?? "benson"
+        let wakeWord = defaults.string(forKey: "jarvis.wakeWord") ?? "benson"
+        self.wakeWord = wakeWord
+        AssistantName.follow(wakeWord: wakeWord)
         self.openMicMinutes = OpenMicWindow.choice(
             closestTo: defaults.object(forKey: "jarvis.openMicMinutes") as? Int ?? OpenMicWindow.defaultMinutes
         )
-        self.enableChimes = defaults.object(forKey: "jarvis.enableChimes") as? Bool ?? true
+        self.enableChimes = defaults.object(forKey: "jarvis.enableChimes") as? Bool ?? SoundCuePlayer.areOnByDefault
         self.updatesAutomatically = defaults.bool(forKey: "jarvis.updatesAutomatically")
         self.usesMemory = defaults.object(forKey: JarvisMemoryStore.isOnKey) as? Bool ?? true
         self.persona = Persona(rawValue: defaults.string(forKey: Persona.choiceKey) ?? "") ?? .none
@@ -1050,7 +1142,7 @@ public final class AppState: ObservableObject {
         self.hasCompletedOnboarding = defaults.object(forKey: "jarvis.hasCompletedOnboarding") as? Bool ?? false
         self.useSpeakerVerification = defaults.object(forKey: "jarvis.useSpeakerVerification") as? Bool ?? false
         self.useSpeechEnhancement = defaults.object(forKey: "jarvis.useSpeechEnhancement") as? Bool ?? false
-        self.transcriptionMode = TranscriptionMode(rawValue: defaults.string(forKey: TranscriptionMode.defaultsKey) ?? "") ?? .local
+        self.transcriptionMode = TranscriptionMode(saved: defaults.string(forKey: TranscriptionMode.defaultsKey))
         self.pushToTalkTrigger = PushToTalkTrigger(rawValue: defaults.string(forKey: "jarvis.pushToTalkTrigger") ?? "") ?? .off
         self.pushToTalkMode = PushToTalkMode(rawValue: defaults.string(forKey: "jarvis.pushToTalkMode") ?? "") ?? .command
         self.enableSystemAudioEar = defaults.object(forKey: "jarvis.enableSystemAudioEar") as? Bool ?? false
@@ -1068,7 +1160,15 @@ public final class AppState: ObservableObject {
         self.openAIDeepModel = "gpt-6.1-sol"
         self.anthropicFastModel = "claude-haiku-5-5"
         self.anthropicDeepModel = "claude-sonnet-5-6"
-        self.openRouterModelID = defaults.string(forKey: "jarvis.openRouter.modelID") ?? OpenRouterCatalog.defaultModel
+        let routerModel = OpenRouterCatalog.startingModel(
+            saved: defaults.string(forKey: "jarvis.openRouter.modelID"),
+            workedWithOpenRouter: savedProvider == .openRouter && defaults.bool(forKey: "jarvis.hasCompletedOnboarding")
+        )
+        self.openRouterModelID = routerModel
+        if savedProvider == .openRouter { defaults.set(routerModel, forKey: "jarvis.openRouter.modelID") }
+        self.chatGPTModels = ChatGPTPlanCatalog.saved(in: defaults)
+        self.chatGPTModelID = defaults.string(forKey: "jarvis.chatGPT.modelID") ?? ChatGPTPlanCatalog.preferredModelID
+        self.chatGPTFastMode = defaults.bool(forKey: "jarvis.chatGPT.fastMode")
         self.customBaseURL = defaults.string(forKey: "jarvis.custom.baseURL") ?? "https://openrouter.ai/api/v1"
         self.customModelID = defaults.string(forKey: "jarvis.custom.modelID") ?? "anthropic/claude-haiku-5-5"
         self.customCoordinateSpace = ModelCoordinateSpace(rawValue: defaults.string(forKey: "jarvis.custom.coordinateSpace") ?? "") ?? .auto
@@ -1235,6 +1335,7 @@ public final class AppState: ObservableObject {
         hasAnthropicKey = KeychainStore.exists(.anthropic)
         hasCustomKey = KeychainStore.exists(.custom)
         hasOpenRouterKey = KeychainStore.exists(.openRouter)
+        hasChatGPTSignIn = KeychainStore.exists(.chatGPT)
         hasJevKey = KeychainStore.exists(.jev)
         hasGeminiDecisionKey = KeychainStore.exists(.geminiDecision)
         hasGroqKey = KeychainStore.exists(.groq)
@@ -1599,7 +1700,7 @@ public final class AppState: ObservableObject {
             self.phase = .sleeping
             self.liveStatusText = ""
             self.showReply(
-                "Offline Demo\nBenson listens **100% locally**, draws right over your screen, and pauses this card while you hover to copy or scroll. Add an API key (or local Ollama) whenever you're ready!",
+                "Offline Demo\n\(AssistantName.current) listens **100% locally**, draws right over your screen, and pauses this card while you hover to copy or scroll. Add an API key (or local Ollama) whenever you're ready!",
                 autoHideAfter: 6.0,
                 speak: false,
                 anchor: boxCenter
@@ -1705,6 +1806,35 @@ public final class AppState: ObservableObject {
                 scheduleReplyAutoHide(after: readTime)
             }
         }
+    }
+
+    /// Hangs a hint on the reply that is showing. Without one it comes up by itself. False when there is no place for it.
+    func show(_ tip: Tip) -> Bool {
+        guard questionOnScreen == nil, !isReplyStreaming else { return false }
+        var follow: (@MainActor () -> Void)?
+        if tip == .balanced {
+            follow = { [weak self] in
+                self?.reasoningEffort = SimpleEffortLevel.balanced.effort
+                self?.appendLog("Effort: Balanced, from the tip")
+            }
+        }
+        guard let reply = replyText else {
+            // It is no answer, so "say that again" does not mean it.
+            let last = lastReplyText
+            showReply(tip.text, autoHideAfter: 12, speak: false, actionLabel: tip.button, action: follow)
+            lastReplyText = last
+            return true
+        }
+        // One button is enough, and a reply that is only heard has no card.
+        guard replyCardText != nil, replyActionLabel == nil else { return false }
+        replyAction = follow
+        replyActionLabel = tip.button
+        replyTip = tip.text
+        AccessibilityAnnouncer.announce(tip.text)
+        let reading = ReadingTime.seconds(for: "\(reply)\n\(tip.text)")
+        replyReadUntil = Date().addingTimeInterval(reading)
+        if !isReplyHoverPaused { scheduleReplyAutoHide(after: reading + (tip.button == nil ? 0 : 3)) }
+        return true
     }
 
     public func clearLastReply() {
@@ -1892,8 +2022,9 @@ public final class AppState: ObservableObject {
 
     static let voiceIDRejectionSeconds = 6.0
 
-    func showVoiceIDRejection() {
+    func showVoiceIDRejection(_ note: String = "Voice ID: not you?") {
         voiceIDRejectionTask?.cancel()
+        voiceIDRejectionNote = note
         isVoiceIDRejectionShown = true
         voiceIDRejectionTask = Task { @MainActor [weak self] in
             try? await Task.sleep(for: .seconds(Self.voiceIDRejectionSeconds))

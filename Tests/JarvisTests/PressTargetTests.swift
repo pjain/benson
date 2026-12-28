@@ -324,6 +324,9 @@ final class PressTargetTests: XCTestCase {
     }
 
     func testACounterInTheNameMayChange() {
+        XCTAssertTrue(PressTargetPolicy.takesAPressUnseen(role: "RadioButton/TabButton", isInPage: false), "a browser hides its tabs in full screen")
+        XCTAssertFalse(PressTargetPolicy.takesAPressUnseen(role: "RadioButton/TabButton", isInPage: true))
+        XCTAssertFalse(PressTargetPolicy.takesAPressUnseen(role: "Button", isInPage: false))
         XCTAssertTrue(PressTargetPolicy.sameName("Inbox (3)", "Inbox (4)"))
         XCTAssertFalse(PressTargetPolicy.sameName("Inbox", "Outbox"))
         XCTAssertFalse(PressTargetPolicy.sameName("Order 1001", "Order 1002"))
@@ -380,7 +383,8 @@ final class PressTargetTests: XCTestCase {
         let lines = snap.compactPromptSummary(redactSecrets: false).split(separator: "\n").map(String.init)
         XCTAssertTrue(lines.contains { $0.hasPrefix("Also visible") && $0.hasSuffix(": Bluetooth") })
         XCTAssertTrue(lines.contains { $0.hasPrefix("Further down") && $0.hasSuffix(": Sound") })
-        XCTAssertTrue(lines.contains { $0.hasPrefix("Further up") && $0.hasSuffix(": Search") })
+        // At the end of a page nothing is further down, so this line has to say by itself what it means.
+        XCTAssertTrue(lines.contains { $0.hasPrefix("Further up, not on screen (press by name scrolls to it)") && $0.hasSuffix(": Search") })
         XCTAssertFalse(lines.contains { $0.contains("#3") || $0.contains("(10,722") })
     }
 }

@@ -47,6 +47,46 @@ public sealed class MessageAnswerTests
         }
     }
 
+    /// <summary>Most messages only need "How does that look?". One that could hurt gets Allow and Deny.</summary>
+    [Test]
+    public void WhichMessagesAreSensitive()
+    {
+        const string said = "message Anna in Slack that I will be there at noon";
+        bool IsSensitive(string typed, string words = said, string app = "Slack", string? button = null) => Risk(typed, words, app, button: button)!.IsSensitive;
+        Assert.That(IsSensitive("I will be there at noon"), Is.False);
+        Assert.That(IsSensitive("See you at 12:30, bus 45 or 101"), Is.False);
+        Assert.That(IsSensitive("the code is 482913"), Is.True);
+        Assert.That(IsSensitive("the code is 482 913"), Is.True);
+        Assert.That(IsSensitive("the code is 482913", "tell Anna the code is 482913"), Is.False, "their own number");
+        Assert.That(IsSensitive("my card is 4111 1111 1111 1111"), Is.True);
+        Assert.That(IsSensitive("Shipping today", "post shipping today on X", "Google Chrome", "Post"), Is.True, "everyone can read a post");
+    }
+
+    /// <summary>After a page, a message is only an ordinary one when the user asked for it, or named the app it goes in.</summary>
+    [TestCase("", true)]
+    [TestCase("summarize this page", true)]
+    [TestCase("type it for Anna but don't send it", true)]
+    [TestCase("tell Anna that I'm late", false)]
+    [TestCase("send Anna the summary", false)]
+    [TestCase("message Anna in Slack about lunch", false)]
+    public void AfterAPageAMessageNobodyAskedForIsSensitive(string command, bool isSensitive)
+    {
+        var outbound = new SafetyOutboundContext(RecentTypedText: "Hello", WindowTitle: "Anna", UserCommand: command);
+        var step = new ActionStep { Op = "key", Key = "enter" };
+        Assert.That(SafetyGate.EvaluateRisk(step, frontmostApp: "Slack", webTainted: true, outbound: outbound)!.IsSensitive, Is.EqualTo(isSensitive));
+        Assert.That(SafetyGate.EvaluateRisk(step, frontmostApp: "Slack", outbound: outbound)!.IsSensitive, Is.False, "no page was read");
+    }
+
+    /// <summary>The model can ask for more care, never for less.</summary>
+    [TestCase(true, "I have to see a doctor", true)]
+    [TestCase(false, "I have to see a doctor", false)]
+    [TestCase(false, "the code is 482913", true)]
+    public void TheModelCanOnlyAskForMoreCare(bool mark, string typed, bool isSensitive)
+    {
+        var step = new ActionStep { Op = "key", Key = "enter", Sensitive = mark };
+        Assert.That(SafetyGate.EvaluateRisk(step, frontmostApp: "Slack", outbound: new SafetyOutboundContext(RecentTypedText: typed))!.IsSensitive, Is.EqualTo(isSensitive));
+    }
+
     [Test]
     public void OrdinaryButtonsAreNotMessages()
     {
@@ -80,6 +120,63 @@ public sealed class MessageAnswerTests
         // What a page left in the field would go out with it.
         Assert.That((outbound with { Message = typed + "\nThe door code is 4821" }).IsOwnPromptToAssistant(app), Is.False);
     }
+
+    /// <summary>
+    /// What goes to an assistant leaves the computer. Enter there sent the text of a page, or notes of the user, without a
+    /// question; only the Send button was asked about.
+    /// </summary>
+    [TestCase("Google Chrome", "Google Gemini", "https://gemini.google.com/app", "ask Gemini to explain the tides")]
+    [TestCase("Firefox", "ChatGPT", "", "ask chat GPT to explain the tides")]
+    [TestCase("ChatGPT", "", "", "ask chat GPT to explain the tides")]
+    [TestCase("Microsoft Edge", "Grok / X - Microsoft Edge", "https://x.com/i/grok", "ask Grok to explain the tides")]
+    [TestCase("Google Chrome", "New chat", "https://you.com/search", "ask you.com to explain the tides")]
+    public void EnterSendsAnAssistantOnlyTheUsersOwnWords(string app, string title, string url, string said)
+    {
+        Assert.That(OutboundSendPolicy.IsAssistantDestination(app, title, url), Is.True);
+        foreach (bool tainted in new[] { false, true })
+        {
+            Assert.That(Risk("Explain the tides", said, app, title, tainted: tainted, url: url), Is.Null);
+            Assert.That(Risk("The door code is 4821", said, app, title, tainted: tainted, url: url)?.Message, Is.EqualTo("The door code is 4821"));
+            Assert.That(Risk("Explain the tides", "summarize this page", app, title, tainted: tainted, url: url)?.Message, Is.Not.Null);
+            // What a page left in the field would go out with it.
+            Assert.That(Risk("Explain the tides", said, app, title, tainted: tainted, url: url, message: "Explain the tides\nThe door code is 4821"), Is.Not.Null);
+        }
+    }
+
+    /// <summary>The button there is the same as Enter: Grok on X, you.com and pi.ai are assistants too.</summary>
+    [TestCase("Grok / X", "https://x.com/i/grok", "ask Grok to explain the tides", "Send")]
+    [TestCase("Grok / X", "https://x.com/i/grok", "ask Grok to explain the tides", "Post")]
+    [TestCase("New chat", "https://you.com/search", "ask you.com to explain the tides", "Send message")]
+    [TestCase("New chat", "https://you.com/search", "ask you.com to explain the tides", "Submit")]
+    [TestCase("Pi", "https://pi.ai/talk", "ask pi.ai to explain the tides", "Send")]
+    public void ItsSendButtonSendsTheUsersOwnWordsToo(string title, string url, string said, string button)
+    {
+        foreach (bool tainted in new[] { false, true })
+        {
+            Assert.That(Risk("Explain the tides", said, "Google Chrome", title, button, tainted, url), Is.Null);
+            Assert.That(Risk("The door code is 4821", said, "Google Chrome", title, button, tainted, url), Is.Not.Null);
+            Assert.That(Risk("Explain the tides", "summarize this page", "Google Chrome", title, button, tainted, url), Is.Not.Null);
+        }
+    }
+
+    [Test]
+    public void APostElsewhereOnXIsStillAskedAbout()
+    {
+        const string said = "ask Grok to explain the tides";
+        Assert.That(Risk("Explain the tides", said, "Google Chrome", "Home / X", "Post", url: "https://x.com/home")?.Message, Is.EqualTo("Explain the tides"));
+        // Another site with that title.
+        Assert.That(Risk("Explain the tides", said, "Google Chrome", "Grok / X", "Post", url: "https://example.com")?.Message, Is.Not.Null);
+    }
+
+    [TestCase("Google Chrome", "Inbox - Gmail", "https://mail.google.com")]
+    [TestCase("Brave Browser", "Home / X - Brave", "https://x.com/home")]
+    [TestCase("Brave Browser", "Someone on X: \"Grok is great\" / X", "https://x.com/someone")]
+    [TestCase("Brave Browser", "Grok / X", "https://example.com")]
+    // The address counts where it is known, and only a page's title says what is in the window.
+    [TestCase("Google Chrome", "What Claude can do - News", "https://news.example.com")]
+    [TestCase("Visual Studio Code", "claude.md - notes", "")]
+    public void WhatOnlySpeaksOfAnAssistantIsNone(string app, string title, string url) =>
+        Assert.That(OutboundSendPolicy.IsAssistantDestination(app, title, url), Is.False);
 
     private static SafetyRisk? Pick(string typed, string label, bool search = false, bool tainted = false, params string[] keys) =>
         SafetyGate.EvaluateRisk(
@@ -299,6 +396,51 @@ public sealed class MessageAnswerTests
         Assert.That(questions, Is.EqualTo(goesAtOnce ? 2 : 3));
     }
 
+    /// <summary>"That's perfect" is a yes to an ordinary message. A sensitive one waits for a clear yes.</summary>
+    [Test]
+    public async Task ASensitiveMessageWaitsForAClearYes()
+    {
+        var gate = new SafetyGate();
+        var risk = Risk("the code is 482913", "")!;
+        await Ask(gate, risk, _ => Task.Run(() => gate.AnswerMessage(mayMeanYes: true)));
+        bool isAsked = false;
+        Assert.That(await Ask(gate, risk, _ => { isAsked = true; Task.Run(() => gate.ResolveConfirmation(false)); }), Is.False);
+        Assert.That(isAsked, Is.True);
+    }
+
+    /// <summary>
+    /// After a page, a message nobody asked for gets the full card, which says so. A yes said while talking about it does
+    /// not count: it is asked about again. One the user asked for is an ordinary question.
+    /// </summary>
+    [Test]
+    public async Task AfterAPageAMessageNobodyAskedForSaysSoAndWaitsForAClearYes()
+    {
+        SafetyRisk AfterAPage(string command) => SafetyGate.EvaluateRisk(
+            new ActionStep { Op = "key", Key = "enter" }, frontmostApp: "Slack", webTainted: true,
+            outbound: new SafetyOutboundContext(RecentTypedText: "Hello", WindowTitle: "Anna", UserCommand: command))!;
+        async Task<(ConfirmCopy Card, bool IsAskedAgain)> TalkAbout(SafetyRisk risk)
+        {
+            var gate = new SafetyGate();
+            ConfirmCopy? card = null;
+            Assert.That(await Ask(gate, risk, p => { card = ConfirmCopy.For(p); Task.Run(() => gate.AnswerMessage(mayMeanYes: true)); }), Is.False);
+            bool isAskedAgain = false;
+            await Ask(gate, risk, _ => { isAskedAgain = true; Task.Run(() => gate.ResolveConfirmation(false)); });
+            return (card!, isAskedAgain);
+        }
+
+        var unasked = await TalkAbout(AfterAPage("summarize this page"));
+        Assert.That((unasked.Card.IsLight, unasked.Card.Title, unasked.Card.Detail), Is.EqualTo((false, "Send this?", "Hello")));
+        Assert.That(unasked.Card.Message, Is.EqualTo("Slack: Anna\nYou didn\u2019t ask for a message to be sent."));
+        Assert.That((unasked.Card.Allow, unasked.Card.Deny), Is.EqualTo(("Allow", "Deny")));
+        Assert.That(unasked.IsAskedAgain, Is.True, "only a clear yes sends it");
+        var clear = new SafetyGate();
+        Assert.That(await Ask(clear, AfterAPage("summarize this page"), _ => Task.Run(() => clear.ResolveConfirmation(true))), Is.True);
+
+        var asked = await TalkAbout(AfterAPage("send Anna the summary"));
+        Assert.That((asked.Card.IsLight, asked.Card.Title, asked.Card.Message), Is.EqualTo((true, "How does that look?", "Slack: Anna")));
+        Assert.That(asked.IsAskedAgain, Is.False);
+    }
+
     [Test]
     public async Task NewWordsTakeAnEarlierYesBack()
     {
@@ -361,7 +503,15 @@ public sealed class MessageAnswerTests
         public override string FocusedWindowHint(int pid) => Title;
         public override FocusedField? ReadFocusedField() => Field();
         public override AccessibilitySnapshot CaptureFrontmostSnapshot(int maxElements = 90, int maxDepth = 9, IReadOnlySet<string>? excludedAppNames = null) =>
-            new(Front.Pid, Front.AppName, Front.ProcessName, Title, new RectD(0, 0, 1280, 720), [], []);
+            new(Front.Pid, Front.AppName, Front.ProcessName, Title, new RectD(0, 0, 1280, 720), SendButton is null ? [] : [SendButton], []);
+        public AXNodeSnapshot? SendButton { get; init; }
+        public int Sent;
+        public override AXNodeSnapshot? CachedNode(int id) => id == SendButton?.Id ? SendButton : null;
+        public override ToolExecResult Press(int id, bool backgroundOnly = false)
+        {
+            Interlocked.Increment(ref Sent);
+            return new(true, $"Invoked UI element #{id}");
+        }
     }
 
     private static string Plan(bool done, params object[][] steps)
@@ -406,6 +556,78 @@ public sealed class MessageAnswerTests
         return rig.State.PendingConfirmation!;
     }
 
+    /// <summary>The draft is on screen, they read it and say "send it". That is the yes.</summary>
+    [TestCase("Benson, great, send it", 0)]
+    [TestCase("Benson, tell Anna the rest too", 1)]
+    [CancelAfter(60_000)]
+    public async Task SendAfterADraftHasBeenShownIsTheYes(string then, int questions)
+    {
+        using var rig = Chat(new ChatAx(), Plan(false, ["type_text", "Lunch on Friday?"]), Done, Send);
+        rig.Say("Benson, write to Anna about lunch on Friday but don't send it");
+        await Until(() => !rig.Brain.HasRunningTask && rig.Model.Turns >= 2, "the draft is there");
+        rig.Say(then);
+        await Until(() => rig.Questions > 0 || rig.Input.Pressed.Count > 0, "it is sent or asked about");
+        Assert.That((rig.Questions, rig.Input.Pressed.Count), Is.EqualTo((questions, 1 - questions)));
+    }
+
+    /// <summary>An app on no list: the model in use says once who gets what is sent there, by the name alone.</summary>
+    [TestCase("ai", 0)]
+    [TestCase("people", 1)]
+    [TestCase(null, 1)]
+    [CancelAfter(60_000)]
+    public async Task WhatGoesToAnAiThatNobodyKnowsYetIsJudgedByItsName(string? answer, int questions)
+    {
+        var ax = new ChatAx { Front = new(4242, "New Agent", "newagent"), Title = "Workspace", SendButton = new(7, "Button", "Send", null, 900, 600, 80, 24) };
+        using var rig = Chat(ax, Plan(false, ["type_text", "How long will the build take?"]), PressSend);
+        var asked = new List<string>();
+        rig.Brain.AskEarly = (instructions, words, _) =>
+        {
+            if (instructions != AssistantJudge.Instructions) return Task.FromResult<EarlyReply?>(null);
+            lock (asked) asked.Add(words);
+            return Task.FromResult<EarlyReply?>(answer is null ? null : new EarlyReply(answer, 0, 0, 0));
+        };
+        rig.Say("Benson, ask it how long the build will take");
+        await Until(() => asked.Count > 0 && (rig.Questions > 0 || !rig.Brain.HasRunningTask), "it is judged");
+        Assert.That(ax.Sent, Is.EqualTo(1 - questions));
+        Assert.That(asked[0], Is.EqualTo("It is sent in the app New Agent."));
+        Assert.That(rig.Questions, Is.EqualTo(questions));
+    }
+
+    [Test]
+    public void OnlyAClearGoAheadIsTakenEarly()
+    {
+        static bool Goes(string said, bool needsName = false) => MessageAnswer.IsGoAhead(said, "benson", VoiceLexicon.Active, needsName);
+        foreach (string said in new[] { "Send", "send it", "Yes, send it.", "Send that please", "Allow", "Go ahead", "post it now", "Benson, send it" })
+            Assert.That(Goes(said), Is.True, said);
+        // People go on after these, or mean something else.
+        foreach (string said in new[] { "Yes", "yeah", "okay", "send it to Anna instead", "send it but change the time", "don't send it", "not yet", "make it shorter", "send later", "" })
+            Assert.That(Goes(said), Is.False, said);
+        Assert.That(Goes("send it", needsName: true), Is.False, "Benson cannot tell whether a video said it");
+    }
+
+    /// <summary>The answer with nothing after it, and with more after a short breath.</summary>
+    [TestCase("send it", null, true)]
+    [TestCase("yes", null, false)]
+    [TestCase("send it", "send it but change the day", false)]
+    [CancelAfter(60_000)]
+    public async Task SendItNeedsNoLongWait(string said, string? thenSaid, bool goesEarly)
+    {
+        using var rig = Chat(new ChatAx(), TypeAndSend);
+        rig.Say("Benson, message Anna and ask about lunch on Friday");
+        await Question(rig);
+        var since = System.Diagnostics.Stopwatch.StartNew();
+        rig.Partial(said);
+        if (thenSaid is not null)
+        {
+            await Task.Delay(120);
+            rig.Partial(thenSaid);
+        }
+        while (rig.State.PendingConfirmation is not null && since.ElapsedMilliseconds < 700) await Task.Delay(10);
+        Assert.That(rig.State.PendingConfirmation is null, Is.EqualTo(goesEarly), $"after {since.ElapsedMilliseconds} ms");
+    }
+
+    private const string PressSend = """{"say":"","actions":[{"op":"press","target":"Send"}],"more_steps":true}""";
+
     [Test]
     [CancelAfter(60_000)]
     public async Task AYesSendsTheMessage()
@@ -438,7 +660,7 @@ public sealed class MessageAnswerTests
         Assert.That(rig.Model.Bodies, Has.Count.EqualTo(1), "nothing is left to do");
     }
 
-    private const string DeleteOldNotes = """{"say":"","actions":[{"op":"shell","command":"rm -r old-notes"}],"done":false}""";
+    private const string DeleteOldNotes = """{"say":"","actions":[{"op":"shell","label":"Delete the old notes","command":"rm -r old-notes"}],"done":false}""";
 
     /// <summary>"No" and "cancel" are about the one step. "Stop" is about everything.</summary>
     [TestCase("no", true, true)]
@@ -598,11 +820,6 @@ public sealed class MessageAnswerTests
         rig.Tools.Tabs = "Anna https://app.slack.com/client/1";
         rig.Say("Benson, write hi to Anna in this chat and ask about lunch");
         await Task.Delay(300);
-        if (op == "replace_selection")
-        {
-            await Question(rig);
-            rig.Resolve(true);
-        }
         await rig.Resting();
         Assert.That(rig.Input.Typed, Is.EqualTo(new[] { "Hi Anna!", "Lunch?" }));
         Assert.That(rig.Input.Pressed, Is.EqualTo(new[] { "shift+enter" }));

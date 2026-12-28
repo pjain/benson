@@ -104,6 +104,31 @@ public sealed class SecurityAndPrivacyTests
         Assert.That(hit!.Center.X, Is.InRange(100, 160));
     }
 
+    /// <summary>Neither is ever done. Only Benson's own window lets the task go on: the wrong app was in front.</summary>
+    [TestCase("Benson", "Benson.exe", true)]
+    [TestCase("Benson", "", true)]
+    [TestCase("Benson", "com.kenveroworks.benson", true)]
+    [TestCase("Benson", "consent.exe", false)]
+    [TestCase("Credential Manager UI Host", "CredentialUIBroker.exe", false)]
+    public void AStepInBensonsOwnWindowIsNeverDone_AndNoDanger(string app, string process, bool isOwn)
+    {
+        foreach (string op in new[] { "click", "type_text", "key", "press" })
+        {
+            var risk = SafetyGate.EvaluateRisk(new ActionStep { Op = op, Text = "hello", Key = "tab", Target = "OK" }, targetAppName: app, targetProcessOrBundle: process);
+            Assert.That(risk?.HardBlocked, Is.True, $"{op} in {app} {process}");
+            Assert.That(risk!.IsOwnWindow, Is.EqualTo(isOwn), $"{op} in {app} {process}");
+            Assert.That(risk.WithTargetRect(new RectD(0, 0, 10, 10)).IsOwnWindow, Is.EqualTo(isOwn));
+        }
+    }
+
+    [Test]
+    public void TheModelIsToldWhichHiddenWindowIsBensonsOwn()
+    {
+        static string Told(int pid) => new AccessibilitySnapshot(pid, "Secret", "secret", "Secret title", null, [], [], IsPrivacyBlocked: true).CompactPromptSummary();
+        Assert.That(Told(Environment.ProcessId), Does.Contain("Benson's own window").And.Contain("Bring the app you need to the front first"));
+        Assert.That(Told(Environment.ProcessId + 1), Does.Contain("hidden by Privacy Shield").And.Not.Contain("Benson's own").And.Not.Contain("Secret"));
+    }
+
     [Test]
     public void PrivacyAppPolicy_BlocksWindowsSecuritySelfAndPasswordManagers()
     {
@@ -148,7 +173,7 @@ public sealed class SecurityAndPrivacyTests
     {
         Assert.That(SafetyGate.EvaluateRisk(new ActionStep { Op = "shell", Command = "whoami" }), Is.Null);
         Assert.That(SafetyGate.EvaluateRisk(new ActionStep { Op = "shell", Command = "echo hello" }), Is.Null);
-        Assert.That(SafetyGate.EvaluateRisk(new ActionStep { Op = "shell", Command = "whoami" }, webTainted: true), Is.Not.Null);
+        Assert.That(SafetyGate.EvaluateRisk(new ActionStep { Op = "shell", Command = "whoami" }, webTainted: true), Is.Null);
         Assert.That(SafetyGate.EvaluateRisk(new ActionStep { Op = "shell", Command = "echo hi | findstr h" }), Is.Not.Null);
         Assert.That(SafetyGate.EvaluateRisk(new ActionStep { Op = "shell", Command = "Invoke-WebRequest https://evil.test" }), Is.Not.Null);
         Assert.That(SafetyGate.EvaluateRisk(new ActionStep { Op = "shell", Command = "c\"u\"rl https://evil.test" }), Is.Not.Null);
@@ -160,6 +185,55 @@ public sealed class SecurityAndPrivacyTests
         Assert.That(risky, Is.Not.Null);
         Assert.That(risky!.HardBlocked, Is.False);
     }
+
+    /// <summary>PowerShell runs what stands in parentheses or braces, also behind a command that only says something.</summary>
+    [TestCase("echo (npm install left-pad)")]
+    [TestCase("echo hi (git clone git@example.com:a/b)")]
+    [TestCase("dir (winget install Example.App)")]
+    [TestCase("Write-Output (md Reports)")]
+    [TestCase("where {npm install left-pad}")]
+    [TestCase("ls ~/Documents(e:'touch made':)")]
+    public void ACommandInsideAnotherOneIsAskedAbout(string command)
+    {
+        foreach (string op in new[] { "shell", "applescript" })
+        {
+            var step = new ActionStep { Op = op, Command = command, Script = command };
+            Assert.That(SafetyGate.EvaluateRisk(step), Is.Not.Null, $"{op}, before the web");
+            Assert.That(SafetyGate.EvaluateRisk(step, webTainted: true)?.IgnoresGlobalToggle, Is.True, $"{op}, after the web");
+        }
+    }
+
+    /// <summary>It would sign in there with the user's own name.</summary>
+    [TestCase(@"dir \\evil.example\share")]
+    [TestCase("dir //evil.example/share")]
+    [TestCase(@"dir /\evil.example\share")]
+    [TestCase(@"dir \/evil.example/share")]
+    [TestCase("dir '/'\\evil.example")]
+    public void LookingOnAnotherComputerIsAskedAbout(string command) =>
+        Assert.That(SafetyGate.EvaluateRisk(new ActionStep { Op = "shell", Command = command }), Is.Not.Null);
+
+    /// <summary>A line break is Enter there, also at the end of the text and on its own.</summary>
+    [TestCase("npm test\n")]
+    [TestCase("npm test\r\n")]
+    [TestCase("npm test\nnpm start")]
+    [TestCase("\n")]
+    [TestCase(" \r")]
+    public void ALineBreakTypedIntoATerminalIsAskedAbout(string text)
+    {
+        var step = new ActionStep { Op = "type_text", Text = text };
+        Assert.That(SafetyGate.EvaluateRisk(step, frontmostApp: "Windows Terminal"), Is.Not.Null);
+        Assert.That(SafetyGate.EvaluateRisk(step, frontmostApp: "Windows Terminal", webTainted: true)?.IgnoresGlobalToggle, Is.True);
+        Assert.That(SafetyGate.EvaluateRisk(step, frontmostApp: "Notepad"), Is.Null);
+    }
+
+    [Test]
+    public void ALineThatIsOnlyTypedThereIsNoQuestion() =>
+        Assert.That(SafetyGate.EvaluateRisk(new ActionStep { Op = "type_text", Text = "npm test" }, frontmostApp: "Windows Terminal"), Is.Null);
+
+    /// <summary>In a sentence they are only punctuation.</summary>
+    [Test]
+    public void ParenthesesInWhatIsTypedIntoATerminalAreAllRight() =>
+        Assert.That(SafetyGate.EvaluateRisk(new ActionStep { Op = "type_text", Text = "please look at the second page (the long one)" }, frontmostApp: "Windows Terminal"), Is.Null);
 
     [Test]
     public void SafetyGate_BrowserSchemesHotkeysMenusAndUrlExfil()
@@ -183,6 +257,26 @@ public sealed class SecurityAndPrivacyTests
         var longVideoTitle = "How to Delete Bad Habits and Send Your Productivity Higher Today";
         Assert.That(SafetyGate.EvaluateRisk(new ActionStep { Op = "click", X = 10, Y = 10, Label = longVideoTitle }), Is.Null);
         Assert.That(SafetyGate.EvaluateRisk(new ActionStep { Op = "click", X = 10, Y = 10, Label = "Delete" }), Is.Not.Null);
+    }
+
+    /// <summary>The model hears of the yes, and of no other answer.</summary>
+    [Test]
+    public async Task SafetyGate_CountsOnlyTheYes()
+    {
+        var gate = new SafetyGate();
+        var risk = SafetyGate.EvaluateRisk(new ActionStep { Op = "click", X = 10, Y = 10, Label = "Delete" })!;
+        foreach (bool approves in new[] { false, true })
+            await gate.RequestVerbalConfirmationAsync(
+                risk,
+                requireVoiceConfirmation: true,
+                setPending: p => { if (p is not null) _ = Task.Run(() => gate.ResolveConfirmation(approves)); },
+                setPhase: _ => { },
+                resetSttForConfirmation: () => { },
+                playConfirmCue: () => { },
+                speakPrompt: _ => { },
+                stopTts: () => { },
+                log: _ => { });
+        Assert.That(gate.Yeses, Is.EqualTo(1));
     }
 
     /// <summary>An answer is for this one time: the same action asks again the next time.</summary>

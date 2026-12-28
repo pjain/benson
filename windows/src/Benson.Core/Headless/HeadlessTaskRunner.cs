@@ -133,7 +133,6 @@ public static class HeadlessTaskRunner
         var tts = new SilentTtsPlayer();
         var parakeet = new UnavailableParakeetStt();
         var overlay = new HeadlessOverlayHost();
-        var watcher = new LocalWatcherManager(state, platform.Vision, cues);
         var guide = new GuideModeController(state, platform.Vision, cues, overlay);
 
         using var orchestrator = new JarvisOrchestrator(
@@ -142,7 +141,6 @@ public static class HeadlessTaskRunner
             safety,
             journal,
             memory,
-            watcher,
             guide,
             platform.Accessibility,
             platform.Input,
@@ -246,7 +244,6 @@ public static class HeadlessTaskRunner
             orchestrator.Trace = null;
             orchestrator.TaskFinished -= OnFinished;
             state.PropertyChanged -= OnStateChanged;
-            try { watcher.StopWatcher(silent: true); } catch { }
             try { guide.Stop(completed: false); } catch { }
             try { state.FlushLogNow(); } catch { }
         }
@@ -260,7 +257,6 @@ public static class HeadlessTaskRunner
             if (reply.Length == 0) reply = null;
         }
 
-        try { watcher.Dispose(); } catch { }
         try { guide.Dispose(); } catch { }
 
         return new HeadlessRunReport(

@@ -114,6 +114,7 @@ public sealed class ScreenWatch(
     private const int OwnMovementLastsMs = 6000;
     /// <summary>What changes this soon after a step may still be its work.</summary>
     private const int LateMs = 4000;
+    private const int RestOfAnswerMs = 800;
     private const int PictureAfterMs = 300;
     private const int NewBoxMs = 300;
     private const int OpenBoxMs = 500;
@@ -123,7 +124,9 @@ public sealed class ScreenWatch(
     private const int ThinList = 8;
     private const int MostWindows = 4;
 
-    private readonly IWaitClock _clock = clock ?? new RealClock();
+    private readonly IWaitClock _clock = clock ?? RealTime;
+    internal static IWaitClock RealTime { get; } = new RealClock();
+    internal IWaitClock Clock => _clock;
     private readonly List<(AXNodeSnapshot Spot, int Times)> _ownSpots = [];
     private readonly Dictionary<RectD, (long First, long Last, int Times)> _busyTiles = [];
     private readonly List<(string Name, AXNodeSnapshot Node)> _came = [];
@@ -196,7 +199,7 @@ public sealed class ScreenWatch(
         _askedFor.Clear();
         _playing.Clear();
         _lastPrint = null;
-        if (_earlier is { } last && (last.Seen.Pid != shown.Pid || last.Seen.WindowTitle != shown.WindowTitle))
+        if (_earlier is { } last && !ScreenChange.IsSameWindow(last.Seen, shown))
         {
             _ownTiles.Clear();
             _ownSpots.Clear();
@@ -291,7 +294,7 @@ public sealed class ScreenWatch(
     }
 
     /// <summary>The same line, and one mostly over the other: a text that counts gets wider and narrower, and moves with that.</summary>
-    private static bool SameSpot(AXNodeSnapshot a, AXNodeSnapshot b) =>
+    internal static bool SameSpot(AXNodeSnapshot a, AXNodeSnapshot b) =>
         (a.Key is not null && a.Key == b.Key) ||
         (a.Role == b.Role && Math.Abs(a.Y - b.Y) <= 4 && Math.Abs(a.H - b.H) <= 4 && Math.Min(a.X + a.W, b.X + b.W) - Math.Max(a.X, b.X) >= 0.5 * Math.Min(a.W, b.W));
 
@@ -603,7 +606,7 @@ public sealed class ScreenWatch(
     }
 
     private bool OtherWindow() =>
-        _now.Pid != _before.Pid || _now.WindowTitle != _before.WindowTitle || (_now.WindowFrame is { } a && _before.WindowFrame is { } b && a != b);
+        !ScreenChange.IsSameWindow(_now, _before) || (_now.WindowFrame is { } a && _before.WindowFrame is { } b && a != b);
 
     private static AXNodeSnapshot? Focused(AccessibilitySnapshot s) => s.Nodes.FirstOrDefault(n => n.IsFocused);
 
@@ -701,6 +704,15 @@ public sealed class ScreenWatch(
             Read();
         }
         await SettleAsync(ct).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Before the fresh eyes look, when the user has already heard "done". An app may answer in two parts: the tick at
+    /// once, and the row that then leaves the list a moment later. With the picture from in between, they call that a gap.
+    /// </summary>
+    public async Task AwaitRestOfAnswerAsync(CancellationToken ct)
+    {
+        if (RestOfAnswerMs - SinceInput is > 0 and var left) await _clock.SleepAsync((int)left, ct).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -1254,9 +1266,8 @@ public sealed class ScreenWatch(
         !TargetResolver.IsSwitch(node) || _pressedSwitches.Add(node.Key ?? node.Role + "|" + node.Title);
 
     /// <summary>
-    /// The option of a list that was opened just now: the one with exactly these words, else the only one that holds them,
-    /// once it stands still. One that is further down in the list than what shows will do as well. Without one, the options
-    /// there are.
+    /// The option of a list that was opened just now: the one with exactly these words, wherever it is in the list, else the
+    /// only one that is called something longer, once it stands still. Without one, the options there are.
     /// </summary>
     /// <param name="openFrom">The control whose list was open before this step.</param>
     /// <param name="wheel">Turns the wheel over a point by so many clicks, up when there are less than none.</param>
@@ -1277,9 +1288,10 @@ public sealed class ScreenWatch(
             if (offered.Exists(n => n.InPopup)) offered.RemoveAll(n => !n.InPopup);
             // When nothing comes, it may have been there before.
             var known = offered.Count == 0 && IsQuiet ? controls.Where(n => n.InPopup).ToList() : offered;
-            var option = TargetResolver.OptionCalled(words, known, anywhere: true) is { Ties: 0 } only ? only.Node : null;
+            var match = TargetResolver.OptionCalled(words, known, anywhere: true) is { Ties: 0 } only ? only : null;
+            var option = match?.Node;
             if (option is not null && last is not null && SameName(option, last) && SamePlace(option, last))
-                return wheel is null || SideCutOff(option, offered) == 0 ? new(option, NamesOf(offered)) : await ScrollToOptionAsync(option.Title, offered, wheel, ct).ConfigureAwait(false);
+                return match!.Fit != NameFit.Same && await BetterOptionAsync(words, match.Fit, offered, wheel, ct).ConfigureAwait(false) is { } better ? better : wheel is null || SideCutOff(option, offered) == 0 ? new(option, NamesOf(offered)) : await ScrollToOptionAsync(option.Title, offered, wheel, ct).ConfigureAwait(false);
             last = option;
             bool wasAsked = offered.Count == askedWith;
             bool isOver = _clock.NowMs - start >= limit || interrupted() || (option is null && IsQuiet);
@@ -1296,6 +1308,19 @@ public sealed class ScreenWatch(
             were = offered.Count;
             await _clock.SleepAsync(SamePlaceMs, ct).ConfigureAwait(false);
         }
+    }
+
+    /// <summary>
+    /// What the rest of the list has instead of the only option in view that is called something longer: "Zell" may be further
+    /// down than "Upper Zell". Null when that one is what is meant.
+    /// </summary>
+    private async Task<FoundOption?> BetterOptionAsync(string words, NameFit inView, List<AXNodeSnapshot> offered, Action<PointD, int>? wheel, CancellationToken ct)
+    {
+        List<AXNodeSnapshot> all = [.. offered, .. ax.FurtherDown(MostEntries).Where(n => n is { IsOutOfView: true, CanBeUsed: true })];
+        // One that begins with the words is most likely it. To have them somewhere in its name does for no more than a guess.
+        bool isGuess = inView == NameFit.Inside;
+        if (all.Count == offered.Count) return isGuess && wheel is not null ? await ScrollToOptionAsync(words, offered, wheel, ct).ConfigureAwait(false) : null;
+        return TargetResolver.OptionCalled(words, all, anywhere: true) is { } best && (best.Fit > inView || (isGuess && best.Ties > 0)) ? new(best.Ties == 0 ? best.Node : null, NamesOf(all)) : null;
     }
 
     /// <summary>
@@ -1346,8 +1371,11 @@ public sealed class ScreenWatch(
                 int clicks = Math.Max(1, (int)((area.Height - row) / step)) + (isBack ? (int)Math.Round(down / step) : 0);
                 var now = await TurnAsync(way * clicks).ConfigureAwait(false);
                 if (_now.Nodes.Any(n => n.Key is not null && around[n.Key].Any(y => Math.Abs(y - n.Y) > 2)))
-                    // The page has moved, and the list with it.
-                    return new(null, NamesOf(met), HasClosed: (await TurnAsync(-way * clicks).ConfigureAwait(false)).Count == 0);
+                {
+                    // The page has moved, and the list with it: this is all there is of the list.
+                    var back = await TurnAsync(-way * clicks).ConfigureAwait(false);
+                    return new(TargetResolver.OptionCalled(words, back, anywhere: true) is { Ties: 0 } there ? there.Node : null, NamesOf(met), HasClosed: back.Count == 0);
+                }
                 if (now.Count == 0) return new(null, NamesOf(met), HasClosed: true);
                 if (AreSame(now, shown)) break;
                 if (clicks > 1 && !now.Exists(IsMet))
@@ -1781,6 +1809,7 @@ public sealed class ScreenWatch(
     private bool Matters(ScreenChange change)
     {
         if (_now.Pid != _seen.Pid || _now.Dialogs.Count > _seen.Dialogs.Count) return true;
+        change = change.WithoutOtherSigns();
         if (change.Appeared.Count + change.Gone.Count > 0 && !IsOnlyRenamed(change, byItself: SinceInput > LateMs)) return true;
         // Text that is new where there was none: a page that fills up. Text that changes in its place is not.
         return _now.Nodes.Count(n => change.NewText.Contains(n.Title.Trim()) && !_seen.Nodes.Any(s => SameSpot(s, n))) >= 2;
@@ -1871,7 +1900,7 @@ public sealed class ScreenWatch(
     /// <summary>One number for everything in a reading, whatever the order. What moves by itself is left out.</summary>
     private ulong HashOf(AccessibilitySnapshot s)
     {
-        ulong sum = Mix(14695981039346656037UL, s.WindowTitle) + Mix(1469598103934665603UL, s.Grid) + (ulong)s.Pid * 1099511628211UL + (ulong)s.Dialogs.Count;
+        ulong sum = Mix(14695981039346656037UL, ScreenChange.WordsOf(s.WindowTitle)) + Mix(1469598103934665603UL, s.Grid) + (ulong)s.Pid * 1099511628211UL + (ulong)s.Dialogs.Count;
         foreach (var n in s.Nodes)
         {
             if (MovesByItself(n)) continue;

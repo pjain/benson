@@ -69,6 +69,13 @@ public enum RequestedSitePolicy {
         return low
     }
 
+    /// Whose address it is: "example.co.uk" for "accounts.example.co.uk".
+    static func site(of host: String) -> String {
+        let labels = canonical(host).split(separator: ".").map(String.init)
+        let size = twoLabelSuffixes.contains(labels.suffix(2).joined(separator: ".")) ? 3 : 2
+        return labels.suffix(size).joined(separator: ".")
+    }
+
     private static func isSameOrSubdomain(_ host: String, of domain: String) -> Bool {
         host == domain || host.hasSuffix(".\(domain)")
     }

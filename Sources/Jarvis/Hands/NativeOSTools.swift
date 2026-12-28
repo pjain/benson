@@ -154,32 +154,61 @@ public enum NativeOSTools {
         }
         if let app = NSRunningApplication(processIdentifier: target.pid) {
             app.activate()
-            // The desktop slides over first; the app lists only the windows of the one in front.
-            if isHere == nil { usleep(500_000) }
+            // A tab behind another counts as a window that is somewhere else. Otherwise the desktop slides over first, and the
+            // app lists only the windows of the one in front.
+            if isHere == nil, AccessibilityEngine.shared.isTrusted(prompt: false), AccessibilityEngine.shared.showTab(called: target.title, of: target.pid) != true {
+                usleep(500_000)
+            }
         }
         if AccessibilityEngine.shared.isTrusted(prompt: false) {
-            let appEl = AXUIElementCreateApplication(target.pid)
-            AXUIElementSetMessagingTimeout(appEl, 0.20)
-            var winsRef: CFTypeRef?
-            if AXUIElementCopyAttributeValue(appEl, kAXWindowsAttribute as CFString, &winsRef) == .success,
-               let axWins = winsRef as? [AXUIElement] {
-                for axWin in axWins {
-                    var titleRef: CFTypeRef?
-                    let axTitle = (AXUIElementCopyAttributeValue(axWin, kAXTitleAttribute as CFString, &titleRef) == .success)
-                        ? (titleRef as? String ?? "")
-                        : ""
-                    if !target.title.isEmpty && axTitle.caseInsensitiveCompare(target.title) == .orderedSame {
-                        _ = AXUIElementPerformAction(axWin, kAXRaiseAction as CFString)
-                        break
-                    } else if !q.isEmpty && axTitle.lowercased().contains(q) {
-                        _ = AXUIElementPerformAction(axWin, kAXRaiseAction as CFString)
-                        break
-                    }
+            let engine = AccessibilityEngine.shared, open = engine.windows(of: target.pid)
+            if let there = open.first(where: { !target.title.isEmpty && $0.title.caseInsensitiveCompare(target.title) == .orderedSame })
+                ?? OpenWindows.index(of: target.title, among: open.map(\.title)).map({ open[$0] }) {
+                _ = AXUIElementPerformAction(there.element, kAXRaiseAction as CFString)
+            } else if engine.showTab(called: target.title, of: target.pid) != true {
+                if let there = open.first(where: { $0.title.lowercased().contains(q) }) {
+                    _ = AXUIElementPerformAction(there.element, kAXRaiseAction as CFString)
+                } else if !target.title.isEmpty, let front = open.first?.title, !front.isEmpty {
+                    // What comes next would be typed into the wrong one.
+                    return ToolExecResult(ok: false, output: "\"\(target.title.prefix(60))\" did not come forward. In front in \(target.appName) is \"\(front.prefix(60))\"")
                 }
             }
         }
         let label = target.title.isEmpty ? target.appName : "\(target.appName): \"\(target.title.prefix(60))\""
         return ToolExecResult(ok: true, output: "Focused window: \(label)")
+    }
+
+    /// Brings one certain window forward. Several can have the same title, and a title can hold a sign that moves, so it is
+    /// found by its place and its words.
+    static func bringForward(_ window: WindowSummary) async -> Bool {
+        guard let app = NSRunningApplication(processIdentifier: window.pid), !app.isTerminated else { return false }
+        @Sendable func words(_ title: String) -> [Substring] { title.lowercased().split { !$0.isLetter && !$0.isNumber } }
+        @Sendable func raise() async -> Bool {
+            await Task.detached(priority: .high) {
+                let engine = AccessibilityEngine.shared
+                guard engine.isTrusted(prompt: false) else { return false }
+                let wanted = words(window.title)
+                let same = engine.windows(of: window.pid).filter { words($0.title) == wanted }
+                let there = same.count < 2 ? same.first : same.first {
+                    engine.frameAttr($0.element).map { abs($0.minX - window.bounds.minX) < 3 && abs($0.minY - window.bounds.minY) < 3 } ?? false
+                } ?? same.first
+                guard let there else { return engine.showTab(called: window.title, of: window.pid) == true }
+                if there.isMinimized { AXUIElementSetAttributeValue(there.element, kAXMinimizedAttribute as CFString, kCFBooleanFalse) }
+                AXUIElementSetAttributeValue(there.element, kAXMainAttribute as CFString, kCFBooleanTrue)
+                return AXUIElementPerformAction(there.element, kAXRaiseAction as CFString) == .success
+            }.value
+        }
+        // Raised first, so no other window of that app shows for a moment.
+        var isRaised = await raise()
+        app.activate()
+        // On another desktop, the app lists it only once that desktop is there.
+        let end = ProcessInfo.processInfo.systemUptime + 1.5
+        while !isRaised, ProcessInfo.processInfo.systemUptime < end {
+            try? await Task.sleep(nanoseconds: 60_000_000)
+            isRaised = await raise()
+        }
+        for _ in 0..<15 where NSWorkspace.shared.frontmostApplication?.processIdentifier != window.pid { try? await Task.sleep(nanoseconds: 20_000_000) }
+        return isRaised && NSWorkspace.shared.frontmostApplication?.processIdentifier == window.pid
     }
 
     // MARK: - Apple Shortcuts (/usr/bin/shortcuts)

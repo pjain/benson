@@ -1,4 +1,5 @@
 using Benson.Core.Brain;
+using Benson.Core.Security;
 using NUnit.Framework;
 using static Benson.Tests.ScriptedApp;
 using Piece = Benson.Tests.WritingModel.Piece;
@@ -67,6 +68,23 @@ public sealed class DeclinedStepTests
         Assert.That(desk.App.Pressed, Is.Empty);
         Assert.That(desk.Replies, Is.EqualTo(new[] { "Okay, I didn\u2019t do it." }));
         Assert.That(task.Outcome, Is.EqualTo(TaskRunOutcome.Declined));
+    }
+
+    /// <summary>The model said that nobody had been asked. Only the step that the yes was for has the note.</summary>
+    [Test, CancelAfter(30_000)]
+    public async Task AYesIsToldToTheModel()
+    {
+        using var desk = new LoopTests.Desk(n => n == 1 ? Plan(DeleteAndRename) : [new(0, Finished)]) { SaysYes = true };
+        desk.App.Set(Button("Delete permanently", 100, 100), Button("Rename", 300, 100));
+        desk.App.WhenPressed = n => desk.App.Add(Text($"{n.Title} has worked", 100, 300));
+
+        await desk.Do("delete the old photos for good and rename the album");
+
+        Assert.That(desk.App.Pressed, Is.EqualTo(new[] { "Delete permanently", "Rename" }), desk.Told());
+        Assert.That(desk.Questions, Has.Count.EqualTo(1), desk.Told());
+        string told = desk.Model.Asked(2);
+        Assert.That(told.Split(SafetyGate.SaidYesDetail), Has.Length.EqualTo(2), told);
+        Assert.That(told.IndexOf(SafetyGate.SaidYesDetail, StringComparison.Ordinal), Is.LessThan(told.LastIndexOf("OK press", StringComparison.Ordinal)), told);
     }
 
     /// <summary>Whoever stops in front of "Confirm transfer" without a word is asked about it. Not when the user did not want it.</summary>

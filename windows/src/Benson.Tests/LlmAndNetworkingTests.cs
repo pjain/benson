@@ -75,7 +75,7 @@ public sealed class LlmAndNetworkingTests
         Assert.That(local, Is.EqualTo(0.0));
         var schema = JarvisPrompts.GetExecuteBatchSchemaNode();
         var ops = schema["properties"]!["actions"]!["items"]!["properties"]!["op"]!["enum"]!.AsArray();
-        Assert.That(ops.Count, Is.EqualTo(36));
+        Assert.That(ops.Count, Is.EqualTo(50));
         Assert.That(ops.Select(o => (string)o!), Has.None.EqualTo("wait_ms").And.None.EqualTo("wait_for"), "every step waits for its own control");
         // Models write the fields in this order: the steps first, so that the first one runs early, and what is not asked for is left out.
         Assert.That(schema["properties"]!.AsObject().Select(p => p.Key).Take(4), Is.EqualTo(new[] { "ignore", "sleep_listening", "plan", "actions" }));

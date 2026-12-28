@@ -1,6 +1,7 @@
 using Benson.Core.Abstractions;
 using Benson.Core.Models;
 using Benson.Core.Security;
+using Benson.Core.State;
 using Benson.Linux.Platform.Tools;
 
 namespace Benson.Linux.Platform.Input;
@@ -21,6 +22,7 @@ internal sealed class LinuxInputInjector : IInputInjector
     private readonly IInputMonitor? _monitor;
     private readonly object _stateLock = new();
     private readonly object _typingLock = new();
+    private readonly BorrowedPointer _borrowed;
     private volatile Func<bool> _secureInputProvider = static () => false;
     private volatile Func<(string App, string Process, string Title)>? _frontmostProvider;
 
@@ -32,14 +34,24 @@ internal sealed class LinuxInputInjector : IInputInjector
     private bool _monitorStarted;
     private bool _disposed;
 
-    private CommandBarHotkey _commandBarHotkey = CommandBarHotkey.CtrlShiftSpace;
-    private AbortHotkey _abortHotkey = AbortHotkey.AltEsc;
+    private IReadOnlyDictionary<ShortcutUse, KeyCombo> _shortcuts = new Dictionary<ShortcutUse, KeyCombo>
+    {
+        [ShortcutUse.Talk] = KeyCombo.CtrlShiftSpace,
+        [ShortcutUse.Stop] = KeyCombo.AltEsc
+    };
+    private readonly object _bindLock = new();
+    private bool _isMuteKeyActive;
+    private bool _isChoosing;
+    /// <summary>Shortcuts do nothing until then. The key that was just chosen is still down, and the new shortcut must not go off at once.</summary>
+    private long _quietUntil;
+    /// <summary>Shortcuts of Benson's that Benson pressed in an app itself. X11 sends those back to Benson.</summary>
+    private readonly List<(KeyCombo Combo, DateTime At)> _ownPresses = [];
     private PushToTalkTrigger _pttTrigger = PushToTalkTrigger.Off;
     private bool _pttIsDown;
     private bool _rightCtrlHeld, _rightAltHeld, _f13Held, _leftCtrlHeld, _leftAltHeld, _superHeld;
 
     public event Action? DoubleEscapeAbort;
-    public event Action? ManualWakeHotkey;
+    public event Action<ShortcutUse>? ShortcutPressed;
     public event Action? HumanMouseOverride;
     public event Action<PointD>? CursorGlideFrame;
     public event Action? PushToTalkDown;
@@ -48,25 +60,37 @@ internal sealed class LinuxInputInjector : IInputInjector
 
     private long _lastHumanInputAt;
     public long LastHumanInputAt => Volatile.Read(ref _lastHumanInputAt);
+    private long _lastHumanScrollAt;
+    public long LastHumanScrollAt => Volatile.Read(ref _lastHumanScrollAt);
+    public long LastInputAt => Math.Max(_monitor?.LastInputAt ?? 0, Math.Max(LastHumanInputAt, LastHumanScrollAt));
 
     /// <summary>Shortcuts the desktop refused because another app owns them. They still work passively on X11.</summary>
-    public IReadOnlyList<HotkeyId> RefusedHotkeys { get; private set; } = Array.Empty<HotkeyId>();
+    public IReadOnlyList<ShortcutUse> RefusedHotkeys { get; private set; } = [];
+    public event Action? RefusedHotkeysChanged;
+    private IReadOnlyList<HotkeyBinding>? _bound;
 
     public string BackendName => _backend.Name;
     public string? MonitorName => _monitor?.Name;
     public bool HasGlobalMonitor => _monitor?.SeesGlobalInput == true;
+    public long? ClipboardChanges => _monitor?.ClipboardChanges;
     public bool IsAvailable => _backend.IsAvailable;
 
     public LinuxInputInjector(IInputBackend backend, IInputMonitor? monitor)
     {
         _backend = backend;
         _monitor = monitor;
+        _borrowed = new BorrowedPointer(() => _backend.PointerPosition(), home =>
+        {
+            if (_backend.MayGoBackTo(home)) MoveMouseImmediate(home);
+        });
         if (_monitor is not null)
         {
             _monitor.KeyChanged += OnKeyChanged;
             _monitor.HumanPointerMoved += OnHumanPointerMoved;
             _monitor.HumanButtonPressed += OnHumanButton;
+            _monitor.HumanWheelTurned += OnHumanWheel;
             _monitor.HotkeyPressed += OnHotkey;
+            _monitor.Refused += OnRefused;
         }
     }
 
@@ -124,13 +148,12 @@ internal sealed class LinuxInputInjector : IInputInjector
         }
     }
 
-    public void UpdateHotkeys(CommandBarHotkey commandBar, AbortHotkey abort, PushToTalkTrigger pushToTalk)
+    public void UpdateHotkeys(IReadOnlyDictionary<ShortcutUse, KeyCombo> shortcuts, PushToTalkTrigger pushToTalk)
     {
         bool emitPttUp = false;
         lock (_stateLock)
         {
-            _commandBarHotkey = commandBar;
-            _abortHotkey = abort;
+            _shortcuts = shortcuts;
             _pttTrigger = pushToTalk;
             if (pushToTalk == PushToTalkTrigger.Off && _pttIsDown)
             {
@@ -139,32 +162,80 @@ internal sealed class LinuxInputInjector : IInputInjector
             }
         }
         if (emitPttUp) Dispatch(PushToTalkUp);
-        if (_monitor is not null && _monitorStarted)
-            RefusedHotkeys = _monitor.SetHotkeys(HotkeyBindingsFor(commandBar, abort));
+        BindHotkeys();
     }
 
-    public static IReadOnlyList<HotkeyBinding> HotkeyBindingsFor(CommandBarHotkey commandBar, AbortHotkey abort)
+    public void SetMuteKeyActive(bool active)
     {
-        var list = new List<HotkeyBinding>(2)
+        lock (_stateLock)
         {
-            commandBar switch
-            {
-                CommandBarHotkey.AltSpace => new HotkeyBinding(HotkeyId.CommandBar, KeySyms.Space, Ctrl: false, Alt: true, Shift: false, Super: false),
-                CommandBarHotkey.CtrlSpace => new HotkeyBinding(HotkeyId.CommandBar, KeySyms.Space, Ctrl: true, Alt: false, Shift: false, Super: false),
-                CommandBarHotkey.AltJ => new HotkeyBinding(HotkeyId.CommandBar, 'j', Ctrl: false, Alt: true, Shift: false, Super: false),
-                _ => new HotkeyBinding(HotkeyId.CommandBar, KeySyms.Space, Ctrl: true, Alt: false, Shift: true, Super: false)
-            }
-        };
-        switch (abort)
-        {
-            case AbortHotkey.AltEsc:
-                list.Add(new HotkeyBinding(HotkeyId.Abort, KeySyms.Escape, Ctrl: false, Alt: true, Shift: false, Super: false));
-                break;
-            case AbortHotkey.CtrlEsc:
-                list.Add(new HotkeyBinding(HotkeyId.Abort, KeySyms.Escape, Ctrl: true, Alt: false, Shift: false, Super: false));
-                break;
+            if (_isMuteKeyActive == active) return;
+            _isMuteKeyActive = active;
         }
-        return list;
+        // Whoever says so may be in the middle of something, and X answers when it likes.
+        if (HasGlobalMonitor) ThreadPool.UnsafeQueueUserWorkItem(_ => { try { BindHotkeys(); } catch { } }, null);
+    }
+
+    /// <summary>
+    /// None while the user chooses keys: what they press then is for the window. The mute key goes to other apps while Benson
+    /// is off, except on Wayland: there the desktop keeps the keys, and may ask the user each time they change.
+    /// </summary>
+    private void BindHotkeys()
+    {
+        if (_monitor is null || !_monitorStarted) return;
+        lock (_bindLock)
+        {
+            IReadOnlyList<HotkeyBinding> bindings;
+            lock (_stateLock) bindings = _isChoosing && HasGlobalMonitor ? [] : HotkeyBindingsFor(_shortcuts, _isMuteKeyActive || !HasGlobalMonitor);
+            if (!HasGlobalMonitor && _bound?.SequenceEqual(bindings) == true) return;
+            _bound = bindings;
+            OnRefused(_monitor.SetHotkeys(bindings));
+        }
+    }
+
+    private void OnRefused(IReadOnlyList<ShortcutUse> refused)
+    {
+        if (RefusedHotkeys.SequenceEqual(refused)) return;
+        RefusedHotkeys = refused;
+        Dispatch(RefusedHotkeysChanged);
+    }
+
+    public static IReadOnlyList<HotkeyBinding> HotkeyBindingsFor(IReadOnlyDictionary<ShortcutUse, KeyCombo> shortcuts, bool isMuteActive) =>
+        [.. shortcuts.Where(s => s.Key != ShortcutUse.PushToTalk && (s.Key != ShortcutUse.Mute || isMuteActive))
+            .OrderBy(s => s.Key).Select(s => BindingFor(s.Key, s.Value)).OfType<HotkeyBinding>()];
+
+    /// <summary>Null for a key this keyboard system has no code for.</summary>
+    public static HotkeyBinding? BindingFor(ShortcutUse id, KeyCombo combo) =>
+        KeySyms.TryMapKey(combo.Key.ToLowerInvariant(), out uint keysym)
+            ? new HotkeyBinding(id, keysym, combo.Modifiers.HasFlag(KeyModifiers.Ctrl), combo.Modifiers.HasFlag(KeyModifiers.Alt),
+                combo.Modifiers.HasFlag(KeyModifiers.Shift), combo.Modifiers.HasFlag(KeyModifiers.Win))
+            : null;
+
+    /// <summary>The window has the keyboard and hears the keys itself. On Wayland the desktop keeps the shortcuts, and is not asked again and again.</summary>
+    public bool ChooseKeys(Action<KeyCombo>? pressed)
+    {
+        bool isChoosing = pressed is not null;
+        lock (_stateLock)
+        {
+            if (_isChoosing == isChoosing) return false;
+            _isChoosing = isChoosing;
+            // A key that is held down starts to repeat within this time.
+            _quietUntil = Environment.TickCount64 + 700;
+        }
+        if (HasGlobalMonitor) BindHotkeys();
+        return false;
+    }
+
+    public bool IsFree(KeyCombo keys)
+    {
+        if (!HasGlobalMonitor || !_monitorStarted) return true;
+        if (BindingFor(ShortcutUse.Stop, keys) is not { } wanted) return false;
+        lock (_bindLock)
+        {
+            bool isFree = _monitor!.SetHotkeys([wanted]).Count == 0;
+            BindHotkeys();
+            return isFree;
+        }
     }
 
     public void StartHardwareMonitor()
@@ -178,7 +249,8 @@ internal sealed class LinuxInputInjector : IInputInjector
         try
         {
             _monitor.Start();
-            RefusedHotkeys = _monitor.SetHotkeys(HotkeyBindingsFor(_commandBarHotkey, _abortHotkey));
+            lock (_bindLock) _bound = null;
+            BindHotkeys();
         }
         catch
         {
@@ -208,9 +280,14 @@ internal sealed class LinuxInputInjector : IInputInjector
 
     public async Task ClickAsync(PointD point, bool rightClick = false, bool doubleClick = false, CancellationToken ct = default)
     {
-        await GlideMouseInternalAsync(point, maxDurationMs: 38, ct).ConfigureAwait(false);
-        await Task.Delay(6, ct).ConfigureAwait(false);
-        await PerformClickBurstAsync(point, rightClick, doubleClick, ct).ConfigureAwait(false);
+        _borrowed.Take();
+        try
+        {
+            await GlideMouseInternalAsync(point, maxDurationMs: 38, ct).ConfigureAwait(false);
+            await Task.Delay(6, ct).ConfigureAwait(false);
+            await PerformClickBurstAsync(point, rightClick, doubleClick, ct).ConfigureAwait(false);
+        }
+        finally { _borrowed.GiveBackSoon(point); }
     }
 
     public async Task ClickPreservingCursorAsync(PointD point, bool rightClick = false, bool doubleClick = false, CancellationToken ct = default)
@@ -235,7 +312,10 @@ internal sealed class LinuxInputInjector : IInputInjector
             MoveMouseImmediate(saved);
             return;
         }
+        // It stays there, for what only shows under it. The next click takes it home.
+        _borrowed.Take();
         await GlideMouseInternalAsync(point, maxDurationMs: 38, ct).ConfigureAwait(false);
+        _borrowed.Leave(point);
     }
 
     public async Task DragAsync(PointD start, PointD end, bool preserveCursor = false, CancellationToken ct = default)
@@ -249,6 +329,7 @@ internal sealed class LinuxInputInjector : IInputInjector
         }
         else
         {
+            _borrowed.Take();
             await GlideMouseInternalAsync(start, maxDurationMs: 80, ct).ConfigureAwait(false);
             await Task.Delay(18, ct).ConfigureAwait(false);
         }
@@ -292,6 +373,7 @@ internal sealed class LinuxInputInjector : IInputInjector
                 }
                 catch { }
             }
+            if (!preserveCursor) _borrowed.GiveBackSoon(lastPoint);
         }
 
         if (preserveCursor)
@@ -307,6 +389,8 @@ internal sealed class LinuxInputInjector : IInputInjector
 
     /// <summary>One wheel click scrolls roughly 50 px in GTK and Chromium on Linux.</summary>
     public const double PixelsPerWheelClick = 50.0;
+    /// <summary>There is nothing between two clicks of the wheel.</summary>
+    public int SmallestScrollPixels => (int)PixelsPerWheelClick;
 
     public void Scroll(int dx, int dy, PointD? at = null, bool preserveCursor = false)
     {
@@ -320,6 +404,7 @@ internal sealed class LinuxInputInjector : IInputInjector
                 EmitGlideFrame(pt);
                 moved = true;
             }
+            else _borrowed.Take();
             MoveMouseImmediate(pt);
             Thread.Sleep(8);
         }
@@ -331,6 +416,7 @@ internal sealed class LinuxInputInjector : IInputInjector
             Thread.Sleep(15);
             MoveMouseImmediate(saved);
         }
+        else if (at is { } left) _borrowed.GiveBackSoon(left);
     }
 
     public Task ScrollSmoothAsync(int dxPixels, int dyPixels, int steps, PointD? at = null, CancellationToken ct = default) =>
@@ -347,6 +433,7 @@ internal sealed class LinuxInputInjector : IInputInjector
                 saved = CurrentMouseLocation();
                 moved = true;
             }
+            else _borrowed.Take();
             MoveMouseImmediate(pt);
             await Task.Delay(6, ct).ConfigureAwait(false);
         }
@@ -371,6 +458,7 @@ internal sealed class LinuxInputInjector : IInputInjector
         finally
         {
             if (moved && preserveCursor) MoveMouseImmediate(saved);
+            else if (at is { } left) _borrowed.GiveBackSoon(left);
         }
     }
 
@@ -524,6 +612,7 @@ internal sealed class LinuxInputInjector : IInputInjector
         LetGoOfHeldKeys();
         if (KeySyms.TryMapKey(key, out uint keysym))
         {
+            NoteOwnPress([], keysym);
             _backend.Key(keysym, true);
             Thread.Sleep(10);
             _backend.Key(keysym, false);
@@ -548,6 +637,7 @@ internal sealed class LinuxInputInjector : IInputInjector
             if (mods.Count > 0) Thread.Sleep(8);
             foreach (uint k in regulars)
             {
+                NoteOwnPress(mods, k);
                 _backend.Key(k, true);
                 Thread.Sleep(10);
                 _backend.Key(k, false);
@@ -616,7 +706,7 @@ internal sealed class LinuxInputInjector : IInputInjector
 
             if (_pttTrigger != PushToTalkTrigger.Off)
             {
-                bool desired = _pttTrigger switch
+                bool desired = !_isChoosing && _pttTrigger switch
                 {
                     PushToTalkTrigger.RightAlt => _rightAltHeld && !_rightCtrlHeld && !_superHeld,
                     PushToTalkTrigger.RightCtrlAlt => _rightCtrlHeld && _rightAltHeld,
@@ -649,18 +739,43 @@ internal sealed class LinuxInputInjector : IInputInjector
         if (triggerAbort) FireAbort();
     }
 
-    private void OnHotkey(HotkeyId id)
+    /// <summary>Remembers a shortcut of Benson's that Benson itself is about to press, for the app in front.</summary>
+    private void NoteOwnPress(List<uint> modifiers, uint keysym)
     {
-        switch (id)
+        lock (_stateLock)
         {
-            case HotkeyId.CommandBar:
-                Dispatch(ManualWakeHotkey);
-                break;
-            case HotkeyId.Abort:
-                lock (_stateLock) _lastEscapeTickMs = 0;
-                FireAbort();
-                break;
+            foreach (var (use, combo) in _shortcuts)
+                if (use != ShortcutUse.PushToTalk && BindingFor(use, combo) is { } b && b.Keysym == keysym && b.Ctrl == modifiers.Contains(KeySyms.ControlL) &&
+                    b.Alt == modifiers.Contains(KeySyms.AltL) && b.Shift == modifiers.Contains(KeySyms.ShiftL) && b.Super == modifiers.Contains(KeySyms.SuperL))
+                    _ownPresses.Add((combo, DateTime.UtcNow));
         }
+    }
+
+    /// <summary>False for a key that Benson pressed, while the user chooses keys, and while the chosen key is still held down.</summary>
+    private bool IsMeant(ShortcutUse use)
+    {
+        lock (_stateLock)
+        {
+            if (_shortcuts.TryGetValue(use, out var combo) && KeyCombo.IsOwnPress(combo, DateTime.UtcNow, _ownPresses)) return false;
+            if (_isChoosing) return false;
+            long now = Environment.TickCount64;
+            if (now >= _quietUntil) return true;
+            // It repeats many times a second, which is faster than anyone presses a key.
+            _quietUntil = Math.Max(_quietUntil, now + 120);
+            return false;
+        }
+    }
+
+    private void OnHotkey(ShortcutUse use)
+    {
+        if (!IsMeant(use)) return;
+        if (use != ShortcutUse.Stop)
+        {
+            Dispatch(() => ShortcutPressed?.Invoke(use));
+            return;
+        }
+        lock (_stateLock) _lastEscapeTickMs = 0;
+        FireAbort();
     }
 
     private void FireAbort()
@@ -696,6 +811,8 @@ internal sealed class LinuxInputInjector : IInputInjector
         if (handler is null) return;
         ThreadPool.UnsafeQueueUserWorkItem(_ => { try { handler(pt); } catch { } }, null);
     }
+
+    private void OnHumanWheel() => Volatile.Write(ref _lastHumanScrollAt, Environment.TickCount64);
 
     // ---- pointer helpers ----
 
@@ -772,7 +889,8 @@ internal sealed class LinuxInputInjector : IInputInjector
     {
         lock (_stateLock)
         {
-            _lastSyntheticPoint = pt;
+            // Only while Benson acts. An older point would make the user's next move look like taking over.
+            _lastSyntheticPoint = _isAgentActing ? pt : null;
             _lastSyntheticTickMs = Environment.TickCount64;
         }
     }
@@ -799,7 +917,9 @@ internal sealed class LinuxInputInjector : IInputInjector
             _monitor.KeyChanged -= OnKeyChanged;
             _monitor.HumanPointerMoved -= OnHumanPointerMoved;
             _monitor.HumanButtonPressed -= OnHumanButton;
+            _monitor.HumanWheelTurned -= OnHumanWheel;
             _monitor.HotkeyPressed -= OnHotkey;
+            _monitor.Refused -= OnRefused;
             try { _monitor.Dispose(); } catch { }
         }
         try { _backend.Dispose(); } catch { }

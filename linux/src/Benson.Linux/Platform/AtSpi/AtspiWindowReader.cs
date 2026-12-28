@@ -86,6 +86,10 @@ internal sealed class WindowReading
     public List<AtspiNode> Nodes { get; } = new(256);
     public List<AtspiNode> Dialogs { get; } = [];
     public List<AtspiNode> Pages { get; } = [];
+    /// <summary>The controls that show of the first page and the window around it, in the order in which the app has them.</summary>
+    public List<AtspiNode> InPageOrder { get; } = [];
+    /// <summary>The same with the pages themselves, each before what is in it.</summary>
+    public List<AtspiRef> PageAndControls { get; } = [];
 
     /// <summary>The app's own windows that are open over the front one: menus, lists, bubbles, dialogs.</summary>
     public List<AtspiNode> OpenOver { get; } = [];
@@ -123,6 +127,7 @@ internal sealed partial class AtspiWindowReader(AtspiClient client, RectD? windo
     private const int MadeOnDemand = 60;
     private const int MostOneByOne = 600;
     private const int DeadlineMs = 900;
+    private static readonly TimeSpan LongPageTime = TimeSpan.FromMilliseconds(2000);
     // An app answers everything that is waiting each time it looks at the bus, so many questions at once cost a
     // twentieth of what they cost one after another.
     private const int AtOnce = 80;
@@ -339,39 +344,76 @@ internal sealed partial class AtspiWindowReader(AtspiClient client, RectD? windo
         return children;
     }
 
+    /// <summary>What shows of a window or page, each kind in the order of the page. Without an answer there are no controls, not even none.</summary>
+    private sealed record Showing(List<AtspiRef>? Controls, List<AtspiRef> Words, List<AtspiRef> Paragraphs, List<AtspiRef> Pages, List<AtspiRef> Popups)
+    {
+        /// <summary>What each of them is, as far as that is known already.</summary>
+        public Dictionary<AtspiRef, string> Roles { get; init; } = [];
+        /// <summary>The pages and the controls in the order of the window. Empty when it is not known.</summary>
+        public List<AtspiRef> PageAndControls { get; init; } = [];
+
+        public AtspiNode Node(AtspiRef at, int depth) => new() { Ref = at, Depth = depth, RoleName = Roles.GetValueOrDefault(at, string.Empty) };
+    }
+
+    /// <summary>
+    /// For each question the app goes through all of a page, also what is far out of sight, and in a long one that takes it
+    /// a fifth of a second. So it is asked once for everything, and then what each of the things is.
+    /// </summary>
+    private async Task<Showing> FindShowingAsync(AtspiRef top)
+    {
+        const int mostControls = 260, mostWords = 160, mostParagraphs = 60, mostPages = 6, mostPopups = 12;
+        const int mostInAll = mostControls + mostWords + mostParagraphs + mostPages + mostPopups;
+        var all = await client.FindAsync(top, [.. PageControls, .. PageWords, .. PageParagraphs, WebPage, .. PagePopups], AtspiState.Showing, inState: true, mostInAll, LongPageTime).ConfigureAwait(false);
+        if (all is null) return new(null, [], [], [], []);
+        if (all.Count < mostInAll)
+        {
+            var kinds = await Task.WhenAll(all.Select(r => LimitedAsync(() => client.GetRoleAsync(r)))).ConfigureAwait(false);
+            var roles = new Dictionary<AtspiRef, string>();
+            for (int i = 0; i < all.Count; i++) roles[all[i]] = AtspiRoles.NameOf(kinds[i]);
+            return new(Of(PageControls, mostControls), Of(PageWords, mostWords), Of(PageParagraphs, mostParagraphs), Of([WebPage], mostPages), Of(PagePopups, mostPopups))
+            {
+                Roles = roles,
+                PageAndControls = Of([.. PageControls, WebPage], mostInAll)
+            };
+
+            List<AtspiRef> Of(int[] some, int atMost) => [.. all.Where((_, i) => some.Contains((int)kinds[i])).Take(atMost)];
+        }
+        // So much that the words could have left no room for some of the controls.
+        var each = await Task.WhenAll(Only(PageControls, mostControls), Only(PageWords, mostWords), Only([WebPage], mostPages), Only(PagePopups, mostPopups)).ConfigureAwait(false);
+        return new(each[0], each[1] ?? [], each[1] is [_, ..] ? [] : await Only(PageParagraphs, mostParagraphs).ConfigureAwait(false) ?? [], each[2] ?? [], each[3] ?? []);
+
+        Task<List<AtspiRef>?> Only(int[] roles, int atMost) => client.FindAsync(top, roles, AtspiState.Showing, inState: true, atMost, LongPageTime);
+    }
+
     /// <summary>Everything on screen below a window or page, found by the app itself.</summary>
     private async Task SearchAsync(WindowReading reading, AtspiNode top, bool wait)
     {
-        List<AtspiRef>? controls, words, pages;
+        Showing showing;
         while (true)
         {
-            var c = client.FindAsync(top.Ref, PageControls, AtspiState.Showing, inState: true, 260);
-            var w = client.FindAsync(top.Ref, PageWords, AtspiState.Showing, inState: true, 160);
-            var p = client.FindAsync(top.Ref, [WebPage], AtspiState.Showing, inState: true, 6);
-            controls = await c.ConfigureAwait(false);
-            words = await w.ConfigureAwait(false);
-            pages = await p.ConfigureAwait(false);
-            if (!wait || controls is null || OutOfTime) break;
+            showing = await FindShowingAsync(top.Ref).ConfigureAwait(false);
+            if (!wait || showing.Controls is null || OutOfTime) break;
             // The browser's own buttons are there at once, what is on the page comes later.
-            var page = pages is { Count: > 0 } ? pages[0] : top.Ref;
+            var page = showing.Pages is [var first, ..] ? first : top.Ref;
             if (await client.FindAsync(page, [.. PageControls, .. PageWords], AtspiState.Showing, inState: true, 1).ConfigureAwait(false) is { Count: > 0 }) break;
             await Task.Delay(25).ConfigureAwait(false);
             if (_clock.ElapsedMilliseconds > DeadlineMs / 2) break;
         }
-        if (controls is null)
+        if (showing.Controls is not { } controls)
         {
             reading.Incomplete = true;
             return;
         }
-        var shown = (pages ?? []).Select(p => new AtspiNode { Ref = p, Depth = top.Depth + 1, RoleName = "document web", States = 1UL << AtspiState.Showing }).ToList();
+        long searched = _clock.ElapsedMilliseconds;
+        var shown = showing.Pages.Select(p => new AtspiNode { Ref = p, Depth = top.Depth + 1, RoleName = "document web", States = 1UL << AtspiState.Showing }).ToList();
         if (top.RoleName != "document web") reading.Pages.AddRange(shown);
         // Firefox keeps the words in the paragraph instead of in parts of their own.
-        if (words is null or { Count: 0 }) words = await client.FindAsync(top.Ref, PageParagraphs, AtspiState.Showing, inState: true, 60).ConfigureAwait(false) ?? [];
-        var popups = await client.FindAsync(top.Ref, PagePopups, AtspiState.Showing, inState: true, 12).ConfigureAwait(false) ?? [];
+        var words = showing.Words.Count > 0 ? showing.Words : showing.Paragraphs;
 
         bool inPopup = top.InPopup || OpensOverTheWindow(top.RoleName);
-        var parts = controls.Select(r => new AtspiNode { Ref = r, Depth = top.Depth + 1, InPopup = inPopup, Layer = top.Layer }).ToList();
-        var over = popups.Select(r => new AtspiNode { Ref = r, Depth = top.Depth + 1 }).ToList();
+        var parts = controls.Select(r => showing.Node(r, top.Depth + 1)).ToList();
+        foreach (var n in parts) (n.InPopup, n.Layer) = (inPopup, top.Layer);
+        var over = showing.Popups.Select(r => showing.Node(r, top.Depth + 1)).ToList();
         var texts = words.Select(r => new AtspiNode { Ref = r, Depth = top.Depth + 1, InPopup = inPopup, Layer = top.Layer, RoleName = "static", States = 1UL << AtspiState.Showing | 1UL << AtspiState.Enabled }).ToList();
         // What is in an open menu or dialog is asked for: what lies behind it is in the same place.
         var within = Task.WhenAll(over.Select(o => LimitedAsync(async () =>
@@ -391,10 +433,17 @@ internal sealed partial class AtspiWindowReader(AtspiClient client, RectD? windo
                 t.Box = await client.GetExtentsAsync(t.Ref, coords).ConfigureAwait(false);
                 return true;
             }))));
-        if (!await InTimeAsync(described, 300).ConfigureAwait(false))
+        if (!await InTimeAsync(described, 300 + (int)Math.Max(0, searched - DeadlineMs)).ConfigureAwait(false))
         {
             reading.Incomplete = true;
             return;
+        }
+        var dates = DatesOfAsync(parts);
+        bool hasDates = await InTimeAsync(dates, 300 + (int)Math.Max(0, searched - DeadlineMs)).ConfigureAwait(false);
+        if (reading.Pages.Count > 0 && reading.InPageOrder.Count == 0)
+        {
+            reading.InPageOrder.AddRange(parts);
+            reading.PageAndControls.AddRange(showing.PageAndControls);
         }
 
         reading.Dialogs.AddRange(over.Where(o => IsDialogRole(o.RoleName)));
@@ -413,6 +462,7 @@ internal sealed partial class AtspiWindowReader(AtspiClient client, RectD? windo
             if (inside >= 0) part.InPopup = true;
             part.Covered = above > inside;
         }
+        if (hasDates) AtspiDates.Join(parts, texts, dates.Result);
         reading.Nodes.AddRange(parts);
         reading.Nodes.AddRange(WordsNotInControls(texts, parts));
     }
@@ -768,10 +818,11 @@ internal sealed partial class AtspiWindowReader(AtspiClient client, RectD? windo
 
     private static bool IsIcon(char c) => c is >= '\uE000' and <= '\uF8FF' or '\uFFFC';
 
+    /// <summary>Asks for the name and state of each, and for its role unless that is known.</summary>
     public async Task DescribeAsync(IReadOnlyList<AtspiNode> nodes, bool withChildCount) =>
         await Task.WhenAll(nodes.Select(n => LimitedAsync(async () =>
         {
-            var role = client.GetRoleNameAsync(n.Ref);
+            var role = n.RoleName.Length > 0 ? Task.FromResult(n.RoleName) : client.GetRoleNameAsync(n.Ref);
             var name = client.GetNameAsync(n.Ref);
             var states = client.GetStatesAsync(n.Ref);
             var count = withChildCount ? client.GetChildCountAsync(n.Ref) : Task.FromResult(0);

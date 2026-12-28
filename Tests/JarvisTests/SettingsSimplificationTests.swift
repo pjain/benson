@@ -69,6 +69,55 @@ final class SettingsSimplificationTests: XCTestCase {
         XCTAssertEqual(defaults.object(forKey: "jarvis.highResScreenshots") as? Bool, true)
     }
 
+    func testTheLocalClickModelsKeysGoWithoutTouchingWhatWasSavedSinceTheFirstMigration() {
+        let defaults = freshDefaults()
+        defaults.set(1, forKey: SettingsMigration.versionKey)
+        defaults.set(true, forKey: "jarvis.highResScreenshots")
+        defaults.set("medium", forKey: "jarvis.reasoningEffort")
+        for key in SettingsMigration.localClickModelKeys {
+            defaults.set(true, forKey: key)
+        }
+        SettingsMigration.run(defaults)
+        for key in SettingsMigration.localClickModelKeys {
+            XCTAssertNil(defaults.object(forKey: key), "\(key) must not survive the migration")
+        }
+        XCTAssertEqual(defaults.object(forKey: "jarvis.highResScreenshots") as? Bool, true, "the first migration does not run again")
+        XCTAssertEqual(defaults.string(forKey: "jarvis.reasoningEffort"), "medium")
+        XCTAssertEqual(defaults.integer(forKey: SettingsMigration.versionKey), SettingsMigration.currentVersion)
+    }
+
+    /// Version 2 only reset the chimes, on Macs that still had the keys of the click model.
+    func testTheKeysGoAfterTheChimesWereResetAndTheChimesStayAsChosenSince() {
+        let defaults = freshDefaults()
+        defaults.set(2, forKey: SettingsMigration.versionKey)
+        defaults.set(true, forKey: "jarvis.enableChimes")
+        for key in SettingsMigration.localClickModelKeys { defaults.set(true, forKey: key) }
+        SettingsMigration.run(defaults)
+        for key in SettingsMigration.localClickModelKeys { XCTAssertNil(defaults.object(forKey: key), key) }
+        XCTAssertEqual(defaults.object(forKey: "jarvis.enableChimes") as? Bool, true)
+    }
+
+    func testTheLocalClickModelsDownloadAndLogsAreDeletedAndNothingElse() throws {
+        let files = FileManager.default
+        let root = files.temporaryDirectory.appendingPathComponent("benson-retired-\(UUID().uuidString)", isDirectory: true)
+        defer { try? files.removeItem(at: root) }
+        let models = root.appendingPathComponent("Benson/Models", isDirectory: true), logs = root.appendingPathComponent("Logs", isDirectory: true)
+        let gone = [
+            models.appendingPathComponent("Swooplet-Omni-2B/abc/model.gguf"), models.appendingPathComponent("Swooplet-Omni-2B/run/server.pid"),
+            logs.appendingPathComponent("click-paths.jsonl"), logs.appendingPathComponent("local-click-server.log")
+        ]
+        let kept = [models.appendingPathComponent("parakeet/encoder.bin"), logs.appendingPathComponent("stage-timings.jsonl")]
+        for file in gone + kept {
+            try files.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data([1]).write(to: file)
+        }
+        SettingsMigration.removeRetiredFiles(applicationSupport: root, logs: logs)
+        SettingsMigration.removeRetiredFiles(applicationSupport: root, logs: logs)
+        XCTAssertFalse(files.fileExists(atPath: models.appendingPathComponent("Swooplet-Omni-2B").path))
+        for file in gone { XCTAssertFalse(files.fileExists(atPath: file.path), file.lastPathComponent) }
+        for file in kept { XCTAssertTrue(files.fileExists(atPath: file.path), file.lastPathComponent) }
+    }
+
     func testMigrationDropsAProviderFromANewerBuild() {
         let defaults = freshDefaults()
         defaults.set("someday", forKey: "jarvis.providerChoice")
@@ -81,6 +130,21 @@ final class SettingsSimplificationTests: XCTestCase {
     }
 
     // MARK: - Automatic behaviour
+
+    func testChimesAreOffUntilSomeoneTurnsThemOn() {
+        XCTAssertFalse(SoundCuePlayer.areOnByDefault)
+        // Off once for everyone who has them from before, and on again for whoever turns them on after that.
+        for version in [0, 1] {
+            let defaults = freshDefaults()
+            defaults.set(version, forKey: SettingsMigration.versionKey)
+            defaults.set(true, forKey: "jarvis.enableChimes")
+            SettingsMigration.run(defaults)
+            XCTAssertNil(defaults.object(forKey: "jarvis.enableChimes"))
+            defaults.set(true, forKey: "jarvis.enableChimes")
+            SettingsMigration.run(defaults)
+            XCTAssertEqual(defaults.object(forKey: "jarvis.enableChimes") as? Bool, true)
+        }
+    }
 
     @MainActor
     func testFormerSettingsAreFixedBehaviour() {

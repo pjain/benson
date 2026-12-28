@@ -27,7 +27,7 @@ public static class ChatNewlinePolicy
         string? windowTitle,
         string? browserUrl = "")
     {
-        string normApp = (appName ?? string.Empty).Trim();
+        string normApp = PrivacyAppPolicy.NormalizeProcessName(appName);
         string normProc = PrivacyAppPolicy.NormalizeProcessName(processName);
 
         if (NativeChatApps.Contains(normApp) || NativeChatApps.Contains(normProc))

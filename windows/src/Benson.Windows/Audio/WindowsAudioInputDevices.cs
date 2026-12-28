@@ -2,6 +2,7 @@ using System.Runtime.InteropServices;
 using Benson.Core.Abstractions;
 using Benson.Core.Audio;
 using NAudio.CoreAudioApi;
+using NAudio.CoreAudioApi.Interfaces;
 
 namespace Benson.Windows.Audio;
 
@@ -187,6 +188,31 @@ public sealed class WindowsAudioInputDevices : IAudioInputDeviceProvider
             if (device.AudioEndpointVolume.Mute) return false;
             if (device.AudioEndpointVolume.MasterVolumeLevelScalar < 0.06f) return false;
             return device.AudioMeterInformation.MasterPeakValue > 0.005f;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    /// <summary>Whether another app plays something, also into headphones.</summary>
+    public static bool IsAnotherAppPlaying()
+    {
+        try
+        {
+            using var enumerator = new MMDeviceEnumerator();
+            var outputs = enumerator.EnumerateAudioEndPoints(DataFlow.Render, DeviceState.Active);
+            for (int i = 0; i < outputs.Count; i++)
+            {
+                using var output = outputs[i];
+                var sessions = output.AudioSessionManager.Sessions;
+                for (int s = 0; s < (sessions?.Count ?? 0); s++)
+                {
+                    using var session = sessions![s];
+                    if (session.State == AudioSessionState.AudioSessionStateActive && !session.IsSystemSoundsSession && session.GetProcessID != Environment.ProcessId) return true;
+                }
+            }
+            return false;
         }
         catch
         {

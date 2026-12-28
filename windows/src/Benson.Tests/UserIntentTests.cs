@@ -34,7 +34,7 @@ public sealed class UserIntentTests
     public void GoingToAnEverydayWordMayMeanThePage(string said, string word)
     {
         Assert.That(SpokenPlaces.PartOfPage(said), Is.EqualTo(word));
-        Assert.That(SpokenPlaces.TargetToPreOpen(said), Is.Null);
+        Assert.That(SpokenPlaces.TargetToPreOpen(said, new([], new RunningAppInfo(1, "Firefox", "firefox", 1))), Is.Null);
     }
 
     [TestCase("Open Notes")]
@@ -87,6 +87,65 @@ public sealed class UserIntentTests
     [TestCase("Slack", "Firefox", "")]
     public void ClosingAnythingElseAfterWebContentAsks(string app, string front, string said) =>
         Assert.That(CloseRisk(app, front, said, tainted: true), Is.Not.Null);
+
+    /// <summary>The recognizer writes "bread" for "Brave". Only the browser in front can be meant by that.</summary>
+    [TestCase("Brave Browser", "Brave Browser", "now you can quit bread", false)]
+    [TestCase("Brave", "Brave", "now you can quit bread", false)]
+    [TestCase("Google Chrome", "Google Chrome", "close crome please", false)]
+    [TestCase("Brave Browser", "Notes", "now you can quit bread", true)]
+    [TestCase("Brave Browser", "Brave Browser", "quit the music player", true)]
+    [TestCase("Firefox", "Firefox", "close the notes", true)]
+    public void AMisheardNameOfTheBrowserInFrontIsStillThatBrowser(string app, string front, string said, bool asks) =>
+        Assert.That(CloseRisk(app, front, said, tainted: true) is not null, Is.EqualTo(asks));
+
+    /// <summary>"Okay, close ..." is often heard as "I could close ...".</summary>
+    [TestCase("I could close app store notes and calculator.", false)]
+    [TestCase("could you close App Store, Notes and Calculator", false)]
+    [TestCase("I'd like to close the App Store, Notes and the Calculator", false)]
+    [TestCase("don't close app store notes or calculator", true)]
+    [TestCase("wait before you close app store, notes and calculator", true)]
+    [TestCase("let me close app store notes and calculator", true)]
+    [TestCase("what is this page about, so I can close it", true)]
+    [TestCase("I could close it", true)]
+    public void AnAppThatIsNamedIsClosedHoweverTheSentenceBegins(string said, bool asks)
+    {
+        foreach (string app in new[] { "App Store", "Notes", "Calculator" })
+            foreach (string front in new[] { "Firefox", app })
+                Assert.That(CloseRisk(app, front, said, tainted: true) is not null, Is.EqualTo(asks), $"{app}, {front} in front");
+        Assert.That(CloseRisk("Mail", "Firefox", "I could close app store notes and calculator.", tainted: true), Is.Not.Null, "nobody named it");
+    }
+
+    /// <summary>A line for each time the user spoke. The newest words about closing decide.</summary>
+    [TestCase("Notes", "Firefox", "close those windows please\nnot the terminal, just the notes one", false)]
+    [TestCase("Slack", "Slack", "close that\nyes, the other one", false)]
+    [TestCase("Slack", "Firefox", "get rid of Slack\nand read me this page", false)]
+    [TestCase("Slack", "Slack", "close Slack\nwait, don't close that", true)]
+    [TestCase("Firefox", "Slack", "close Slack\nand read me this page", true)]
+    [TestCase("Slack", "Firefox", "quit Slack\nnow close that tab", true)]
+    [TestCase("Slack", "Firefox", "what is this page about\nand who wrote it", true)]
+    public void WhatWasSaidAMomentAgoCountsForClosing(string app, string front, string said, bool asks) =>
+        Assert.That(CloseRisk(app, front, said, tainted: true) is not null, Is.EqualTo(asks));
+
+    [TestCase(false)]
+    [TestCase(true)]
+    [CancelAfter(60_000)]
+    public async Task TheCommandBeforeSaysWhatToClose(bool sleepsInBetween)
+    {
+        bool isSecond = false;
+        int steps = 0;
+        using var rig = new Rig(_ => isSecond && steps++ == 0 ? Plan(false, """{"op":"close_app","target":"Slack"}""") : Plan(true, ""),
+            judge: null, ax: new FrontAx("Notepad", "notepad"));
+        rig.Brain.HandleUserCommand("close those windows and tell me when they are gone");
+        await Until(() => rig.Tasks.Count == 1, "the first task ended");
+        await rig.Resting();
+        if (sleepsInBetween) rig.Brain.ForgetOnSleep();
+        isSecond = true;
+        rig.Brain.HandleUserCommand("I meant just the Slack one");
+        await Until(() => rig.Tasks.Count == 2, "the second task ended");
+        await rig.Resting();
+        Assert.That(rig.Tools.Closed, Is.EqualTo(new[] { "Slack" }));
+        Assert.That(rig.Questions, Is.Zero);
+    }
 
     [Test]
     public void ClosingByKeyboardFollowsTheSameRule()

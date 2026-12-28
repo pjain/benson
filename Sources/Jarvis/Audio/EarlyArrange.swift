@@ -12,6 +12,8 @@ struct WindowPlan: Equatable, Sendable {
     var places: [Place] = []
     /// Nothing else was asked for, and every window in it is known.
     var isAll = false
+    /// How many of the places were said before anything else in the command.
+    var saidFirst = 0
 
     static let instructions = """
     Someone is talking to the assistant on their computer. The assistant can put whole windows in their place at once and needs to know which, as far as they have said it.
@@ -34,7 +36,7 @@ struct WindowPlan: Equatable, Sendable {
 
     /// `app`: the app that a name stands for, or nil. A window Benson is not sure of is left to the model that sees the screen.
     init(answer: String, app: (String) -> String?) {
-        var isKnown = true
+        var isKnown = true, before = 0
         for line in answer.split(whereSeparator: \.isNewline).map({ $0.trimmingCharacters(in: CharacterSet(charactersIn: " -*•.`\t")) }) where !line.isEmpty {
             let parts = line.split(separator: ":", maxSplits: 2).map { $0.trimmingCharacters(in: .whitespaces) }
             guard parts.count == 3, parts[0].lowercased() == "window", WindowArranger.Layout.isOnlyAPlace(parts[1]), let layout = WindowArranger.Layout(parts[1]),
@@ -44,14 +46,35 @@ struct WindowPlan: Equatable, Sendable {
                 continue
             }
             places.append(Place(app: app, layout: layout))
+            if isKnown { before += 1 }
         }
         // Two windows of one app cannot be told apart by its name.
         let twice = Set(places.map(\.app).filter { name in places.filter { $0.app == name }.count > 1 })
+        saidFirst = places.prefix(before).prefix { !twice.contains($0.app) }.count
         places.removeAll { twice.contains($0.app) }
         isAll = isKnown && twice.isEmpty && !places.isEmpty
     }
 
-    init(places: [Place] = [], isAll: Bool = false) { (self.places, self.isAll) = (places, isAll) }
+    init(places: [Place] = [], isAll: Bool = false, saidFirst: Int? = nil) { (self.places, self.isAll, self.saidFirst) = (places, isAll, saidFirst ?? places.count) }
+
+    /// The question has one word, "full", for a window that fills the screen and for macOS's own full screen. The user's
+    /// words tell which one they want.
+    func meant(by said: String) -> WindowPlan {
+        guard WindowArranger.Layout.isFullScreen(said) else { return self }
+        return WindowPlan(places: places.map { $0.layout == .maximize ? Place(app: $0.app, layout: .fullScreen) : $0 }, isAll: isAll, saidFirst: saidFirst)
+    }
+
+    /// The places that count while the sentence goes on. After "open the terminal and move it to ..." the model may guess one.
+    /// Its own word for the place has to be among the user's, once for every window, or two answers in a row agree.
+    func surePlaces(said: String, before: [Place]) -> [Place] {
+        var words = WindowArranger.Layout.wordCounts(said)
+        return places.filter { place in
+            let own = place.layout.isWholeScreen ? words.keys.first { words[$0]! > 0 && WindowArranger.Layout.isFull($0) }.map { [$0] } : place.layout.ownWords
+            guard let own, own.allSatisfy({ words[$0, default: 0] > 0 }) else { return before.contains(place) }
+            for word in own { words[word]! -= 1 }
+            return true
+        }
+    }
 }
 
 /// What came of moving one window.
@@ -101,6 +124,8 @@ final class EarlyArranger {
         fileprivate var last: Question?
         /// Of the newest question that was answered.
         fileprivate var answer: (id: Int, plan: WindowPlan)?
+        /// The places in it that were surely said.
+        fileprivate var sure: [WindowPlan.Place] = []
         fileprivate var moves: [(place: WindowPlan.Place, task: Task<WindowMove, Never>)] = []
         fileprivate var names = 0, wordsAtLastQuestion = 0, askedAgain = 0
         fileprivate var isTaken = false
@@ -132,12 +157,36 @@ final class EarlyArranger {
 
     /// Nothing more is moved for what was said.
     func drop() {
-        for sentence in [sentence, before].compactMap({ $0 }) {
-            sentence.isStillWanted = { false }
-            sentence.moves.forEach { $0.task.cancel() }
-        }
+        [sentence, before].compactMap { $0 }.forEach(Self.leaveOut)
         (before, handedOver) = (nil, nil)
         sentence = Sentence()
+    }
+
+    /// The command was carried out in another way, such as with a key. What is being said by now goes on.
+    func wasDoneOtherwise() {
+        guard let done = handedOver else { return }
+        Self.leaveOut(done)
+        handedOver = nil
+    }
+
+    /// What is being said now is somebody else's.
+    func leaveOutThis() {
+        Self.leaveOut(sentence)
+        sentence = Sentence()
+    }
+
+    /// What was said last was not for Benson. A command that is being carried out keeps its windows.
+    func leaveOutUntaken() {
+        if let last = before, !last.isTaken {
+            Self.leaveOut(last)
+            before = nil
+        }
+        if !sentence.isTaken { leaveOutThis() }
+    }
+
+    private static func leaveOut(_ sentence: Sentence) {
+        sentence.isStillWanted = { false }
+        sentence.moves.forEach { $0.task.cancel() }
     }
 
     /// The words so far, and how many apps they name.
@@ -148,12 +197,15 @@ final class EarlyArranger {
         if sentence.names == 0 { sentence.wordsAtLastQuestion = count - 1 }
         // With the next name, what was said about the one before is complete.
         let isNextName = sentence.names > 0 && names > sentence.names
-        let lacksPlace = sentence.questions > 0 && sentence.askedAgain < 2 && (sentence.answer?.plan.places.count ?? 0) < names
+        let lacksPlace = sentence.questions > 0 && sentence.askedAgain < 2 && sentence.sure.count < names
         guard isNextName || count >= sentence.wordsAtLastQuestion + (lacksPlace ? Self.wordsUntilAgain : Self.wordsAfterName) else { return }
         sentence.askedAgain = isNextName ? 0 : sentence.askedAgain + (lacksPlace ? 1 : 0)
         sentence.wordsAtLastQuestion = count
         question(words, isFinished: false, in: sentence)
     }
+
+    /// The app is on its way to its place, or there, so it was in front already.
+    func hasMoved(_ app: String) -> Bool { sentence.moves.contains { $0.place.app == app } }
 
     /// The user has stopped talking, perhaps only for a moment.
     func paused(_ words: String) { question(words, isFinished: true, in: sentence) }
@@ -163,8 +215,22 @@ final class EarlyArranger {
         if let handedOver, handedOver.isStillWanted() { moveWhatIsKnown(in: handedOver) }
     }
 
+    /// The model writes its steps in an order of its own, and "the terminal on the right and X on the left" came out with X
+    /// first. What was said before everything else begins with `move`, up to the app that the first step is about anyway.
+    func beginWhatWasSaidFirst(before app: String?, move: (WindowPlan.Place) -> Task<WindowMove, Never>) -> [WindowPlan.Place] {
+        guard let said = handedOver, said.isStillWanted(), let plan = said.answer?.plan else { return [] }
+        var begun: [WindowPlan.Place] = []
+        for place in plan.places.prefix(plan.saidFirst) {
+            guard said.sure.contains(place), app.map(NameMatcher.joined) != NameMatcher.joined(place.app) else { break }
+            if said.moves.last(where: { $0.place.app == place.app })?.place == place { continue }
+            said.moves.append((place, move(place)))
+            begun.append(place)
+        }
+        return begun
+    }
+
     private func moveWhatIsKnown(in sentence: Sentence) {
-        for place in sentence.answer?.plan.places ?? [] where sentence.moves.last(where: { $0.place.app == place.app })?.place != place {
+        for place in sentence.sure where sentence.moves.last(where: { $0.place.app == place.app })?.place != place {
             sentence.moves.append((place, move(place)))
         }
     }
@@ -200,6 +266,7 @@ final class EarlyArranger {
         let id = sentence.questions
         let task = Task { () -> WindowPlan? in
             guard let plan = await self.ask(words, isFinished), sentence.isStillWanted(), id > sentence.answer?.id ?? 0 else { return nil }
+            sentence.sure = isFinished && plan.isAll ? plan.places : plan.surePlaces(said: words, before: sentence.answer?.plan.places ?? [])
             sentence.answer = (id, plan)
             guard plan.isAll || !self.isModelLooking() else { return plan }
             self.moveWhatIsKnown(in: sentence)

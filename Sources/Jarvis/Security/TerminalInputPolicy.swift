@@ -24,10 +24,11 @@ public enum TerminalInputPolicy {
             return false
         }
 
-        /// What Return does with the text typed there: it sends a prompt to an agent, and runs anything else.
-        func sending(in app: String) -> String {
+        /// What Return does with the text typed there: it sends a prompt to an agent, and runs anything else. `folder`: the
+        /// one the agent works in, so that two of them can be told apart.
+        func sending(in app: String, folder: String? = nil) -> String {
             switch self {
-            case .assistant(let name): return "Send to \(name.prefix(1).uppercased() + name.dropFirst())"
+            case .assistant(let name): return "Send to \(name.prefix(1).uppercased() + name.dropFirst())" + (folder.map { " in \($0)" } ?? "")
             case .interpreter(let name): return "Run in \(name)"
             case .shell, .unknown: return "Run \(app) input"
             }
@@ -94,6 +95,13 @@ public enum TerminalInputPolicy {
         let segments = windowTitle.components(separatedBy: CharacterSet(charactersIn: "\u{2014}\u{2013}")).map { $0.trimmingCharacters(in: .whitespaces) }
         guard segments.count >= 2, let last = segments.last, isSizeToken(last), foregroundProgram(windowTitle: windowTitle) == .unknown else { return nil }
         return names(in: segments[segments.count - 2]).first
+    }
+
+    /// The folder a terminal is in, where its window title starts with it: "website \u{2014} claude \u{2014} 90\u{00D7}41".
+    static func folder(windowTitle: String) -> String? {
+        let segments = windowTitle.components(separatedBy: CharacterSet(charactersIn: "\u{2014}\u{2013}")).map { $0.trimmingCharacters(in: .whitespaces) }
+        guard segments.count >= 3, let first = segments.first, let last = segments.last, isSizeToken(last), !first.isEmpty, first.count <= 40 else { return nil }
+        return first
     }
 
     /// The program in front, read from the terminal's window title.

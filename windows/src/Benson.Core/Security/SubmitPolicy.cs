@@ -48,14 +48,14 @@ public static class SubmitPolicy
     /// True when the user holds back the word at <paramref name="index"/>: "don't press submit", "stop before you submit
     /// it", "so I can submit it", "let me check, then submit". Getting this wrong only means Benson asks.
     /// </summary>
-    internal static bool IsHeldBack(List<string> words, int index)
+    internal static bool IsHeldBack(List<string> words, int index, bool alsoWhenTheyDoIt = true)
     {
         int from = Math.Max(0, index - 5);
         var before = words.GetRange(from, index - from);
         if (before.Any(HoldWords.Contains)) return true;
         for (int i = 0; i + 1 < before.Count; i++)
             if (before[i] == "let" && before[i + 1] == "me") return true;
-        if (before.TakeLast(2).Any(w => w is "i" or "ill" or "id" or "we" or "well")) return true;
+        if (alsoWhenTheyDoIt && before.TakeLast(2).Any(w => w is "i" or "ill" or "id" or "we" or "well")) return true;
         return before.Count >= 2 && before[^1] == "to" && before[^2] is ("ready" or "how" or "where" or "when");
     }
 

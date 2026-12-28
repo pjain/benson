@@ -23,8 +23,8 @@ public enum SensitiveSites {
     /// The line Benson says or shows instead of looking at or acting on a hidden site.
     public static func refusal(for match: Match) -> String {
         switch match {
-        case .builtIn: return "Benson doesn't work on bank or password manager sites."
-        case .hiddenByUser: return "Benson doesn't work on sites you hide in Privacy & Safety."
+        case .builtIn: return "\(AssistantName.current) doesn't work on bank or password manager sites."
+        case .hiddenByUser: return "\(AssistantName.current) doesn't work on sites you hide in Privacy & Safety."
         }
     }
 
@@ -137,10 +137,14 @@ public enum SensitiveSites {
 /// not read and nothing in it is clicked or typed into (`PrivacyAppPolicy.isPrivacyBlocked` asks this guard). A
 /// command given while it is in front gets a short line instead (see `refusalForFrontmostApp`).
 ///
+/// A page beside the app in use is in a picture of the screen too, so every browser of which a window shows is checked.
+/// In the browser in use, another window with such a page is painted over instead (`partsToPaintOver`), and the browser
+/// stays in use.
+///
 /// The tab's address comes from Benson's browser extension when it is connected in that browser, otherwise from
 /// accessibility (the web area's URL). It is checked when a browser comes to the front, when the session wakes,
 /// about once a second while Benson is awake or working (or while the live screen buffer still runs after it went
-/// to sleep), and before every command that looks at or acts on the screen.
+/// to sleep), and before every command that looks at or acts on the screen. The MCP server checks before every look and step.
 public final class SensitiveSiteGuard: @unchecked Sendable {
     public static let shared = SensitiveSiteGuard()
 
@@ -156,8 +160,12 @@ public final class SensitiveSiteGuard: @unchecked Sendable {
         var hidden: [pid_t: HiddenBrowser] = [:]
         var generation: UInt64 = 0
         var userSites: [String] = []
+        /// The user's whole list, apps and sites, in lower case.
+        var userEntries: Set<String> = []
         /// System uptime of the last check, per browser.
         var checkedAt: [pid_t: TimeInterval] = [:]
+        /// Windows of the browser in use, other than the one in use, in which a hidden site shows.
+        var windowsBeside: Set<CGWindowID> = []
     }
 
     private let state = OSAllocatedUnfairLock(initialState: State())
@@ -199,6 +207,22 @@ public final class SensitiveSiteGuard: @unchecked Sendable {
         state.withLock { $0.hidden[pid]?.match }
     }
 
+    /// What to paint over in a picture of the screen, wherever those windows are by now.
+    public func partsToPaintOver() -> [CGRect] {
+        let windows = state.withLock { $0.windowsBeside }
+        return windows.isEmpty ? [] : windowsShowing().filter { windows.contains($0.id) }.flatMap(\.parts)
+    }
+
+    private func windowsShowing() -> [WindowsInView.Window] {
+        let entries = state.withLock { $0.userEntries }
+        return WindowsInView.onScreen { pid in
+            guard let app = NSRunningApplication(processIdentifier: pid) else { return true }
+            let bundleID = app.bundleIdentifier ?? ""
+            return PrivacyAppPolicy.isSystemSecurityOrSelf(bundleID: bundleID)
+                || PrivacyAppPolicy.isPrivacyBlocked(appName: app.localizedName ?? "", bundleID: bundleID, userExcludedApps: entries)
+        }
+    }
+
     /// The hosts to send the browser extension: the built-in list plus the user's sites.
     public var extensionHosts: [String] {
         SensitiveSites.extensionHosts(userSites: state.withLock { $0.userSites })
@@ -216,8 +240,9 @@ public final class SensitiveSiteGuard: @unchecked Sendable {
     /// Takes the sites from the user's hidden list. Returns true when they changed.
     @discardableResult
     public func updateUserEntries(_ entries: [String]) -> Bool {
-        let sites = SensitiveSites.userSites(from: entries)
+        let sites = SensitiveSites.userSites(from: entries), all = Set(entries.map { $0.lowercased() })
         return state.withLock { s in
+            s.userEntries = all
             guard s.userSites != sites else { return false }
             s.userSites = sites
             // Every browser is checked again against the new list.
@@ -240,6 +265,8 @@ public final class SensitiveSiteGuard: @unchecked Sendable {
 
     @MainActor private var refreshTask: Task<Void, Never>?
     @MainActor private var monitorTask: Task<Void, Never>?
+    /// The app's activity log. The MCP server, a program of its own, has none.
+    @MainActor private var log: (String) -> Void = { _ in }
     @MainActor private var observers: [NSObjectProtocol] = []
     @MainActor private var cancellables = Set<AnyCancellable>()
 
@@ -249,6 +276,7 @@ public final class SensitiveSiteGuard: @unchecked Sendable {
     @MainActor
     public func startMonitoring() {
         guard monitorTask == nil else { return }
+        log = { AppState.shared.appendLog($0) }
         let center = NSWorkspace.shared.notificationCenter
         // Only while Benson is awake or working, or while the live screen buffer still captures after it went to
         // sleep (it lingers a few minutes to start fast): otherwise nothing is captured, and every command checks
@@ -270,10 +298,14 @@ public final class SensitiveSiteGuard: @unchecked Sendable {
             .sink { _ in Task { @MainActor in await SensitiveSiteGuard.shared.refresh() } }
             .store(in: &cancellables)
         monitorTask = Task { @MainActor in
+            var seconds = 0
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 1_000_000_000)
                 guard !Task.isCancelled else { return }
-                guard Self.isWatching, Self.frontmostBrowser() != nil || !SensitiveSiteGuard.shared.hiddenBrowsers.isEmpty else { continue }
+                seconds += 1
+                // A page beside another app hardly ever changes by itself.
+                guard Self.isWatching, seconds.isMultiple(of: Int(Self.besideMaxAge)) || Self.frontmostBrowser() != nil
+                        || !SensitiveSiteGuard.shared.hiddenBrowsers.isEmpty else { continue }
                 await SensitiveSiteGuard.shared.refresh()
             }
         }
@@ -286,11 +318,19 @@ public final class SensitiveSiteGuard: @unchecked Sendable {
         return state.isSessionAwake || state.phase != .sleeping || ScreenVisionEngine.shared.isLiveBufferRunning
     }
 
+    /// How old a check of a browser beside the app in use may be, in seconds.
+    static let besideMaxAge: TimeInterval = 5
+
     /// The line to show instead of running a command while a hidden site is in the front browser tab, or nil.
     /// Checks the tab first unless it was checked in the last `maxAge` seconds.
     @MainActor
     public func refusalForFrontmostApp(maxAge: TimeInterval = 0.75) async -> String? {
-        guard let front = Self.frontmostBrowser() else { return nil }
+        guard let front = Self.frontmostBrowser() else {
+            // Nothing to refuse, but a page beside this app must be left out of the picture.
+            let now = ProcessInfo.processInfo.systemUptime, checked = state.withLock { $0.checkedAt }
+            if browsersShowing().contains(where: { now - (checked[$0.key] ?? 0) > Self.besideMaxAge }) { await refresh() }
+            return nil
+        }
         let pid = front.processIdentifier
         let asked = ProcessInfo.processInfo.systemUptime
         // A check already under way may have started before this browser came to the front: then run another.
@@ -346,10 +386,38 @@ public final class SensitiveSiteGuard: @unchecked Sendable {
         return front
     }
 
+    /// Whether a browser can be seen at all.
+    @MainActor
+    var isABrowserShowing: Bool { !browsersShowing().isEmpty }
+
+    /// The windows that show of each running browser.
+    @MainActor
+    private func browsersShowing() -> [pid_t: [WindowsInView.Window]] {
+        Dictionary(grouping: windowsShowing(), by: \.pid).filter { pid, _ in
+            guard pid != getpid(), let app = NSRunningApplication(processIdentifier: pid) else { return false }
+            return SystemToolsEngine.canonicalSupportedBrowserName(appName: app.localizedName, bundleID: app.bundleIdentifier) != nil
+        }
+    }
+
+    /// What to do about a browser: leave it out as a whole, or paint over some of its windows.
+    /// - Parameters:
+    ///   - page: why the page in its front window is hidden, if it is.
+    ///   - others: the same for its other windows that show.
+    static func verdict(
+        isInUse: Bool, page: SensitiveSites.Match?, others: [CGWindowID: SensitiveSites.Match]
+    ) -> (hide: SensitiveSites.Match?, paintOver: Set<CGWindowID>) {
+        if let page { return (page, []) }
+        return isInUse ? (nil, Set(others.keys)) : (others.values.first, [])
+    }
+
     @MainActor
     private func performRefresh() async {
         var candidates: [NSRunningApplication] = []
-        if let front = Self.frontmostBrowser() { candidates.append(front) }
+        let inUse = Self.frontmostBrowser(), showing = browsersShowing()
+        if let inUse { candidates.append(inUse) }
+        for pid in showing.keys where pid != inUse?.processIdentifier {
+            if let app = NSRunningApplication(processIdentifier: pid) { candidates.append(app) }
+        }
         for hidden in hiddenBrowsers where !candidates.contains(where: { $0.processIdentifier == hidden.pid }) {
             if let app = NSRunningApplication(processIdentifier: hidden.pid), !app.isTerminated {
                 candidates.append(app)
@@ -357,15 +425,29 @@ public final class SensitiveSiteGuard: @unchecked Sendable {
                 forget(pid: hidden.pid)
             }
         }
-        guard !candidates.isEmpty else { return }
+        guard !candidates.isEmpty else {
+            state.withLock { $0.windowsBeside = [] }
+            return
+        }
         let userSites = state.withLock { $0.userSites }
         var results: [(app: NSRunningApplication, match: SensitiveSites.Match?, known: Bool)] = []
+        var beside: Set<CGWindowID> = []
         for app in candidates {
             let pid = app.processIdentifier
             let address = await Self.frontTabAddress(pid: pid)
             var match: SensitiveSites.Match? = address.host.flatMap { SensitiveSites.match(host: $0, userSites: userSites) }
             if match == nil, address.extensionRefused { match = .builtIn }
-            results.append((app, match, address.known))
+            var others: [CGWindowID: SensitiveSites.Match] = [:]
+            if match == nil, let windows = showing[pid], windows.count > 1 {
+                let frames = windows.map(\.frame)
+                for page in await Task.detached(priority: .userInitiated, operation: { AccessibilityEngine.shared.pageURLs(pid: pid, at: frames) }).value {
+                    guard let host = SensitiveSites.host(ofURL: page.url), let why = SensitiveSites.match(host: host, userSites: userSites) else { continue }
+                    for window in windows where window.frame == page.frame { others[window.id] = why }
+                }
+            }
+            let verdict = Self.verdict(isInUse: pid == inUse?.processIdentifier, page: match, others: others)
+            beside.formUnion(verdict.paintOver)
+            results.append((app, verdict.hide, address.known))
         }
         let now = ProcessInfo.processInfo.systemUptime
         // Plain values only cross into the lock.
@@ -376,9 +458,14 @@ public final class SensitiveSiteGuard: @unchecked Sendable {
             }
             return (pid, browser, result.known)
         }
-        let (added, removed): ([HiddenBrowser], [HiddenBrowser]) = state.withLock { s in
+        let paintsOver = beside
+        let (added, removed, morePainted): ([HiddenBrowser], [HiddenBrowser], Bool) = state.withLock { s in
             var added: [HiddenBrowser] = []
             var removed: [HiddenBrowser] = []
+            let morePainted = !paintsOver.isSubset(of: s.windowsBeside)
+            s.windowsBeside = paintsOver
+            // A picture from before shows that page.
+            if morePainted { s.generation &+= 1 }
             for check in checks {
                 s.checkedAt[check.pid] = now
                 // An address that could not be read leaves a hidden browser hidden: it may still show the site.
@@ -393,20 +480,20 @@ public final class SensitiveSiteGuard: @unchecked Sendable {
                     s.generation &+= 1
                 }
             }
-            return (added, removed)
+            return (added, removed, morePainted)
         }
-        guard !added.isEmpty || !removed.isEmpty else { return }
+        if morePainted { log("Privacy: another browser window shows a site that Benson leaves alone, so it is painted over") }
+        guard !added.isEmpty || !removed.isEmpty || morePainted else { return }
         ScreenVisionEngine.shared.privacyFilterChanged()
         if !added.isEmpty {
             BrowserPageAgent.shared.replace(with: nil)
         }
-        let appState = AppState.shared
         for browser in added {
             let kind = browser.match == .builtIn ? "a bank or password manager site" : "a site you hide"
-            appState.appendLog("Privacy: \(browser.appName) shows \(kind), so Benson leaves that browser alone")
+            log("Privacy: \(browser.appName) shows \(kind), so Benson leaves that browser alone")
         }
         for browser in removed {
-            appState.appendLog("Privacy: \(browser.appName) left the hidden site")
+            log("Privacy: \(browser.appName) left the hidden site")
         }
     }
 

@@ -18,7 +18,7 @@
 ## Features
 
 - **Fast & low cost (BYOK) with 3 main providers:**
-  - **OpenRouter (Recommended):** **DeepSeek V4.1 Flash** works best with Benson overall. Pick it with one press under "Quick pick" in Settings. It runs only at American companies that store nothing. There is also a live, searchable picker of every model with vision and tool calling, native routing of `anthropic/*` models through OpenRouter's Anthropic Messages API, and secure key storage in Windows Credential Manager.
+  - **OpenRouter (Recommended):** **DeepSeek V4.1 Flash** works best with Benson overall. Sign in with your browser or paste a key, and new setups start with it. In Settings it is under "Quick pick". It runs only at American companies that store nothing. There is also a live, searchable picker of every model with vision and tool calling, native routing of `anthropic/*` models through OpenRouter's Anthropic Messages API, and secure key storage in Windows Credential Manager.
   - **Anthropic:** **Claude Haiku 5.5** is the second best choice, with prompt caching, three effort levels (Fast, Balanced, Thorough), and opt-in Anthropic web search.
   - **OpenAI:** Supports the OpenAI Responses API (`gpt-6-luna`) plus optional OpenAI Terra routing for vision turns.
   - **Custom / Local (Advanced):** OpenAI-compatible endpoints (**Ollama**, **LM Studio**, **Vercel DeepSeek 1k/s**, and custom URLs) live under Advanced, with live API key validation on save and during onboarding.
@@ -33,7 +33,7 @@
   - **Window text reader:** Reads visible text via UI Automation (`TextPattern`, `ValuePattern`, reading-order tree walk) with Browser CDP fallback and full Privacy Shield filtering.
   - **Richer UI Automation & OCR:** Tracks element focus/enabled/selected/expanded state, refreshes live element bounds before clicking, extracts Windows OCR text targets in logical screen coordinates, and runs tight-ROI checks for small toggles.
   - **Chat-safe newlines:** Remaps `\n` to `Shift+Enter` in Slack, Discord, WhatsApp, Telegram, Microsoft Teams, ChatGPT, and browser chat/messaging tabs while preserving raw `Enter` in Mail and Notepad.
-- **Instant local commands ($0):** Open and close apps or websites (reusing exact-host browser tabs via CDP / UI Automation), live voice scrolling, live dictation, push-to-talk smart dictation, YouTube seeking, in-page find, window tiling (left/right/maximize with DWM border compensation), dark mode toggle, media/volume/brightness keys, zero-token local screen watchers, screen recording (`.mp4` via `ffmpeg` if available, `.avi` MJPEG fallback), personal memory (`memory.md`), and multi-step undo. Reminders run on this computer too, but the AI model sets them up.
+- **Instant local commands ($0):** Open and close apps or websites (reusing exact-host browser tabs via CDP / UI Automation), live voice scrolling, live dictation, push-to-talk smart dictation, YouTube seeking, in-page find, switching to a window by a word of its title ("switch to the budget window", "switch back"), putting windows on a half, in a corner or side by side, dark mode toggle, media/volume/brightness keys, reminders and commands for later that can repeat and are kept when Benson closes ("every weekday at 9, open Slack", listed under **Schedule** in Settings), screen recording (`.mp4` via `ffmpeg` if available, `.avi` MJPEG fallback), personal memory (`memory.md`), and multi-step undo.
 - **Native Windows UI & controls:**
   - Floating status bar that never takes focus, **Pause / Resume** controls when you move the mouse during a task, concise dismissible error pill, draining open-mic countdown bar, Guide Mode controls, 4s Undo chip, Background CDP Mini-PiP preview, confirmation popover, and temporary click-dodge.
   - Per-monitor click-through transparent HUD overlay with hand-drawn, OCR-snapped annotations, interactive step-by-step Guide Mode, Pre-Flight amber spotlight, custom lockstep cursor, and adaptive light/dark streaming reply cards.
@@ -51,8 +51,10 @@
 
 | Action | Default | Configurable in Settings |
 |---|---|---|
-| Talk to Benson (again to stop, twice to type) | `Alt + Space` | `Alt + Space`, `Ctrl + Shift + Space`, `Ctrl + Space`, `Alt + J` |
-| Emergency Stop / Abort | `Alt + Esc` or `Esc × 2` | `Alt + Esc`, `Ctrl + Esc`, `Esc × 2 only` |
+| Talk to Benson (again to stop, twice to type) | `Alt + Space` | Any keys: click the shortcut and press them |
+| Emergency Stop / Abort | `Alt + Esc` or `Esc × 2` | Any keys, or none; `Esc × 2` always works |
+| Turn Benson on or off | `Ctrl + Alt + B` | Any keys, or none |
+| Mute the microphone while Benson is on | `Ctrl + Alt + M` | Any keys, or none |
 | Push-to-Talk | `Off` | `Right Ctrl + Alt`, `Right Alt`, `F13 / Copilot Key` |
 
 ## Build & Run (Windows 10/11)
@@ -80,7 +82,7 @@ dotnet run --project src/Benson.Windows/Benson.Windows.csproj -- --voice-regress
 
 ## Architecture
 
-- `src/Benson.Core` (`net9.0`): Cross-platform core shared with the Linux app in [`../linux`](../linux/): Earlybird-29M SIMD streaming decoder, Wake/STT controller, shared voice lexicon & regression harness, Privacy Shield, SafetyGate, Anthropic/OpenAI/OpenRouter/Custom/Jev/Gemini Decision clients, API key validator, SSE streaming action scanner, SSRF-hardened web search, 30-turn orchestrator, Tier-0 local commands, local scheduler, ActionJournal, memory store, watcher, Guide Mode, and MCP server.
+- `src/Benson.Core` (`net9.0`): Cross-platform core shared with the Linux app in [`../linux`](../linux/): Earlybird-29M SIMD streaming decoder, Wake/STT controller, shared voice lexicon & regression harness, Privacy Shield, SafetyGate, Anthropic/OpenAI/OpenRouter/Custom/Jev/Gemini Decision clients, API key validator, SSE streaming action scanner, SSRF-hardened web search, 30-turn orchestrator, Tier-0 local commands, local scheduler, ActionJournal, memory store, watching a window, Guide Mode, and MCP server.
 - `src/Benson.Windows` (`net9.0-windows10.0.19041.0`): Native Windows backend & programmatic WPF UI: Win32 P/Invoke, Credential Manager, UI Automation, UIA + CDP window text reader, `SendInput` + `WH_KEYBOARD_LL`/`WH_MOUSE_LL` hooks, dynamic-FPS screen capture + `Windows.Media.Ocr` + WASAPI loopback audio ear, screen recorder, PowerShell/CDP/UIA browser tools, WASAPI capture & input device management, `sherpa-onnx` Parakeet + Silero VAD, Darian/OneCore/SAPI TTS, and all floating overlays.
 - `src/Benson.Tests` (`net9.0`): NUnit test suite covering security, privacy redaction, LLM clients, OpenRouter catalog, API key validation, streaming scanners, Earlybird-29M real-weight smoke test, STT accuracy helpers, voice regression & golden vectors, wake word & voice parsers, vision math, browser helpers, orchestrator logic, and MCP protocol.
 

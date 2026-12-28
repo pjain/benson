@@ -35,6 +35,7 @@ internal sealed class UnavailableFrameSource : IFrameSource
     public string Reason { get; }
     public string Name => $"unavailable ({Reason})";
     public bool IsAvailable => false;
+    public string WhyNoWindowPictures => "Benson gets no picture of the screen here";
     public IReadOnlyList<RectD> Displays() => Array.Empty<RectD>();
     public RawFrame? Capture(RectD region, byte[]? reuse = null) => null;
     public void Dispose() { }
@@ -139,19 +140,7 @@ internal sealed class LinuxPlatform : IDisposable
             return (f.AppName, f.ProcessName, ax.FocusedWindowHint(f.Pid));
         });
 
-        var vision = new LinuxScreenVisionEngine(frames, excluded =>
-        {
-            var rects = new List<RectD>();
-            foreach (var (title, app, frame) in ax.VisibleWindows())
-            {
-                if (app.Pid == Environment.ProcessId) continue;
-                if (PrivacyAppPolicy.IsSystemSecurityOrSelf(app.ProcessName, app.Pid) ||
-                    PrivacyAppPolicy.IsPrivacyBlocked(app.AppName, app.ProcessName, excluded) ||
-                    (!string.IsNullOrEmpty(title) && PrivacyAppPolicy.IsPrivacyBlocked(title, app.ProcessName, excluded)))
-                    rects.Add(frame);
-            }
-            return rects;
-        });
+        var vision = new LinuxScreenVisionEngine(frames, ax.PartsToPaintOver, ax.InTheWayOfPictures);
         vision.SetCursorProvider(() => input.IsAvailable ? input.CurrentMouseLocation() : null);
         vision.SetFrontWindowProvider(
             () =>
@@ -169,6 +158,7 @@ internal sealed class LinuxPlatform : IDisposable
 
         var tools = new LinuxSystemToolsEngine(session, catalog, ax, input, clipboard);
         input.Clipboard = () => tools.Clipboard;
+        tools.ClipboardChanges = () => input.ClipboardChanges;
         input.IsInTerminal = () => ax.KeyboardRole() == "terminal";
         if (desktop is not null) tools.SetWindowCloser(h => desktop.Close((nuint)(long)h));
         var reader = new LinuxWindowTextReader(ax, tools, cdpEnabled, cdpPort);

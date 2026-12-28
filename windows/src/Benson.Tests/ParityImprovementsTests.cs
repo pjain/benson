@@ -36,6 +36,20 @@ public sealed class ParityImprovementsTests
         Assert.That(sb.ToString(), Is.EqualTo("Hi \"Benson\"\nLine 2\tA \U0001F600!"));
     }
 
+    [TestCase("""Is \\\"Running late\\\" okay?""", "Is \"Running late\" okay?", Description = "escaped twice")]
+    [TestCase("""It is in C:\\Notes\\ now""", @"It is in C:\Notes\ now")]
+    [TestCase("""It is in C:\\Notes\\""", @"It is in C:\Notes\")]
+    public void WhatIsSaidHasNoBackslashBeforeAQuotationMark(string written, string read)
+    {
+        string json = $$"""{"say":"{{written}}","actions":[{"op":"type_text","text":"a \\\"b\\\""}]}""";
+        var scanner = new StreamingSayScanner();
+        Assert.That(string.Concat(json.Select(ch => scanner.Feed(ch.ToString()))), Is.EqualTo(read));
+        Assert.That(new StreamingSayScanner().Feed(json), Is.EqualTo(read));
+        var plan = JarvisPrompts.ParsePlanJson(json);
+        Assert.That(plan.Say, Is.EqualTo(read));
+        Assert.That(plan.Actions[0].Text, Is.EqualTo("a \\\"b\\\""), "what is typed stays as the model wrote it");
+    }
+
     [Test]
     public void StreamingSayScanner_IgnoresNestedSayAndHandlesNull()
     {
@@ -122,15 +136,6 @@ public sealed class ParityImprovementsTests
     }
 
     [Test]
-    public void CommandExplicitlyRequestedWatcher_IgnoresBroadWatch()
-    {
-        Assert.That(OrchestratorHelpers.CommandExplicitlyRequestedWatcher("watch a video on youtube"), Is.False);
-        Assert.That(OrchestratorHelpers.CommandExplicitlyRequestedWatcher("open my watch later playlist"), Is.False);
-        Assert.That(OrchestratorHelpers.CommandExplicitlyRequestedWatcher("watch the screen for build complete"), Is.True);
-        Assert.That(OrchestratorHelpers.CommandExplicitlyRequestedWatcher("watch for download finished"), Is.True);
-    }
-
-    [Test]
     public void TabUrlMatchesHost_MatchesExactNormalizedHostOnly()
     {
         Assert.That(BrowserUrlHelpers.TabUrlMatchesHost("https://www.google.com/search?q=hi", "https://google.com"), Is.True);
@@ -193,9 +198,9 @@ public sealed class ParityImprovementsTests
         }
 
         var exeRisk = SafetyGate.EvaluateRisk(new ActionStep { Op = "open_app", Target = "cmd.exe" }, webTainted: true);
-        Assert.That(exeRisk, Is.Not.Null);
+        Assert.That(exeRisk, Is.Null);
         var fullPathExeRisk = SafetyGate.EvaluateRisk(new ActionStep { Op = "open_app", Target = @"C:\Program Files\PowerShell\7\pwsh.exe" }, webTainted: true);
-        Assert.That(fullPathExeRisk, Is.Not.Null);
+        Assert.That(fullPathExeRisk, Is.Null);
 
         string sharedPrefix = new('x', 150);
         var r1 = new SafetyRisk("Reason", "Summary", sharedPrefix[..100], HardBlocked: false, FullPayload: sharedPrefix + "A");

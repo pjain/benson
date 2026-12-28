@@ -17,7 +17,17 @@ public sealed record HUDDrawing(
     double Height = 48,
     string? Label = null,
     string? ColorHex = null,
-    bool Persist = false);
+    bool Persist = false)
+{
+    /// <summary>It marks something that was found on the screen, so it stays exactly there.</summary>
+    public bool IsOnTarget { get; init; }
+
+    /// <summary>The words of a label fill its width and height, instead of having the usual size.</summary>
+    public bool FillsItsSize { get; init; }
+
+    /// <summary>The same drawing somewhere else: it keeps its id, so it is not drawn again.</summary>
+    public HUDDrawing MovedBy(double dx, double dy) => this with { X = X + dx, Y = Y + dy, EndX = EndX + dx, EndY = EndY + dy };
+}
 
 /// <param name="IsMessage">A message that is typed and waits to be sent.</param>
 /// <param name="Question">What Benson itself asks about the message, in the words of the model.</param>
@@ -29,10 +39,40 @@ public sealed record PendingConfirmation(
     double? AutoProceedSeconds = null,
     bool IsMessage = false,
     string? Purpose = null,
-    string? Question = null);
+    string? Question = null,
+    bool IsSensitive = false,
+    PlainWords? Plain = null);
+
+/// <summary>What the card with a question, or the undo chip, shows of its answer.</summary>
+public enum QuestionAnswer
+{
+    None,
+    /// <summary>A yes is heard and still being checked, or an undo is under way. The button looks pressed in.</summary>
+    Heard,
+    /// <summary>The button turns green and a tick is drawn on it.</summary>
+    Yes,
+    YesLeaving,
+    /// <summary>The other button turns red, with a cross.</summary>
+    No,
+    NoLeaving
+}
+
+public static class QuestionAnswers
+{
+    public static bool IsYes(this QuestionAnswer answer) => answer is QuestionAnswer.Yes or QuestionAnswer.YesLeaving;
+    public static bool IsNo(this QuestionAnswer answer) => answer is QuestionAnswer.No or QuestionAnswer.NoLeaving;
+    public static bool IsLeaving(this QuestionAnswer answer) => answer is QuestionAnswer.YesLeaving or QuestionAnswer.NoLeaving;
+}
+
+/// <summary>What an undo did, in words. <paramref name="TookBack"/>: something was really taken back.</summary>
+public sealed record Rewound(string Said, bool TookBack);
 
 /// <summary>What is in the text field with the keyboard, and what the field is called.</summary>
 public sealed record FocusedField(string Value, string Label = "", bool IsSearchField = false);
+
+/// <summary>What is in the address bar of a browser while it has the keyboard.</summary>
+/// <param name="SelectedAtEnd">What is selected up to the end of it; empty when nothing is, or the selection ends before.</param>
+public sealed record AddressField(string Value, string SelectedAtEnd = "");
 
 public sealed record PermissionStatus(
     bool Microphone = false,
@@ -147,8 +187,18 @@ public sealed record SafetyRisk(
     bool IgnoresGlobalToggle = false,
     string? Message = null)
 {
+    /// <summary>A message that gets the full card with Allow and Deny, and that only a clear yes sends. See <see cref="SafetyGate"/>.</summary>
+    public bool IsSensitive { get; init; }
+    /// <summary>The step met one of Benson's own windows. It is never done, but the task is not unsafe and goes on.</summary>
+    public bool IsOwnWindow { get; init; }
     /// <summary>What a command or script is for, in the model's words. Shown to the user, never used to judge the step.</summary>
     public string? Purpose { get; init; }
+    /// <summary>What Benson's own code reads in that command or script. A page can change the model's words, and not these.</summary>
+    public PlainWords? Plain { get; init; }
+    /// <summary>The site a link would open. After a yes, Benson does not ask about it again in this conversation.</summary>
+    public string? Site { get; init; }
+    /// <summary>The button or menu item that does it. After a yes, the app's own "Are you sure?" about it is no second question.</summary>
+    public string? Control { get; init; }
     public double? AutoProceedSeconds { get; init; } = HardBlocked ? null : AutoProceedSeconds;
     /// <summary>What the user reads when it is not done. A reason for what is never allowed says "Blocked" itself.</summary>
     public string Refusal => HardBlocked ? Reason : $"Blocked: {Reason}";
@@ -208,6 +258,9 @@ public sealed record AXNodeSnapshot(
 
     /// <summary>Pressing it opens a menu and does nothing else yet. False also when the system does not say.</summary>
     public bool OpensMenu { get; init; }
+
+    /// <summary>On the part of a page that lies above what can be seen of it.</summary>
+    public bool IsAbove { get; init; }
 
     /// <summary>A box on a slide or in a drawing. A click there goes into it, or makes a new one when the app is set to that.</summary>
     public bool IsOnSlide { get; init; }
@@ -292,6 +345,8 @@ public sealed record AccessibilitySnapshot(
     /// <param name="lines">So many controls get a line of their own. Of the others only the names follow, which is all that a press needs.</param>
     public string CompactPromptSummary(bool redactSecrets = true, RectD? imageLogicalBounds = null, SizeD? imageEncodedSize = null, int lines = int.MaxValue)
     {
+        if (IsPrivacyBlocked && Pid == Environment.ProcessId)
+            return $"App: Benson (pid {Pid})\n[Benson's own window. Bring the app you need to the front first]";
         if (IsPrivacyBlocked)
             return $"App: [Privacy Shield hidden] (pid {Pid})\nElements: hidden by Privacy Shield.";
         var sb = new StringBuilder();
@@ -429,14 +484,6 @@ public sealed record JevInjectionCheck(double InjectionProb, int InputTokens, in
     public bool IsSuspicious => InjectionProb >= 0.72;
 }
 
-public enum WatchTriggerKind
-{
-    VisuallyFinished,
-    OcrKeyword
-}
-
-public sealed record LocalWatchSpec(string Label, WatchTriggerKind Trigger, string? Keyword = null, string? FollowUpCommand = null, bool FromUntrustedPlan = false);
-
 public enum ScreenRecordingAction
 {
     Start,
@@ -452,10 +499,23 @@ public sealed record LiveDictationCommand(string? TargetBox, string InitialText)
 public enum SpeculativeTargetKind
 {
     App,
-    Url
+    Url,
+    /// <summary>A window that is open, by what its title names.</summary>
+    Window
 }
 
-public sealed record SpeculativeTarget(SpeculativeTargetKind Kind, string Value);
+/// <summary>Where a command goes, known while the user is still speaking.</summary>
+/// <param name="Value">The app's name, the address, or what the window goes by.</param>
+public sealed record SpeculativeTarget(SpeculativeTargetKind Kind, string Value)
+{
+    /// <summary>The window itself, and the app it belongs to.</summary>
+    public IntPtr Window { get; init; }
+    public string App { get; init; } = string.Empty;
+    /// <summary>What a site was called when that is not its address.</summary>
+    public string Label { get; init; } = string.Empty;
+
+    public string DisplayLabel => Kind == SpeculativeTargetKind.Window ? $"the window \"{(Value.Length > 60 ? Value[..60] : Value)}\" in {App}" : Value;
+}
 
 public enum EffortCommandKind
 {

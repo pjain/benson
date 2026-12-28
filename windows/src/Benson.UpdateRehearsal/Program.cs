@@ -12,8 +12,8 @@ using Org.BouncyCastle.Math.EC.Rfc8032;
 // scripts/update_rehearsal.py publishes it in several versions and watches an old one become a new one.
 //
 // It keeps its files in "data" next to its own folder. log.txt says what happened. A file named "busy" stands for
-// Benson working, "no" for automatic updates being off, and "quit" asks for a normal quit. With --serve it stands for the
-// MCP server that an editor keeps open, until there is a file named "served".
+// Benson working, "no" for automatic updates being off, "now" presses "Update now", and "quit" asks for a normal quit.
+// With --serve it stands for the MCP server that an editor keeps open, until there is a file named "served".
 
 string version = typeof(Program).Assembly.GetName().Version!.ToString(3);
 string fault = typeof(Program).Assembly.GetCustomAttributes<AssemblyMetadataAttribute>().First(a => a.Key == "RehearsalFault").Value ?? "";
@@ -67,7 +67,9 @@ state.PropertyChanged += (_, e) =>
 {
     if (e.PropertyName == nameof(AppState.UpdateStatus)) Log($"status {state.UpdateStatus.State} {state.UpdateStatus.Version}".TrimEnd());
     if (e.PropertyName == nameof(AppState.AvailableUpdateTag) && state.AvailableUpdateTag is { } tag) Log($"link {tag}");
+    if (e.PropertyName == nameof(AppState.UpdateCard) && state.UpdateCard is { } card) Log($"card {card.Kind}");
 };
+UpdateActivity Activity() => new(new KeyboardAbortActivity(Has("busy") ? JarvisPhase.Acting : JarvisPhase.Sleeping));
 bool quitting = false;
 using var updater = new AutoUpdater(
     state,
@@ -81,7 +83,7 @@ using var updater = new AutoUpdater(
         FirstCheckAfter = TimeSpan.Zero,
         LastCheckPath = Path.Combine(data, "last-check.txt")
     },
-    () => new UpdateActivity(new KeyboardAbortActivity(Has("busy") ? JarvisPhase.Acting : JarvisPhase.Sleeping)),
+    Activity,
     () => quitting = true,
     () => Log("asked"),
     Log);
@@ -89,6 +91,21 @@ while (!quitting)
 {
     updater.Tick();
     state.UpdatesAutomatically = !Has("no");
+    if (Has("now"))
+    {
+        File.Delete(Path.Combine(data, "now"));
+        _ = UpdateNews.For(state, updater, new UpdateNews.Shell
+        {
+            Activity = Activity,
+            IsAskingAboutUpdates = () => false,
+            SecondsSinceInput = () => 0,
+            IsFilmOrTalk = () => false,
+            IsPointerOnCard = () => false,
+            Open = page => Log($"opens {page}"),
+            Write = () => { },
+            OnAppThread = change => change()
+        }).UpdateAsync("v1.0.1");
+    }
     if (Has("quit"))
     {
         File.Delete(Path.Combine(data, "quit"));

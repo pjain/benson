@@ -19,7 +19,7 @@ public sealed class OpenAIClient : IJarvisLLMClient
     private const string PromptCacheKey = "jarvis-desktop-v4";
     private const string DefaultImageDetail = "original";
     private const int MaxResponseBytes = 2 * 1024 * 1024;
-    private static readonly Uri EndpointUri = new("https://api.openai.com/v1/responses");
+    internal static readonly Uri EndpointUri = new("https://api.openai.com/v1/responses");
 
     private readonly HttpClient _httpClient;
     private readonly HttpClient _streamClient;
@@ -295,7 +295,7 @@ public sealed class OpenAIClient : IJarvisLLMClient
                     ["type"] = "function",
                     ["name"] = JarvisPrompts.ExecuteBatchToolName,
                     ["description"] = JarvisPrompts.ExecuteBatchToolDescription,
-                    ["parameters"] = JarvisPrompts.GetExecuteBatchSchemaNode()
+                    ["parameters"] = JarvisPrompts.GetExecuteBatchSchemaNode(payload.SwitchedOff)
                 }
             },
             ["tool_choice"] = new JsonObject
@@ -747,7 +747,7 @@ public sealed class OpenAIClient : IJarvisLLMClient
         };
     }
 
-    private static HttpRequestMessage CreateRequest(string apiKey, HttpContent body, bool acceptSse)
+    internal static HttpRequestMessage CreateRequest(string apiKey, HttpContent body, bool acceptSse)
     {
         var req = new HttpRequestMessage(HttpMethod.Post, EndpointUri)
         {
@@ -761,7 +761,7 @@ public sealed class OpenAIClient : IJarvisLLMClient
         return req;
     }
 
-    private static LLMTokenUsage? ParseUsage(JsonElement root, string modelId, bool fastMode = false)
+    internal static LLMTokenUsage? ParseUsage(JsonElement root, string modelId, bool fastMode = false)
     {
         if (!root.TryGetProperty("usage", out var u) || u.ValueKind != JsonValueKind.Object)
             return null;

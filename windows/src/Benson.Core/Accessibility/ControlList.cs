@@ -24,7 +24,7 @@ public static class ControlList
     {
         if (all.Count <= most) return [.. all];
         var keep = all.Select((item, at) => (at, about: about(item)))
-            .OrderBy(c => c.about.IsOnTop ? 0 : c.about.Role is "Edit" or "ComboBox" or "Spinner" or "Slider" ? 1 : c.about.IsUsable ? 2 : 3)
+            .OrderBy(c => c.about.IsOnTop ? 0 : c.about.Role is "Edit" or "ComboBox" or "Spinner" or "Slider" or DateField.Role ? 1 : c.about.IsUsable ? 2 : 3)
             .Take(most).Select(c => c.at).Order().ToList();
         return [.. keep.Select(at => all[at])];
     }

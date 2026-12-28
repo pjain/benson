@@ -1,6 +1,7 @@
 using System.Net;
 using System.Net.Sockets;
 using Benson.Core.Models;
+using Benson.Core.State;
 
 namespace Benson.Core.Networking;
 
@@ -101,7 +102,7 @@ public static class ErrorPresenter
     /// <summary>
     /// Returns a friendly rewrite for replies that are raw failures, or <see langword="null"/> for ordinary replies.
     /// </summary>
-    public static FriendlyError? Present(string? rawReply, LLMProviderChoice provider)
+    public static FriendlyError? Present(string? rawReply, LLMProviderChoice provider, OpenRouterRouting routing = default)
     {
         string trimmed = (rawReply ?? string.Empty).Trim();
         string low = trimmed.ToLowerInvariant();
@@ -111,7 +112,7 @@ public static class ErrorPresenter
         {
             return new FriendlyError(
                 FriendlyErrorKind.MissingKey,
-                "Benson needs an API key before it can act. Add an Anthropic, OpenAI, or OpenRouter key in Settings.",
+                $"{AssistantName.Current} needs an API key before it can act. Add an Anthropic, OpenAI, or OpenRouter key in Settings.",
                 "No API key",
                 "Add Key",
                 FriendlyErrorAction.OpenSettings());
@@ -124,6 +125,9 @@ public static class ErrorPresenter
         }
 
         int? status = HttpStatus(trimmed);
+        // Before the 503 "overloaded" and 404 "model" cases, which have the same numbers.
+        if (status is 404 or 503 && OpenRouterRouting.IsNoMatchingProviderError(trimmed))
+            return NoMatchingProvider(routing.NoMatchingProviderMessage);
 
         string[] creditCues =
         [
@@ -225,7 +229,7 @@ public static class ErrorPresenter
         {
             return new FriendlyError(
                 FriendlyErrorKind.Offline,
-                $"Benson can't reach {name}. Check your internet connection and try again.",
+                $"{AssistantName.Current} can't reach {name}. Check your internet connection and try again.",
                 "Offline");
         }
 
@@ -253,6 +257,9 @@ public static class ErrorPresenter
             FriendlyErrorAction.OpenSettings());
     }
 
+    private static FriendlyError NoMatchingProvider(string message) =>
+        new(FriendlyErrorKind.ModelUnavailable, message, "No provider", "Open Settings", FriendlyErrorAction.OpenSettings());
+
     /// <summary>
     /// Maps a classified provider failure (<see cref="LlmErrorClassifier.Present"/>) into a concise pill label,
     /// plain message, and single provider-aware action (such as <c>Open Billing</c> or <c>Fix Key</c>).
@@ -270,7 +277,7 @@ public static class ErrorPresenter
             case LlmErrorKind.MissingKey:
                 return new FriendlyError(
                     FriendlyErrorKind.MissingKey,
-                    Message("Benson needs an API key before it can act. Add an Anthropic, OpenAI, or OpenRouter key in Settings."),
+                    Message($"{AssistantName.Current} needs an API key before it can act. Add an Anthropic, OpenAI, or OpenRouter key in Settings."),
                     "No API key",
                     "Add Key",
                     FriendlyErrorAction.OpenSettings());
@@ -325,7 +332,7 @@ public static class ErrorPresenter
             case LlmErrorKind.Network:
                 return new FriendlyError(
                     FriendlyErrorKind.Offline,
-                    Message($"Benson can't reach {name}. Check your internet connection and try again."),
+                    Message($"{AssistantName.Current} can't reach {name}. Check your internet connection and try again."),
                     "Offline");
 
             case LlmErrorKind.Timeout:
@@ -341,6 +348,9 @@ public static class ErrorPresenter
                     "Model error",
                     "Open Settings",
                     FriendlyErrorAction.OpenSettings());
+
+            case LlmErrorKind.NoMatchingProvider:
+                return NoMatchingProvider(Message(default(OpenRouterRouting).NoMatchingProviderMessage));
 
             case LlmErrorKind.RequestTooLarge:
                 return new FriendlyError(
@@ -573,15 +583,15 @@ public static class AccessibilityAnnouncer
 {
     public static string? PhaseAnnouncement(JarvisPhase oldPhase, JarvisPhase newPhase) => newPhase switch
     {
-        JarvisPhase.Listening => "Benson is listening",
-        JarvisPhase.Thinking => oldPhase == JarvisPhase.Acting ? null : "Benson is thinking",
+        JarvisPhase.Listening => $"{AssistantName.Current} is listening",
+        JarvisPhase.Thinking => oldPhase == JarvisPhase.Acting ? null : $"{AssistantName.Current} is thinking",
         JarvisPhase.Acting => oldPhase is JarvisPhase.Thinking or JarvisPhase.Listening or JarvisPhase.Sleeping
-            ? "Benson is working"
+            ? $"{AssistantName.Current} is working"
             : null,
         JarvisPhase.Confirming => null,
-        JarvisPhase.Error => "Benson hit a problem",
-        JarvisPhase.Paused => oldPhase == JarvisPhase.Paused ? null : "Benson is paused",
-        JarvisPhase.Sleeping => oldPhase is JarvisPhase.Acting or JarvisPhase.Thinking ? "Benson is done" : null,
+        JarvisPhase.Error => $"{AssistantName.Current} hit a problem",
+        JarvisPhase.Paused => oldPhase == JarvisPhase.Paused ? null : $"{AssistantName.Current} is paused",
+        JarvisPhase.Sleeping => oldPhase is JarvisPhase.Acting or JarvisPhase.Thinking ? $"{AssistantName.Current} is done" : null,
         _ => null
     };
 }

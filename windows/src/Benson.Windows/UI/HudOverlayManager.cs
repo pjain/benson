@@ -1,11 +1,13 @@
 using System.ComponentModel;
+using System.Diagnostics;
 using Benson.Core.Brain;
+using Benson.Core.Ink;
 using Benson.Core.Models;
 using Benson.Core.State;
-using Benson.Windows.Native;
 using Wpf = System.Windows;
 using WpfAnim = System.Windows.Media.Animation;
 using WpfControls = System.Windows.Controls;
+using WpfDocuments = System.Windows.Documents;
 using WpfEffects = System.Windows.Media.Effects;
 using WpfMedia = System.Windows.Media;
 using WpfShapes = System.Windows.Shapes;
@@ -15,7 +17,7 @@ namespace Benson.Windows.UI;
 
 /// <summary>
 /// Per-monitor click-through transparent HUD overlay manager:
-/// 1. Hand-drawn vector annotations with deterministic penJitter seeded from Id.GetHashCode()
+/// 1. Benson's drawings, as ink (<see cref="InkView"/>)
 /// 2. Guide Mode pulsing sky-blue ring + directional arrow + pure-black "k/N · label" badge
 /// 3. Pre-Flight amber spotlight rounded rectangle + warning badge over PendingConfirmation.TargetRect
 /// 4. Lockstep custom cursor arrow + aura + click ripple (isolated to CursorOverlayState for 60 Hz glides)
@@ -38,7 +40,6 @@ public sealed class HudOverlayManager : IDisposable
     private readonly List<MonitorOverlay> _overlays = [];
     private readonly OverlayWindow _replyWindow;
     private readonly TypewriterReplyCard _replyCard;
-    private readonly WpfThreading.DispatcherTimer _fgWatchTimer;
 
     private IReadOnlyList<HUDDrawing>? _lastDrawings;
     private string? _lastReplyText;
@@ -46,14 +47,15 @@ public sealed class HudOverlayManager : IDisposable
     private RectD? _lastReplyAvoidRect;
     private bool _lastReplyLight;
     private bool _lastReplyStreaming;
+    private string? _lastReplyActionLabel;
     private bool _lastStatusWidgetActive;
+    private TopBarPlace? _lastBarPlace;
     private bool _lastHasPip;
     private PendingConfirmation? _lastPending;
     private Guid? _lastGuideStepId;
     private string _lastGuideProgress = string.Empty;
     private bool _hasLockedReplySurface;
     private string _lockedReplyBaseText = string.Empty;
-    private IntPtr _lastForegroundHwnd;
     private bool _disposed;
 
     public HudOverlayManager(AppState appState, GuideModeController guide, WpfThreading.Dispatcher? dispatcher = null)
@@ -65,7 +67,8 @@ public sealed class HudOverlayManager : IDisposable
         _replyCard = new TypewriterReplyCard(
             _dispatcher,
             paused => _appState.SetReplyHoverPaused(paused),
-            () => _appState.DismissReply());
+            () => _appState.DismissReply(),
+            () => _appState.InvokeReplyAction());
         _replyCard.Root.HorizontalAlignment = Wpf.HorizontalAlignment.Left;
         _replyCard.Root.VerticalAlignment = Wpf.VerticalAlignment.Top;
 
@@ -97,21 +100,6 @@ public sealed class HudOverlayManager : IDisposable
         WpfHelpers.ApplyOverlayWindowStyles(_replyWindow, clickThrough: false, noActivate: true);
         WpfHelpers.SetStealthExcludeFromCapture(_replyWindow, _appState.StealthOnScreenShare);
         WpfHelpers.EnsureWindowHandle(_replyWindow);
-
-        _fgWatchTimer = new WpfThreading.DispatcherTimer(WpfThreading.DispatcherPriority.Background, _dispatcher)
-        {
-            Interval = TimeSpan.FromMilliseconds(300)
-        };
-        _fgWatchTimer.Tick += (_, _) =>
-        {
-            if (_disposed) return;
-            IntPtr fg = WpfHelpers.GetForegroundWindow();
-            if (fg == IntPtr.Zero || fg == _lastForegroundHwnd) return;
-            _ = Win32.GetWindowThreadProcessId(fg, out uint pid);
-            if (pid == (uint)Environment.ProcessId) return;
-            _lastForegroundHwnd = fg;
-            _appState.ClearEphemeralDrawings();
-        };
 
         _appState.PropertyChanged += OnAppStatePropertyChanged;
         _appState.DrawingsChanged += OnDrawingsChanged;
@@ -159,11 +147,15 @@ public sealed class HudOverlayManager : IDisposable
 
             case nameof(AppState.Drawings):
             case nameof(AppState.ReplyText):
+            case nameof(AppState.IsReplyOnlySpoken):
             case nameof(AppState.ReplyAnchorPoint):
+            case nameof(AppState.TopBarPlace):
             case nameof(AppState.ReplyAvoidRect):
             case nameof(AppState.ReplyUseLightSurface):
             case nameof(AppState.IsReplyStreaming):
+            case nameof(AppState.ReplyActionLabel):
             case nameof(AppState.PendingConfirmation):
+            case nameof(AppState.AnsweredQuestion):
             case nameof(AppState.Phase):
             case nameof(AppState.IsScreenRecording):
             case nameof(AppState.ScreenRecordingCountdown):
@@ -193,7 +185,7 @@ public sealed class HudOverlayManager : IDisposable
         var screens = WpfHelpers.GetAllScreensInfo();
         foreach (var screen in screens)
         {
-            _overlays.Add(new MonitorOverlay(screen, () => _appState.StealthOnScreenShare, _dispatcher));
+            _overlays.Add(new MonitorOverlay(screen, _appState, _dispatcher));
         }
 
         // Force full layer sync on new windows
@@ -210,13 +202,14 @@ public sealed class HudOverlayManager : IDisposable
     {
         if (_disposed || _overlays.Count == 0) return;
 
-        var drawings = _appState.Drawings;
+        var drawings = _appState.DrawingsInSight;
         var pending = _appState.PendingConfirmation;
-        var replyText = pending is null ? _appState.ReplyText : null;
+        var replyText = _appState.QuestionOnScreen is null ? _appState.ReplyCardText : null;
         var replyAnchor = _appState.ReplyAnchorPoint;
         var replyAvoidRect = _appState.ReplyAvoidRect;
         var replyLight = _appState.ReplyUseLightSurface;
         var replyStreaming = _appState.IsReplyStreaming;
+        var replyActionLabel = _appState.ReplyActionLabel;
         var guideStep = _guide.CurrentStep;
         var guideProgress = _guide.StepProgressLabel;
         var statusActive = IsStatusWidgetActive();
@@ -231,7 +224,9 @@ public sealed class HudOverlayManager : IDisposable
                           || replyAvoidRect != _lastReplyAvoidRect
                           || replyLight != _lastReplyLight
                           || replyStreaming != _lastReplyStreaming
+                          || !string.Equals(replyActionLabel, _lastReplyActionLabel, StringComparison.Ordinal)
                           || statusActive != _lastStatusWidgetActive
+                          || _appState.TopBarPlace != _lastBarPlace
                           || hasPip != _lastHasPip;
 
         _lastDrawings = drawings;
@@ -243,7 +238,9 @@ public sealed class HudOverlayManager : IDisposable
         _lastReplyAvoidRect = replyAvoidRect;
         _lastReplyLight = replyLight;
         _lastReplyStreaming = replyStreaming;
+        _lastReplyActionLabel = replyActionLabel;
         _lastStatusWidgetActive = statusActive;
+        _lastBarPlace = _appState.TopBarPlace;
         _lastHasPip = hasPip;
 
         foreach (var ov in _overlays)
@@ -254,22 +251,8 @@ public sealed class HudOverlayManager : IDisposable
             ov.UpdateVisibility();
         }
 
-        bool hasEphemeral = drawings.Any(d => !d.Persist);
-        if (hasEphemeral)
-        {
-            if (!_fgWatchTimer.IsEnabled)
-            {
-                _lastForegroundHwnd = WpfHelpers.GetForegroundWindow();
-                _fgWatchTimer.Start();
-            }
-        }
-        else if (_fgWatchTimer.IsEnabled)
-        {
-            _fgWatchTimer.Stop();
-        }
-
         if (replyDirty)
-            UpdateReplyWindow(replyText, replyAnchor, replyAvoidRect, replyLight, replyStreaming, drawings, statusActive, hasPip);
+            UpdateReplyWindow(replyText, replyAnchor, replyAvoidRect, replyLight, replyStreaming, replyActionLabel, drawings, statusActive, hasPip);
     }
 
     private void UpdateReplyWindow(
@@ -278,6 +261,7 @@ public sealed class HudOverlayManager : IDisposable
         RectD? avoidRect,
         bool useLightSurface,
         bool isStreaming,
+        string? actionLabel,
         IReadOnlyList<HUDDrawing> drawings,
         bool statusActive,
         bool hasPip)
@@ -327,7 +311,9 @@ public sealed class HudOverlayManager : IDisposable
                 }
             }
         }
-        var screen = target ?? _overlays.FirstOrDefault(o => o.Screen.IsPrimary)?.Screen ?? _overlays[0].Screen;
+        var barPlace = _appState.TopBarPlace;
+        var screen = target ?? _overlays.FirstOrDefault(o => o.Screen.Key == barPlace?.Screen.Key)?.Screen
+            ?? _overlays.FirstOrDefault(o => o.Screen.IsPrimary)?.Screen ?? _overlays[0].Screen;
 
         var currentReply = replyText!;
         bool isContinuation = !string.IsNullOrEmpty(_lockedReplyBaseText)
@@ -337,12 +323,13 @@ public sealed class HudOverlayManager : IDisposable
             _hasLockedReplySurface = false;
         _lockedReplyBaseText = currentReply;
 
-        _replyCard.SetText(currentReply, useLightSurface, isStreaming);
+        _replyCard.SetText(currentReply, useLightSurface, _appState.KeepsStill, actionLabel);
         _replyCard.Root.Measure(new Wpf.Size(MaxReplyCardWidth, MaxReplyCardHeight));
         double cardW = MaxReplyCardWidth;
         double cardH = Math.Clamp(_replyCard.Root.DesiredSize.Height, 36.0, MaxReplyCardHeight);
 
-        var (localLeft, localTop) = ClampedReplyTopLeft(screen, drawings, anchor, avoidRect, cardW, cardH, statusActive && screen.IsPrimary, hasPip && screen.IsPrimary);
+        RectD? bar = statusActive && barPlace is { } place && place.Screen.Key == screen.Key ? screen.ToLocalDipRect(place.Bar) : null;
+        var (localLeft, localTop) = ClampedReplyTopLeft(screen, drawings, anchor, avoidRect, cardW, cardH, bar, barPlace?.OpensAbove == true, hasPip);
         double scale = screen.DpiScale;
         var cardPhys = new RectD(
             screen.PhysicalBounds.X + localLeft * scale,
@@ -360,7 +347,7 @@ public sealed class HudOverlayManager : IDisposable
             {
                 useLightSurface = lockedLight;
                 _lastReplyLight = lockedLight;
-                _replyCard.SetText(currentReply, useLightSurface, isStreaming);
+                _replyCard.SetText(currentReply, useLightSurface, _appState.KeepsStill, actionLabel);
             }
         }
 
@@ -386,58 +373,32 @@ public sealed class HudOverlayManager : IDisposable
         }
     }
 
+    private static HUDDrawing OnScreen(HUDDrawing item, ScreenDipInfo screen)
+    {
+        var bounds = screen.PhysicalBounds;
+        double scale = screen.DpiScale;
+        return item with
+        {
+            X = (item.X - bounds.X) / scale,
+            Y = (item.Y - bounds.Y) / scale,
+            EndX = (item.EndX - bounds.X) / scale,
+            EndY = (item.EndY - bounds.Y) / scale,
+            Width = item.Width / scale,
+            Height = item.Height / scale
+        };
+    }
+
+    private static SizeD SizeOf(ScreenDipInfo screen) =>
+        new(screen.PhysicalBounds.Width / screen.DpiScale, screen.PhysicalBounds.Height / screen.DpiScale);
+
     private static RectD DrawingRectLocal(HUDDrawing item, ScreenDipInfo screen)
     {
-        double scale = screen.DpiScale;
-        var start = screen.ToLocalDip(item.X, item.Y);
-        double sx = start.X;
-        double sy = start.Y;
-        double iw = item.Width / scale;
-        double ih = item.Height / scale;
-        RectD rect;
-        switch (item.Kind)
-        {
-            case HUDDrawingKind.Circle:
-            case HUDDrawingKind.Ripple:
-            {
-                double w = Math.Max(32, iw);
-                double h = Math.Max(32, ih);
-                rect = new RectD(sx - w * 0.5, sy - h * 0.5, w, h);
-                break;
-            }
-            case HUDDrawingKind.Box:
-                rect = new RectD(sx, sy, Math.Max(28, iw), Math.Max(22, ih));
-                break;
-            case HUDDrawingKind.Highlight:
-                rect = new RectD(sx, sy, Math.Max(36, iw), Math.Max(20, ih));
-                break;
-            case HUDDrawingKind.Arrow:
-            case HUDDrawingKind.Line:
-            {
-                double defDx = item.Kind == HUDDrawingKind.Arrow ? 70 * scale : 90 * scale;
-                double defDy = item.Kind == HUDDrawingKind.Arrow ? 45 * scale : 0;
-                var end = screen.ToLocalDip(item.EndX ?? (item.X + defDx), item.EndY ?? (item.Y + defDy));
-                double minX = Math.Min(sx, end.X) - 8;
-                double minY = Math.Min(sy, end.Y) - 8;
-                double maxX = Math.Max(sx, end.X) + 8;
-                double maxY = Math.Max(sy, end.Y) + 8;
-                rect = new RectD(minX, minY, maxX - minX, maxY - minY);
-                break;
-            }
-            case HUDDrawingKind.Label:
-                rect = new RectD(sx - 110, sy - 16, 220, 32);
-                break;
-            default:
-                rect = new RectD(sx - 16, sy - 16, 32, 32);
-                break;
-        }
-
-        if (!string.IsNullOrWhiteSpace(item.Label) &&
-            item.Kind is HUDDrawingKind.Circle or HUDDrawingKind.Ripple or HUDDrawingKind.Box or HUDDrawingKind.Arrow)
-        {
-            rect = new RectD(rect.X, rect.Y - 28.0, rect.Width, rect.Height + 28.0);
-        }
-        return rect;
+        var rect = InkPage.AreaOf(OnScreen(item, screen), SizeOf(screen));
+        if (string.IsNullOrWhiteSpace(item.Label) || item.Kind is not (HUDDrawingKind.Circle or HUDDrawingKind.Ripple or HUDDrawingKind.Box or HUDDrawingKind.Arrow))
+            return rect;
+        // Room for the name above it.
+        double top = Math.Max(0, rect.Top - 28);
+        return new RectD(rect.X, top, rect.Width, rect.Bottom - top);
     }
 
     private static (double Left, double Top) ClampedReplyTopLeft(
@@ -447,7 +408,8 @@ public sealed class HudOverlayManager : IDisposable
         RectD? avoidRect,
         double cardW,
         double cardH,
-        bool statusActive,
+        RectD? bar,
+        bool opensAbove,
         bool hasPip)
     {
         double waLeft = screen.DipWorkArea.X - screen.DipBounds.X;
@@ -459,10 +421,9 @@ public sealed class HudOverlayManager : IDisposable
         double minX = waLeft + sidePad;
         double maxX = Math.Max(minX, waRight - sidePad - cardW);
         double maxY = Math.Max(waTop + 16.0, waBottom - 16.0 - cardH);
-        // The top bar ends 46 DIP below the top of the screen; leave a 10 DIP gap under it.
-        double pillSafeTop = Math.Min(maxY, waTop + (statusActive ? (hasPip ? 236.0 : 56.0) : 16.0));
-        double pillLeft = screen.DipBounds.Width * 0.5 - 200.0;
-        double pillRight = screen.DipBounds.Width * 0.5 + 200.0;
+        // Room between the card and the top bar, and for the preview of the background tab that opens there too.
+        double barGap = hasPip ? 190.0 : 10.0;
+        double pillSafeTop = Math.Min(maxY, bar is { } under && !opensAbove ? under.Bottom + barGap : waTop + 16.0);
 
         double uMinX = double.MaxValue, uMinY = double.MaxValue, uMaxX = double.MinValue, uMaxY = double.MinValue;
         bool hasUnion = false;
@@ -539,11 +500,19 @@ public sealed class HudOverlayManager : IDisposable
                 avoidLocal, cardW, cardH, waLeft, waTop, screen.DipWorkArea.Width, screen.DipWorkArea.Height, pillSafeTop);
         }
 
-        chosenLeft = Math.Clamp(chosenLeft, minX, maxX);
-        bool overlapsPill = statusActive && chosenLeft < pillRight && (chosenLeft + cardW) > pillLeft;
-        double clampMinY = overlapsPill ? pillSafeTop : Math.Min(waTop + 16.0, maxY);
-        chosenTop = Math.Clamp(chosenTop, clampMinY, maxY);
-        return (chosenLeft, chosenTop);
+        double topMost = Math.Min(waTop + 16.0, maxY);
+        if (bar is { } top)
+        {
+            // Nothing else decides where the card is, so it hangs on the bar.
+            bool isOnBar = !hasUnion && anchor is null && Math.Abs(chosenTop - pillSafeTop) < 0.5
+                && Math.Abs(chosenLeft - (waLeft + (screen.DipWorkArea.Width - cardW) * 0.5)) < 0.5;
+            if (isOnBar) (chosenLeft, chosenTop) = (top.MidX - cardW * 0.5, opensAbove ? top.Top - barGap - cardH : pillSafeTop);
+            chosenLeft = Math.Clamp(chosenLeft, minX, maxX);
+            bool overlapsBar = chosenLeft < top.MidX + 200.0 && chosenLeft + cardW > top.MidX - 200.0;
+            if (overlapsBar && opensAbove) maxY = Math.Max(topMost, Math.Min(maxY, top.Top - barGap - cardH));
+            else if (overlapsBar) topMost = pillSafeTop;
+        }
+        return (Math.Clamp(chosenLeft, minX, maxX), Math.Clamp(chosenTop, topMost, maxY));
     }
 
     private void RefreshCursorCore()
@@ -561,7 +530,9 @@ public sealed class HudOverlayManager : IDisposable
     /// <summary>True while the top bar is on screen, so the reply card sits below it instead of over it.</summary>
     private bool IsStatusWidgetActive()
     {
-        return _appState.AlwaysShowCommandBar
+        return (_appState.AlwaysShowCommandBar && _appState.IsWakeListeningEnabled)
+               || _appState.IsMuted
+               || _appState.BarLine is not null
                || (_appState.IsSessionAwake && _appState.IsWakeListeningEnabled && !_appState.IsListeningPausedForLock)
                || _appState.Phase is JarvisPhase.Listening or JarvisPhase.Thinking or JarvisPhase.Acting or JarvisPhase.Confirming
                || _appState.IsScreenRecording
@@ -583,7 +554,6 @@ public sealed class HudOverlayManager : IDisposable
         {
             void Cleanup()
             {
-                _fgWatchTimer.Stop();
                 _replyCard.Stop();
                 _replyWindow.DpiChangedCallback = null;
                 try { _replyWindow.Close(); } catch { }
@@ -614,9 +584,10 @@ public sealed class HudOverlayManager : IDisposable
         public ScreenDipInfo Screen { get; }
 
         private readonly OverlayWindow _window;
-        private readonly Func<bool> _getStealth;
+        private readonly AppState _appState;
 
-        private readonly WpfControls.Canvas _drawingsCanvas;
+        private readonly InkView _ink = new();
+        private readonly InkPageStore _pages = new();
         private readonly WpfControls.Canvas _guideCanvas;
         private readonly WpfControls.Canvas _spotlightCanvas;
         private readonly WpfControls.Canvas _cursorCanvas;
@@ -626,7 +597,6 @@ public sealed class HudOverlayManager : IDisposable
         private readonly WpfMedia.ScaleTransform _cursorRippleScale;
         private int _lastClickTick;
 
-        private readonly HashSet<Guid> _animatedDrawingIds = [];
         private readonly WpfThreading.DispatcherTimer _hideTimer;
 
         private bool _hasDrawings;
@@ -635,10 +605,10 @@ public sealed class HudOverlayManager : IDisposable
         private bool _hasCursor;
         private bool _disposed;
 
-        public MonitorOverlay(ScreenDipInfo screen, Func<bool> getStealth, WpfThreading.Dispatcher dispatcher)
+        public MonitorOverlay(ScreenDipInfo screen, AppState appState, WpfThreading.Dispatcher dispatcher)
         {
             Screen = screen;
-            _getStealth = getStealth;
+            _appState = appState;
             _window = new OverlayWindow
             {
                 Title = "Benson HUD",
@@ -659,11 +629,11 @@ public sealed class HudOverlayManager : IDisposable
             _window.DpiChangedCallback = () =>
             {
                 if (!_disposed)
-                    WpfHelpers.SetStealthExcludeFromCapture(_window, _getStealth());
+                    WpfHelpers.SetStealthExcludeFromCapture(_window, _appState.StealthOnScreenShare);
             };
 
             WpfHelpers.ApplyOverlayWindowStyles(Window, clickThrough: true, noActivate: true);
-            WpfHelpers.SetStealthExcludeFromCapture(Window, _getStealth());
+            WpfHelpers.SetStealthExcludeFromCapture(Window, _appState.StealthOnScreenShare);
 
             var root = new WpfControls.Grid
             {
@@ -671,7 +641,6 @@ public sealed class HudOverlayManager : IDisposable
                 ClipToBounds = true
             };
 
-            _drawingsCanvas = new WpfControls.Canvas { IsHitTestVisible = false };
             _guideCanvas = new WpfControls.Canvas { IsHitTestVisible = false };
             _spotlightCanvas = new WpfControls.Canvas { IsHitTestVisible = false };
             _cursorCanvas = new WpfControls.Canvas { IsHitTestVisible = false };
@@ -680,7 +649,7 @@ public sealed class HudOverlayManager : IDisposable
             _cursorRoot.Visibility = Wpf.Visibility.Collapsed;
             _cursorCanvas.Children.Add(_cursorRoot);
 
-            root.Children.Add(_drawingsCanvas);
+            root.Children.Add(_ink);
             root.Children.Add(_guideCanvas);
             root.Children.Add(_spotlightCanvas);
             root.Children.Add(_cursorCanvas);
@@ -713,7 +682,7 @@ public sealed class HudOverlayManager : IDisposable
                 {
                     WpfHelpers.SetWindowPhysicalBounds(Window, Screen.PhysicalBounds);
                     Window.Show();
-                    WpfHelpers.SetStealthExcludeFromCapture(Window, _getStealth());
+                    WpfHelpers.SetStealthExcludeFromCapture(Window, _appState.StealthOnScreenShare);
                     Window.Topmost = true;
                 }
             }
@@ -725,169 +694,16 @@ public sealed class HudOverlayManager : IDisposable
 
         public void UpdateDrawings(IReadOnlyList<HUDDrawing> drawings)
         {
-            _drawingsCanvas.Children.Clear();
+            var bounds = Screen.PhysicalBounds;
             double scale = Screen.DpiScale;
-            var expanded = Screen.PhysicalBounds.InsetBy(-80 * scale, -80 * scale);
-            var activeIds = new HashSet<Guid>();
-            bool any = false;
+            var around = bounds.InsetBy(-80 * scale, -80 * scale);
+            var here = drawings.Where(item => around.Contains(item.X, item.Y)).Select(item => OnScreen(item, Screen)).ToList();
+            double? Luminance(RectD r) => _appState.RegionLuminanceSampler?.Invoke(
+                new RectD(bounds.X + r.X * scale, bounds.Y + r.Y * scale, r.Width * scale, r.Height * scale));
 
-            foreach (var item in drawings)
-            {
-                if (!expanded.Contains(item.X, item.Y)) continue;
-                any = true;
-                activeIds.Add(item.Id);
-                bool isNew = _animatedDrawingIds.Add(item.Id);
-
-                var localStart = Screen.ToLocalDip(item.X, item.Y);
-                double sx = localStart.X;
-                double sy = localStart.Y;
-                double itemW = item.Width / scale;
-                double itemH = item.Height / scale;
-                var color = WpfHelpers.ParseHudColor(item.ColorHex, item.Kind);
-                var brush = WpfHelpers.BrushOf(color);
-                int seed = item.Id.GetHashCode();
-
-                var container = new WpfControls.Canvas { IsHitTestVisible = false };
-                switch (item.Kind)
-                {
-                    case HUDDrawingKind.Circle:
-                    case HUDDrawingKind.Ripple:
-                    {
-                        double w = Math.Max(32, itemW);
-                        double h = Math.Max(32, itemH);
-                        var path = new WpfShapes.Path
-                        {
-                            Data = BuildHandDrawnCircle(w, h, seed),
-                            Stroke = brush,
-                            StrokeThickness = 1.8,
-                            StrokeStartLineCap = WpfMedia.PenLineCap.Round,
-                            StrokeEndLineCap = WpfMedia.PenLineCap.Round,
-                            StrokeLineJoin = WpfMedia.PenLineJoin.Round,
-                            Effect = WpfHelpers.MakeShadow(blurRadius: 3, shadowDepth: 1, opacity: 0.28)
-                        };
-                        WpfControls.Canvas.SetLeft(path, sx - w * 0.5);
-                        WpfControls.Canvas.SetTop(path, sy - h * 0.5);
-                        container.Children.Add(path);
-
-                        if (!string.IsNullOrWhiteSpace(item.Label))
-                            AddCalloutChip(container, item.Label!, color, sx, Math.Max(30, sy - h * 0.5 - 24));
-                        break;
-                    }
-                    case HUDDrawingKind.Box:
-                    {
-                        double w = Math.Clamp(Math.Max(28, itemW), 28, Math.Max(28, Screen.DipBounds.Width));
-                        double h = Math.Clamp(Math.Max(22, itemH), 22, Math.Max(22, Screen.DipBounds.Height));
-                        double bx = Math.Clamp(sx, 0, Math.Max(0, Screen.DipBounds.Width - w));
-                        double by = Math.Clamp(sy, 0, Math.Max(0, Screen.DipBounds.Height - h));
-                        var fill = new WpfControls.Border
-                        {
-                            Width = w,
-                            Height = h,
-                            CornerRadius = new Wpf.CornerRadius(8),
-                            Background = WpfHelpers.BrushOf(color, 0.06)
-                        };
-                        WpfControls.Canvas.SetLeft(fill, bx);
-                        WpfControls.Canvas.SetTop(fill, by);
-                        container.Children.Add(fill);
-
-                        var path = new WpfShapes.Path
-                        {
-                            Data = BuildHandDrawnBox(w, h, seed),
-                            Stroke = brush,
-                            StrokeThickness = 1.8,
-                            StrokeStartLineCap = WpfMedia.PenLineCap.Round,
-                            StrokeEndLineCap = WpfMedia.PenLineCap.Round,
-                            StrokeLineJoin = WpfMedia.PenLineJoin.Round,
-                            Effect = WpfHelpers.MakeShadow(blurRadius: 3, shadowDepth: 1, opacity: 0.28)
-                        };
-                        WpfControls.Canvas.SetLeft(path, bx);
-                        WpfControls.Canvas.SetTop(path, by);
-                        container.Children.Add(path);
-
-                        if (!string.IsNullOrWhiteSpace(item.Label))
-                            AddCalloutChip(container, item.Label!, color, bx + w * 0.5, Math.Max(30, by - 22));
-                        break;
-                    }
-                    case HUDDrawingKind.Highlight:
-                    {
-                        double w = Math.Clamp(Math.Max(36, itemW), 36, Math.Max(36, Screen.DipBounds.Width));
-                        double h = Math.Clamp(Math.Max(20, itemH), 20, Math.Max(20, Screen.DipBounds.Height));
-                        double hx = Math.Clamp(sx, 0, Math.Max(0, Screen.DipBounds.Width - w));
-                        double hy = Math.Clamp(sy, 0, Math.Max(0, Screen.DipBounds.Height - h));
-                        var cap = WpfHelpers.MakeRoundedBorder(
-                            cornerRadius: h * 0.5,
-                            background: WpfHelpers.BrushOf(color, 0.26),
-                            borderBrush: WpfHelpers.BrushOf(color, 0.48),
-                            borderThickness: 1.0);
-                        cap.Width = w;
-                        cap.Height = h;
-                        WpfControls.Canvas.SetLeft(cap, hx);
-                        WpfControls.Canvas.SetTop(cap, hy);
-                        container.Children.Add(cap);
-                        break;
-                    }
-                    case HUDDrawingKind.Arrow:
-                    {
-                        var localEnd = Screen.ToLocalDip(item.EndX ?? (item.X + 70 * scale), item.EndY ?? (item.Y + 45 * scale));
-                        double ex = localEnd.X;
-                        double ey = localEnd.Y;
-                        var path = new WpfShapes.Path
-                        {
-                            Data = BuildHandDrawnArrow(sx, sy, ex, ey, seed),
-                            Stroke = brush,
-                            StrokeThickness = 1.8,
-                            StrokeStartLineCap = WpfMedia.PenLineCap.Round,
-                            StrokeEndLineCap = WpfMedia.PenLineCap.Round,
-                            StrokeLineJoin = WpfMedia.PenLineJoin.Round,
-                            Effect = WpfHelpers.MakeShadow(blurRadius: 3, shadowDepth: 1, opacity: 0.28)
-                        };
-                        container.Children.Add(path);
-
-                        if (!string.IsNullOrWhiteSpace(item.Label))
-                            AddCalloutChip(container, item.Label!, color, sx, Math.Max(30, sy - 24));
-                        break;
-                    }
-                    case HUDDrawingKind.Line:
-                    {
-                        var localEnd = Screen.ToLocalDip(item.EndX ?? (item.X + 90 * scale), item.EndY ?? item.Y);
-                        double ex = localEnd.X;
-                        double ey = localEnd.Y;
-                        var path = new WpfShapes.Path
-                        {
-                            Data = BuildHandDrawnLine(sx, sy, ex, ey, seed),
-                            Stroke = brush,
-                            StrokeThickness = 1.8,
-                            StrokeStartLineCap = WpfMedia.PenLineCap.Round,
-                            StrokeEndLineCap = WpfMedia.PenLineCap.Round,
-                            StrokeLineJoin = WpfMedia.PenLineJoin.Round,
-                            Effect = WpfHelpers.MakeShadow(blurRadius: 3, shadowDepth: 1, opacity: 0.28)
-                        };
-                        container.Children.Add(path);
-                        break;
-                    }
-                    case HUDDrawingKind.Label:
-                    {
-                        if (!string.IsNullOrWhiteSpace(item.Label))
-                            AddCalloutChip(container, item.Label!, color, sx, sy);
-                        break;
-                    }
-                }
-
-                if (isNew)
-                {
-                    container.Opacity = 0;
-                    container.BeginAnimation(Wpf.UIElement.OpacityProperty,
-                        new WpfAnim.DoubleAnimation(0, 1, new Wpf.Duration(TimeSpan.FromMilliseconds(240)))
-                        {
-                            EasingFunction = new WpfAnim.CubicEase { EasingMode = WpfAnim.EasingMode.EaseOut }
-                        });
-                }
-
-                _drawingsCanvas.Children.Add(container);
-            }
-
-            _animatedDrawingIds.IntersectWith(activeIds);
-            _hasDrawings = any;
+            _hasDrawings = here.Count > 0;
+            if (_pages.Update(here, SizeOf(Screen), InkView.TextSize, Luminance))
+                _ink.Show(_pages.Page, _pages.CameFrom, _appState.KeepsStill);
         }
 
         public void UpdateGuideStep(GuideStepItem? step, string progressLabel)
@@ -913,19 +729,12 @@ public sealed class HudOverlayManager : IDisposable
 
             var skyBlue = WpfMedia.Color.FromRgb(99, 179, 255);
             var skyBrush = WpfHelpers.BrushOf(skyBlue);
-            int seed = step.Id.GetHashCode();
 
-            var ringScale = new WpfMedia.ScaleTransform(1.0, 1.0);
+            var ringScale = new WpfMedia.ScaleTransform(1.0, 1.0, ringW * 0.5, ringH * 0.5);
             var ring = new WpfShapes.Path
             {
-                Data = BuildHandDrawnCircle(ringW, ringH, seed),
-                Width = ringW,
-                Height = ringH,
-                Stroke = skyBrush,
-                StrokeThickness = 2.2,
-                StrokeStartLineCap = WpfMedia.PenLineCap.Round,
-                StrokeEndLineCap = WpfMedia.PenLineCap.Round,
-                RenderTransformOrigin = new Wpf.Point(0.5, 0.5),
+                Data = InkView.GeometryOf([new InkPen(step.Id).Circle(new RectD(0, 0, ringW, ringH))]),
+                Fill = skyBrush,
                 RenderTransform = ringScale
             };
             WpfControls.Canvas.SetLeft(ring, midX - ringW * 0.5);
@@ -945,11 +754,8 @@ public sealed class HudOverlayManager : IDisposable
 
             var arrow = new WpfShapes.Path
             {
-                Data = BuildHandDrawnArrow(midX, arrowStartY, midX, arrowEndY, seed ^ 0x5A),
-                Stroke = skyBrush,
-                StrokeThickness = 2.0,
-                StrokeStartLineCap = WpfMedia.PenLineCap.Round,
-                StrokeEndLineCap = WpfMedia.PenLineCap.Round
+                Data = InkView.GeometryOf(new InkPen(step.Id, 7).Arrow(new PointD(midX, arrowStartY), new PointD(midX, arrowEndY))),
+                Fill = skyBrush
             };
             _guideCanvas.Children.Add(arrow);
 
@@ -1117,41 +923,6 @@ public sealed class HudOverlayManager : IDisposable
             _cursorRipple.BeginAnimation(Wpf.UIElement.OpacityProperty, new WpfAnim.DoubleAnimation(0.90, 0.0, dur) { EasingFunction = ease });
         }
 
-        private static void AddCalloutChip(WpfControls.Canvas canvas, string text, WpfMedia.Color accent, double centerX, double centerY)
-        {
-            var row = new WpfControls.StackPanel { Orientation = WpfControls.Orientation.Horizontal };
-            row.Children.Add(new WpfShapes.Ellipse
-            {
-                Width = 6,
-                Height = 6,
-                Fill = WpfHelpers.BrushOf(accent),
-                Margin = new Wpf.Thickness(0, 0, 6, 0),
-                VerticalAlignment = Wpf.VerticalAlignment.Center
-            });
-            row.Children.Add(new WpfControls.TextBlock
-            {
-                Text = text,
-                FontFamily = WpfHelpers.UiFont,
-                FontSize = 12.5,
-                FontWeight = Wpf.FontWeights.SemiBold,
-                Foreground = WpfHelpers.BrushOf(accent),
-                TextWrapping = Wpf.TextWrapping.Wrap,
-                MaxWidth = 240,
-                MaxHeight = 38,
-                TextTrimming = Wpf.TextTrimming.CharacterEllipsis
-            });
-            var chip = WpfHelpers.MakeRoundedBorder(
-                child: row,
-                cornerRadius: 12,
-                background: WpfHelpers.BlackBrush,
-                padding: new Wpf.Thickness(11, 6, 11, 6),
-                effect: WpfHelpers.MakeShadow(blurRadius: 10, shadowDepth: 4, opacity: 0.30));
-            chip.Measure(new Wpf.Size(280, 60));
-            WpfControls.Canvas.SetLeft(chip, centerX - chip.DesiredSize.Width * 0.5);
-            WpfControls.Canvas.SetTop(chip, centerY - chip.DesiredSize.Height * 0.5);
-            canvas.Children.Add(chip);
-        }
-
         private static (WpfControls.Grid, WpfShapes.Ellipse, WpfMedia.ScaleTransform) BuildCursorVisual()
         {
             var root = new WpfControls.Grid
@@ -1246,18 +1017,25 @@ public sealed class HudOverlayManager : IDisposable
         private readonly WpfControls.TextBlock _hiddenText;
         private readonly WpfControls.TextBlock _visibleText;
         private readonly WpfControls.ScrollViewer _scrollViewer;
+        private readonly WpfControls.Button _actionBtn;
         private readonly WpfControls.Border _actionsPill;
         private readonly WpfControls.Button _copyBtn;
         private readonly WpfControls.Button _dismissBtn;
         private readonly WpfThreading.DispatcherTimer _timer;
         private readonly WpfThreading.DispatcherTimer _copyFeedbackTimer;
+        private readonly WpfThreading.DispatcherTimer _scrollTimer;
+        private readonly ReadingScroll _reading = new();
+        private long _lastScrollStep;
 
         private string _fullText = string.Empty;
+        private IReadOnlyList<ReplyRun> _runs = [];
+        private int _letters;
         private bool _useLight;
+        private string? _actionLabel;
         private int _revealed;
         private bool _isHovered;
 
-        public TypewriterReplyCard(WpfThreading.Dispatcher dispatcher, Action<bool> onHoverChanged, Action onDismiss)
+        public TypewriterReplyCard(WpfThreading.Dispatcher dispatcher, Action<bool> onHoverChanged, Action onDismiss, Action onAction)
         {
             _hiddenText = BuildTextBlock(hidden: true);
             _visibleText = BuildTextBlock(hidden: false);
@@ -1355,8 +1133,27 @@ public sealed class HudOverlayManager : IDisposable
                 Child = actionsRow
             };
 
+            // The reply's one next step: "Continue", "Add Key", "Retry".
+            _actionBtn = WpfHelpers.MakeModernButton(
+                content: string.Empty,
+                onClick: onAction,
+                cornerRadius: 11,
+                padding: new Wpf.Thickness(10, 3.5, 10, 3.5),
+                hoverBackground: WpfHelpers.HexBrush("#FF3A8FEE"),
+                pressedBackground: WpfHelpers.HexBrush("#FF247CE0"),
+                borderBrush: WpfHelpers.TransparentBrush,
+                fontSize: 11.5,
+                focusable: false);
+            _actionBtn.HorizontalAlignment = Wpf.HorizontalAlignment.Left;
+            _actionBtn.Margin = new Wpf.Thickness(0, 8, 0, 0);
+            _actionBtn.Visibility = Wpf.Visibility.Collapsed;
+
+            var body = new WpfControls.StackPanel();
+            body.Children.Add(_scrollViewer);
+            body.Children.Add(_actionBtn);
+
             var hostGrid = new WpfControls.Grid();
-            hostGrid.Children.Add(_scrollViewer);
+            hostGrid.Children.Add(body);
             hostGrid.Children.Add(_actionsPill);
 
             Root = WpfHelpers.MakeRoundedBorder(
@@ -1388,32 +1185,45 @@ public sealed class HudOverlayManager : IDisposable
             };
             _timer.Tick += (_, _) =>
             {
-                if (_revealed >= _fullText.Length)
+                if (_revealed >= _letters)
                 {
                     _timer.Stop();
                     return;
                 }
-                _revealed = Math.Min(_fullText.Length, _revealed + 2);
+                _revealed = Math.Min(_letters, _revealed + 2);
                 ApplyVisibleSlice();
-                // The hidden text already has its full height: follow the words that are there, not the end of the empty space.
-                if (!_isHovered && _scrollViewer.ScrollableHeight > 0)
-                    _scrollViewer.ScrollToVerticalOffset(_visibleText.DesiredSize.Height - _scrollViewer.ViewportHeight);
-                if (_revealed >= _fullText.Length)
+                if (_revealed >= _letters)
                     _timer.Stop();
+            };
+
+            _scrollTimer = new WpfThreading.DispatcherTimer(WpfThreading.DispatcherPriority.Render, dispatcher)
+            {
+                Interval = TimeSpan.FromMilliseconds(50)
+            };
+            _scrollTimer.Tick += (_, _) =>
+            {
+                double passed = Stopwatch.GetElapsedTime(_lastScrollStep).TotalSeconds;
+                _lastScrollStep = Stopwatch.GetTimestamp();
+                // The hidden text has its full height from the start, so the end is known before its words are there.
+                if (_reading.Step(passed, _scrollViewer.VerticalOffset, _scrollViewer.ExtentHeight, _scrollViewer.ViewportHeight, _isHovered) is { } down)
+                    _scrollViewer.ScrollToVerticalOffset(down);
             };
         }
 
-        public void SetText(string fullText, bool useLightSurface, bool isStreaming)
+        public void SetText(string fullText, bool useLightSurface, bool keepsStill, string? actionLabel)
         {
-            _ = isStreaming;
             string prevText = _fullText;
             bool textChanged = !string.Equals(fullText, prevText, StringComparison.Ordinal);
             bool surfaceChanged = useLightSurface != _useLight;
-            if (!textChanged && !surfaceChanged)
+            bool actionChanged = !string.Equals(actionLabel, _actionLabel, StringComparison.Ordinal);
+            if (!textChanged && !surfaceChanged && !actionChanged)
                 return;
 
             _fullText = fullText;
+            _runs = ReplyMarkup.Parse(fullText);
+            _letters = _runs.Sum(run => run.Text.Length);
             _useLight = useLightSurface;
+            _actionLabel = actionLabel;
 
             var bodyBrush = useLightSurface ? WpfHelpers.HexBrush("#FF0F1217") : WpfHelpers.WhiteBrush;
             Root.Background = useLightSurface ? WpfHelpers.HexBrush("#FFFAFAFC") : WpfHelpers.HexBrush("#F20A0A0D");
@@ -1428,23 +1238,31 @@ public sealed class HudOverlayManager : IDisposable
 
             _visibleText.Foreground = bodyBrush;
 
-            bool compact = fullText.Length <= 44 && !fullText.Contains('\n');
+            _actionBtn.Content = actionLabel ?? string.Empty;
+            _actionBtn.Visibility = actionLabel is null ? Wpf.Visibility.Collapsed : Wpf.Visibility.Visible;
+            _actionBtn.Background = WpfHelpers.HexBrush(useLightSurface ? "#FF006BD9" : "#FF63B3FF");
+            _actionBtn.Foreground = useLightSurface ? WpfHelpers.WhiteBrush : WpfHelpers.HexBrush("#FF0F1217");
+
+            bool compact = actionLabel is null && _letters <= 44 && !fullText.Contains('\n');
             Root.CornerRadius = new Wpf.CornerRadius(compact ? 20 : 18);
             Root.Padding = compact ? new Wpf.Thickness(14, 8.5, 14, 8.5) : new Wpf.Thickness(16, 12, 16, 12);
 
-            _hiddenText.Text = fullText;
+            Write(_hiddenText, _runs);
 
             if (textChanged)
             {
+                _reading.SecondsToRead = ReadingTime.Seconds(fullText);
+                // With less movement the words are all there at once.
+                int first = keepsStill ? _letters : Math.Min(_letters, 2);
                 bool isContinuation = !string.IsNullOrEmpty(prevText) &&
                     (fullText.StartsWith(prevText, StringComparison.Ordinal) ||
                      prevText.StartsWith(fullText, StringComparison.Ordinal));
 
                 if (isContinuation)
                 {
-                    _revealed = Math.Min(Math.Max(_revealed, Math.Min(fullText.Length, 2)), fullText.Length);
+                    _revealed = Math.Min(Math.Max(_revealed, first), _letters);
                     ApplyVisibleSlice();
-                    if (_revealed < fullText.Length)
+                    if (_revealed < _letters)
                     {
                         if (!_timer.IsEnabled) _timer.Start();
                     }
@@ -1456,7 +1274,10 @@ public sealed class HudOverlayManager : IDisposable
                 else
                 {
                     _scrollViewer.ScrollToTop();
-                    _revealed = Math.Min(fullText.Length, 2);
+                    _reading.Restart();
+                    _lastScrollStep = Stopwatch.GetTimestamp();
+                    _scrollTimer.Start();
+                    _revealed = first;
                     ApplyVisibleSlice();
                     Root.Opacity = 0;
                     Root.BeginAnimation(Wpf.UIElement.OpacityProperty,
@@ -1464,7 +1285,7 @@ public sealed class HudOverlayManager : IDisposable
                         {
                             EasingFunction = new WpfAnim.CubicEase { EasingMode = WpfAnim.EasingMode.EaseOut }
                         });
-                    if (_revealed < fullText.Length) _timer.Start();
+                    if (_revealed < _letters) _timer.Start();
                     else _timer.Stop();
                 }
             }
@@ -1473,6 +1294,7 @@ public sealed class HudOverlayManager : IDisposable
         public void Stop()
         {
             _timer.Stop();
+            _scrollTimer.Stop();
             _copyFeedbackTimer.Stop();
         }
 
@@ -1480,16 +1302,31 @@ public sealed class HudOverlayManager : IDisposable
         {
             Stop();
             _fullText = string.Empty;
+            _runs = [];
+            _letters = 0;
+            _actionLabel = null;
+            _actionBtn.Visibility = Wpf.Visibility.Collapsed;
             _revealed = 0;
             _actionsPill.Visibility = Wpf.Visibility.Collapsed;
             _copyBtn.Content = "Copy";
             _scrollViewer.ScrollToTop();
         }
 
-        private void ApplyVisibleSlice()
+        private void ApplyVisibleSlice() =>
+            Write(_visibleText, _revealed >= _letters ? _runs : ReplyMarkup.Take(_runs, Math.Max(1, _revealed)));
+
+        private static void Write(WpfControls.TextBlock block, IReadOnlyList<ReplyRun> runs)
         {
-            string slice = _revealed >= _fullText.Length ? _fullText : _fullText[..Math.Max(1, _revealed)];
-            _visibleText.Text = slice;
+            block.Inlines.Clear();
+            foreach (var run in runs)
+            {
+                var words = new WpfDocuments.Run(run.Text);
+                if (run.Look.HasFlag(ReplyLook.Bold)) words.FontWeight = Wpf.FontWeights.Bold;
+                if (run.Look.HasFlag(ReplyLook.Italic)) words.FontStyle = Wpf.FontStyles.Italic;
+                if (run.Look.HasFlag(ReplyLook.Code)) words.FontFamily = WpfHelpers.MonoFont;
+                if (run.Look.HasFlag(ReplyLook.Struck)) words.TextDecorations = Wpf.TextDecorations.Strikethrough;
+                block.Inlines.Add(words);
+            }
         }
 
         private static WpfControls.TextBlock BuildTextBlock(bool hidden)
@@ -1510,118 +1347,5 @@ public sealed class HudOverlayManager : IDisposable
 
             return block;
         }
-    }
-
-    // MARK: - Deterministic Hand-Drawn Pen Geometry
-
-    private static double PenJitter(int seed, int index)
-    {
-        unchecked
-        {
-            ulong mixed = (ulong)(((long)seed * 2654435761L) ^ ((long)index * 2246822519L));
-            ulong shifted = (mixed ^ (mixed >> 15)) * 0x2C1B3C6DUL;
-            double norm = (shifted & 0xFFFFUL) / 65535.0;
-            return norm * 2.0 - 1.0;
-        }
-    }
-
-    private static WpfMedia.PathGeometry BuildHandDrawnCircle(double w, double h, int seed)
-    {
-        double cx = w * 0.5;
-        double cy = h * 0.5;
-        double rx = Math.Max(6, w * 0.5);
-        double ry = Math.Max(6, h * 0.5);
-        const int segments = 20;
-        double totalAngle = Math.PI * 2.0 + 0.38;
-        double startAngle = -Math.PI * 0.62 + PenJitter(seed, 0) * 0.25;
-
-        var pts = new Wpf.Point[segments + 1];
-        for (int i = 0; i <= segments; i++)
-        {
-            double t = (double)i / segments;
-            double angle = startAngle + totalAngle * t;
-            double wobble = 1.0 + PenJitter(seed, i + 1) * 0.032 + Math.Sin(t * Math.PI * 3.0) * 0.015;
-            double tailExpand = t > 0.92 ? 1.0 + (t - 0.92) * 0.35 : 1.0;
-            pts[i] = new Wpf.Point(
-                cx + Math.Cos(angle) * rx * wobble * tailExpand,
-                cy + Math.Sin(angle) * ry * wobble * tailExpand);
-        }
-
-        var fig = new WpfMedia.PathFigure { StartPoint = pts[0], IsClosed = false };
-        for (int i = 1; i < pts.Length; i++)
-        {
-            var prev = pts[i - 1];
-            var curr = pts[i];
-            var mid = new Wpf.Point((prev.X + curr.X) * 0.5, (prev.Y + curr.Y) * 0.5);
-            fig.Segments.Add(new WpfMedia.QuadraticBezierSegment(prev, mid, true));
-        }
-        fig.Segments.Add(new WpfMedia.LineSegment(pts[^1], true));
-        return WpfHelpers.Freeze(new WpfMedia.PathGeometry([fig]));
-    }
-
-    private static WpfMedia.PathGeometry BuildHandDrawnBox(double w, double h, int seed)
-    {
-        double overshoot = Math.Min(5.0, Math.Min(w, h) * 0.06);
-        var tl = new Wpf.Point(PenJitter(seed, 1) * 1.4, PenJitter(seed, 2) * 1.4);
-        var tr = new Wpf.Point(w + PenJitter(seed, 3) * 1.4, PenJitter(seed, 4) * 1.4);
-        var br = new Wpf.Point(w + PenJitter(seed, 5) * 1.4, h + PenJitter(seed, 6) * 1.4);
-        var bl = new Wpf.Point(PenJitter(seed, 7) * 1.4, h + PenJitter(seed, 8) * 1.4);
-
-        var fig = new WpfMedia.PathFigure { StartPoint = new Wpf.Point(tl.X - overshoot * 0.4, tl.Y + 0.5), IsClosed = false };
-        AddEdge(fig, tl, tr, seed, 20);
-        AddEdge(fig, tr, br, seed, 21);
-        AddEdge(fig, br, bl, seed, 22);
-        AddEdge(fig, bl, new Wpf.Point(tl.X + 1.0, tl.Y - overshoot * 0.6), seed, 23);
-        return WpfHelpers.Freeze(new WpfMedia.PathGeometry([fig]));
-
-        static void AddEdge(WpfMedia.PathFigure f, Wpf.Point a, Wpf.Point b, int s, int idx)
-        {
-            var ctrl = new Wpf.Point(
-                (a.X + b.X) * 0.5 + PenJitter(s, idx) * 1.8,
-                (a.Y + b.Y) * 0.5 + PenJitter(s, idx + 10) * 1.8);
-            f.Segments.Add(new WpfMedia.QuadraticBezierSegment(ctrl, b, true));
-        }
-    }
-
-    private static WpfMedia.PathGeometry BuildHandDrawnLine(double x1, double y1, double x2, double y2, int seed)
-    {
-        double dx = x2 - x1;
-        double dy = y2 - y1;
-        double len = Math.Max(1.0, double.Hypot(dx, dy));
-        double nx = -dy / len;
-        double ny = dx / len;
-        double bow = Math.Min(8.0, len * 0.035) * PenJitter(seed, 1);
-        var ctrl = new Wpf.Point((x1 + x2) * 0.5 + nx * bow, (y1 + y2) * 0.5 + ny * bow);
-
-        var fig = new WpfMedia.PathFigure { StartPoint = new Wpf.Point(x1, y1), IsClosed = false };
-        fig.Segments.Add(new WpfMedia.QuadraticBezierSegment(ctrl, new Wpf.Point(x2, y2), true));
-        return WpfHelpers.Freeze(new WpfMedia.PathGeometry([fig]));
-    }
-
-    private static WpfMedia.PathGeometry BuildHandDrawnArrow(double x1, double y1, double x2, double y2, int seed)
-    {
-        double dx = x2 - x1;
-        double dy = y2 - y1;
-        double len = Math.Max(1.0, double.Hypot(dx, dy));
-        double nx = -dy / len;
-        double ny = dx / len;
-        double archSign = PenJitter(seed, 2) >= 0 ? 1.0 : -1.0;
-        double arch = Math.Min(14.0, len * 0.08) * archSign;
-        var ctrl = new Wpf.Point((x1 + x2) * 0.5 + nx * arch, (y1 + y2) * 0.5 + ny * arch);
-
-        var shaft = new WpfMedia.PathFigure { StartPoint = new Wpf.Point(x1, y1), IsClosed = false };
-        shaft.Segments.Add(new WpfMedia.QuadraticBezierSegment(ctrl, new Wpf.Point(x2, y2), true));
-
-        double angle = Math.Atan2(y2 - ctrl.Y, x2 - ctrl.X);
-        const double headLen = 12.5;
-        const double spread = Math.PI / 6.0;
-        var p1 = new Wpf.Point(x2 - headLen * Math.Cos(angle - spread), y2 - headLen * Math.Sin(angle - spread));
-        var p2 = new Wpf.Point(x2 - headLen * Math.Cos(angle + spread), y2 - headLen * Math.Sin(angle + spread));
-
-        var head = new WpfMedia.PathFigure { StartPoint = p1, IsClosed = false };
-        head.Segments.Add(new WpfMedia.LineSegment(new Wpf.Point(x2, y2), true));
-        head.Segments.Add(new WpfMedia.LineSegment(p2, true));
-
-        return WpfHelpers.Freeze(new WpfMedia.PathGeometry([shaft, head]));
     }
 }

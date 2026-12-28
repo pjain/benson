@@ -225,8 +225,8 @@ final class MenuBarPanelTests: XCTestCase {
         XCTAssertEqual(router.place, "OpenRouter")
         XCTAssertEqual(router.choices, [
             .init(id: "google/gemini-3-flash", name: "Gemini 3 Flash", isCurrent: true),
-            .init(id: OpenRouterCatalog.defaultModel, name: "Claude Haiku 5.5 (cheapest)", isCurrent: false),
-            .init(id: OpenRouterCatalog.deepSeekFlashDecModel, name: "DeepSeek V4.1 Flash (fastest)", isCurrent: false)
+            .init(id: OpenRouterCatalog.deepSeekFlashDecModel, name: "DeepSeek V4.1 Flash (recommended)", isCurrent: false),
+            .init(id: OpenRouterCatalog.haikuModel, name: "Claude Haiku 5.5 (cheapest)", isCurrent: false)
         ])
         let onDefault = model {
             $0.providerChoice = .openRouter
@@ -237,11 +237,32 @@ final class MenuBarPanelTests: XCTestCase {
         XCTAssertEqual(onDefault.choices.map(\.isCurrent), [true, false])
     }
 
+    func testChatGPTPlanRow() {
+        let signedOut = model { $0.providerChoice = .chatGPT; $0.hasAnthropicKey = true }
+        XCTAssertEqual(signedOut.status, .signedOut, "A plan never falls back to a key")
+        XCTAssertEqual(signedOut.statusLabel, "Not signed in")
+        XCTAssertEqual(signedOut.actionTitle, "Sign In")
+        XCTAssertEqual(signedOut.title, "GPT-6 Luna \u{00B7} ChatGPT plan")
+
+        let signedIn = model {
+            $0.providerChoice = .chatGPT
+            $0.hasChatGPTSignIn = true
+            $0.chatGPTModelID = "gpt-6.2-sol"
+            $0.chatGPTModels = [ChatGPTPlanModel(id: "gpt-6-luna", name: "Luna"), ChatGPTPlanModel(id: "gpt-6.2-sol", name: "Sol")]
+        }
+        XCTAssertEqual(signedIn.status, .ready)
+        XCTAssertEqual(signedIn.title, "Sol \u{00B7} ChatGPT plan")
+        XCTAssertEqual(signedIn.choices, [.init(id: "gpt-6-luna", name: "Luna", isCurrent: false), .init(id: "gpt-6.2-sol", name: "Sol", isCurrent: true)])
+        // The sign-in is used only when it is the provider.
+        XCTAssertEqual(model { $0.hasAnthropicKey = false; $0.hasChatGPTSignIn = true }.status, .missingKey)
+    }
+
     // MARK: - Session
 
     func testSessionRow() throws {
         let fresh = try XCTUnwrap(content().session)
         XCTAssertEqual(fresh.stateLabel, "Fresh session")
+        XCTAssertEqual(content { $0.remembersEarlier = true }.session?.stateLabel, "Last session")
         XCTAssertFalse(fresh.hasHistory)
         XCTAssertFalse(fresh.showsStop)
 

@@ -1,3 +1,4 @@
+using Benson.Core.State;
 using System.Globalization;
 
 namespace Benson.Core.Brain;
@@ -65,7 +66,7 @@ public static class SpendingGuard
 
     public static string CheckpointSpokenPrompt(double spentUsd) => $"{CheckpointQuestion(spentUsd)} Say allow or deny.";
 
-    public const string CheckpointReason = "Benson asks again each time this command's cost doubles.";
+    public static string CheckpointReason => $"{AssistantName.Current} asks again each time this command's cost doubles.";
 
     public static string StoppedAtCheckpointReply(double spentUsd) => $"Stopped. This command cost {FormatUsd(spentUsd)}.";
 
@@ -87,5 +88,5 @@ public static class SpendingGuard
         day == allowedDay && double.IsFinite(extraUsd) ? Math.Max(0, extraUsd) : 0;
 
     public static string DailyLimitReply(double limitUsd) =>
-        $"Benson stopped: today's spending limit of {FormatUsd(limitUsd)} is reached. To raise it, change Daily spending limit in Settings.";
+        $"{AssistantName.Current} stopped: today's spending limit of {FormatUsd(limitUsd)} is reached. To raise it, change Daily spending limit in Settings.";
 }

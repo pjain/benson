@@ -66,8 +66,6 @@ final class JarvisTests: XCTestCase {
             WakeAndSTTManager.stripLeadingWakeWord(in: "Hey Jarvis, open YouTube", wakeWord: "jarvis"),
             "open YouTube"
         )
-        XCTAssertEqual(WakeAndSTTManager.recommendedSilenceMs(for: "post something about"), 2500)
-        XCTAssertEqual(WakeAndSTTManager.recommendedSilenceMs(for: "open WhatsApp and"), 2500)
         XCTAssertEqual(WakeAndSTTManager.recommendedSilenceMs(for: "open YouTube"), 1100)
         XCTAssertEqual(WakeAndSTTManager.recommendedSilenceMs(for: "open YouTube and go to Alex Hormozi"), 850)
         XCTAssertEqual(
@@ -1009,11 +1007,6 @@ final class JarvisTests: XCTestCase {
             "update drivers"
         )
 
-        // 3. Hesitation fillers extend silence grace so commands aren't chopped mid-thought
-        XCTAssertTrue(WakeAndSTTManager.hasTrailingContinuationWord("open chess dot com uh"))
-        XCTAssertTrue(WakeAndSTTManager.hasTrailingContinuationWord("find the best review of"))
-        XCTAssertGreaterThanOrEqual(WakeAndSTTManager.recommendedSilenceMs(for: "open YouTube and"), 2400)
-
         // 4. Natural open synonyms pre-launch mid-speech + instant closeApp refuses protected apps
         XCTAssertEqual(
             WakeAndSTTManager.extractSpeculativeTarget(from: "I want you to go onto WhatsApp and message Alex"),
@@ -1372,10 +1365,15 @@ final class JarvisTests: XCTestCase {
         func mayFinish(_ op: String, failed: Bool = false, end: StepEnd = .next, isLastTurn: Bool = false) -> Bool {
             FinishGate.mayFinish(planDone: true, end: end, failed: failed, story: [StepOutcome(step: step(op: op, target: "test"), ok: !failed, detail: "something")], isLastTurn: isLastTurn)
         }
-        for op in ["web_search", "fetch_url", "cdp_eval", "shell", "applescript", "read_text"] {
+        for op in ["web_search", "fetch_url", "cdp_eval", "shell", "applescript", "read_text", "list_tabs", "list_windows", "list_shortcuts", "calendar_events", "find_contact"] {
             XCTAssertFalse(mayFinish(op), op)
             XCTAssertTrue(mayFinish(op, isLastTurn: true), op)
         }
+        func ends(_ step: ActionStep) -> Bool { FinishGate.mayFinish(planDone: true, end: .next, failed: false, story: [StepOutcome(step: step, ok: true, detail: "something")], isLastTurn: false) }
+        XCTAssertFalse(ends(ActionStep(op: "mcp_call", tool: "search_notes")), "what it found has to be read")
+        XCTAssertTrue(ends(ActionStep(op: "mcp_call", tool: "create_note")))
+        XCTAssertFalse(ends(ActionStep(op: "background", kind: "show")), "so has the answer of a background task")
+        XCTAssertTrue(ends(ActionStep(op: "background", kind: "stop")))
         XCTAssertTrue(mayFinish("click"))
         XCTAssertFalse(mayFinish("click", failed: true))
         XCTAssertFalse(mayFinish("click", end: .interrupted))
@@ -2091,14 +2089,6 @@ final class JarvisTests: XCTestCase {
             "open Spotify"
         )
 
-        // 3. C5: Dangling modifier pause tolerance waits 2500 ms mid-thought
-        XCTAssertEqual(WakeAndSTTManager.recommendedSilenceMs(for: "find the best"), 2500)
-        XCTAssertEqual(WakeAndSTTManager.recommendedSilenceMs(for: "open my"), 2500)
-        XCTAssertEqual(WakeAndSTTManager.recommendedSilenceMs(for: "find the cheapest"), 2500)
-        XCTAssertEqual(WakeAndSTTManager.recommendedSilenceMs(for: "show me the latest"), 2500)
-        XCTAssertEqual(WakeAndSTTManager.recommendedSilenceMs(for: "find the nearest"), 2500)
-        XCTAssertEqual(WakeAndSTTManager.recommendedSilenceMs(for: "open youtube and play music"), 850)
-
         // 4. C11b: ActionJournal summary & reverse-chronological rewind planner
         let journalEntries: [ActionJournal.ReversibleEntry] = [
             .switchedFromApp(bundleID: "com.apple.Notes", appName: "Notes"),
@@ -2188,15 +2178,7 @@ final class JarvisTests: XCTestCase {
         XCTAssertEqual(JarvisMemoryStore.parseVoiceCommand("remember I use Brave"), .remember("I use Brave"))
         XCTAssertEqual(JarvisMemoryStore.parseVoiceCommand("forget my memory"), .forgetAll)
 
-        // 10. C15: LocalWatcherManager parser & cancel detection
-        let buildWatch = LocalWatcherManager.parseWatchCommand("tell me when this build finishes")
-        XCTAssertEqual(buildWatch?.trigger, .visuallyFinished)
-        XCTAssertNil(buildWatch?.followUpCommand)
-        let joinWatch = LocalWatcherManager.parseWatchCommand("click Join when the host starts")
-        XCTAssertEqual(joinWatch?.trigger, .ocrKeyword("Join"))
-        XCTAssertEqual(joinWatch?.followUpCommand, "click Join")
-        XCTAssertTrue(LocalWatcherManager.isCancelWatchersCommand("cancel watchers"))
-        XCTAssertTrue(LocalWatcherManager.isCancelWatchersCommand("stop watching"))
+        // 10. Watching a window: see `WatchTests`.
 
         // 11. C9: Opt-in System Audio Ear request parser (strictly nil on ordinary commands!)
         XCTAssertNil(JarvisOrchestrator.parseSystemAudioEarRequest(from: "open Slack and reply"))
@@ -2573,12 +2555,7 @@ final class JarvisTests: XCTestCase {
         let awsQuoted = "AWS_SECRET_ACCESS_KEY: 'wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY'"
         XCTAssertEqual(PrivacyRedactor.redactText(awsQuoted), "[REDACTED_SECRET]")
 
-        // 6. Watcher guard rejects casual "watch a video" while permitting explicit screen-watch phrases
-        XCTAssertFalse(JarvisOrchestrator.commandExplicitlyRequestedWatcher("open YouTube and watch a video"))
-        XCTAssertTrue(JarvisOrchestrator.commandExplicitlyRequestedWatcher("watch the screen for completion"))
-        XCTAssertTrue(JarvisOrchestrator.commandExplicitlyRequestedWatcher("watch for errors"))
-
-        // 7. ActionJournal ReversibleEntry preserves optional bundleID cleanly
+        // 6. ActionJournal ReversibleEntry preserves optional bundleID cleanly
         let scopedEntries: [ActionJournal.ReversibleEntry] = [
             .typedText(charCount: 5, bundleID: "com.apple.Notes"),
             .replacedSelection(charCount: 3, bundleID: "com.apple.Notes")

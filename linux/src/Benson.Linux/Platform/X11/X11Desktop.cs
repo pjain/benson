@@ -100,8 +100,8 @@ internal sealed class X11Desktop : IDisposable
         return [.. found.OrderBy(static w => w.Hidden)];
     }
 
-    // Where map_state and override_redirect are in XWindowAttributes on 64 bits. It begins with x, y, width and height.
-    private const int SizeOfAttributes = 192, MapState = 92, OverrideRedirect = 120, Viewable = 2;
+    // Where these are in XWindowAttributes on 64 bits. It begins with x, y, width and height.
+    private const int SizeOfAttributes = 192, Depth = 20, MapState = 92, OverrideRedirect = 120, Viewable = 2;
 
     /// <summary>Whether a window is on screen now. One that is minimized or has just closed is not.</summary>
     public unsafe bool IsViewable(nuint window)
@@ -110,6 +110,44 @@ internal sealed class X11Desktop : IDisposable
         {
             byte* about = stackalloc byte[SizeOfAttributes];
             return Xlib.XGetWindowAttributes(_conn.Display, window, about) != 0 && *(int*)(about + MapState) == Viewable;
+        }
+    }
+
+    /// <summary>
+    /// Whether nothing of what is behind a window shows through it. A window with 32 bits a pixel can be see-through, and says
+    /// where it is not.
+    /// </summary>
+    public unsafe bool HidesWhatIsBehind(nuint window)
+    {
+        byte* about = stackalloc byte[SizeOfAttributes];
+        lock (_conn.Sync)
+        {
+            if (Xlib.XGetWindowAttributes(_conn.Display, window, about) == 0 || *(int*)(about + MapState) != Viewable) return false;
+        }
+        if (!IsOnThisWorkspace(window)) return false;
+        const uint opaque = 0xFFFFFFFF;
+        if (_conn.GetWindowCardinal(window, "_NET_WM_WINDOW_OPACITY", Xlib.XA_CARDINAL) is { } opacity && (uint)opacity != opaque) return false;
+        if (*(int*)(about + Depth) != 32) return true;
+        var solid = _conn.GetWindowArrayProperty(window, "_NET_WM_OPAQUE_REGION", Xlib.XA_CARDINAL);
+        double area = 0;
+        for (int i = 0; i + 3 < solid.Length; i += 4) area += (double)(uint)solid[i + 2] * (uint)solid[i + 3];
+        // Round corners are missing from it.
+        return _conn.GetWindowWithoutShadow(window) is { } size && area >= size.Width * size.Height * 0.97;
+    }
+
+    /// <summary>The window itself, or what the window manager has put it in to draw a title bar round it.</summary>
+    public nuint OutermostOf(nuint window)
+    {
+        lock (_conn.Sync)
+        {
+            for (int depth = 0; depth < 8; depth++)
+            {
+                if (Xlib.XQueryTree(_conn.Display, window, out _, out nuint parent, out IntPtr children, out _) == 0) break;
+                if (children != IntPtr.Zero) Xlib.XFree(children);
+                if (parent == 0 || parent == _conn.Root) break;
+                window = parent;
+            }
+            return window;
         }
     }
 
@@ -134,6 +172,38 @@ internal sealed class X11Desktop : IDisposable
             Xlib.XFree(children);
         }
         return found;
+    }
+
+    /// <summary>Whether a window is one that people work in, and not a panel or the desktop itself.</summary>
+    public bool IsOfApp(nuint window)
+    {
+        var types = _conn.GetWindowArrayProperty(window, "_NET_WM_WINDOW_TYPE", Xlib.XA_ATOM);
+        return !types.Contains(_conn.Atom("_NET_WM_WINDOW_TYPE_DOCK")) && !types.Contains(_conn.Atom("_NET_WM_WINDOW_TYPE_DESKTOP"));
+    }
+
+    /// <summary>Whether a window is on the workspace that is in front. A window can be on all of them.</summary>
+    public bool IsOnThisWorkspace(nuint window)
+    {
+        const uint all = 0xFFFFFFFF;
+        var on = _conn.GetWindowCardinal(window, "_NET_WM_DESKTOP", Xlib.XA_CARDINAL);
+        return on is null || (uint)on.Value == all || on == _conn.GetWindowCardinal(_conn.Root, "_NET_CURRENT_DESKTOP", Xlib.XA_CARDINAL);
+    }
+
+    /// <summary>Whether the desktop has been uncovered. The windows need not count as minimized then.</summary>
+    public bool IsShowingDesktop() => _conn.GetWindowCardinal(_conn.Root, "_NET_SHOWING_DESKTOP", Xlib.XA_CARDINAL) == 1;
+
+    /// <summary>Asks the window manager to uncover the desktop. False when it does not offer that.</summary>
+    public bool ShowDesktop()
+    {
+        if (!_conn.GetWindowArrayProperty(_conn.Root, "_NET_SUPPORTED", Xlib.XA_ATOM).Contains(_conn.Atom("_NET_SHOWING_DESKTOP"))) return false;
+        _conn.SendClientMessage(_conn.Root, "_NET_SHOWING_DESKTOP", 1);
+        return true;
+    }
+
+    public void Minimize(nuint window)
+    {
+        const nint iconic = 3;
+        _conn.SendClientMessage(window, "WM_CHANGE_STATE", iconic);
     }
 
     public void Activate(nuint window)
@@ -164,11 +234,22 @@ internal sealed class X11Desktop : IDisposable
         return states.Contains(_conn.Atom("_NET_WM_STATE_MAXIMIZED_VERT")) && states.Contains(_conn.Atom("_NET_WM_STATE_MAXIMIZED_HORZ"));
     }
 
-    /// <summary>Moves and resizes the outer frame (gravity static, source pager).</summary>
+    public bool IsFullScreen(nuint window) =>
+        _conn.GetWindowArrayProperty(window, "_NET_WM_STATE", Xlib.XA_ATOM).Contains(_conn.Atom("_NET_WM_STATE_FULLSCREEN"));
+
+    public void LeaveFullScreen(nuint window)
+    {
+        if (window != 0) _conn.SendClientMessage(window, "_NET_WM_STATE", 0, (nint)_conn.Atom("_NET_WM_STATE_FULLSCREEN"), 0, 2);
+    }
+
+    /// <summary>Moves and resizes a window, so that what the user sees of it, title bar and all, fills <paramref name="frame"/>.</summary>
     public void MoveResize(nuint window, RectD frame)
     {
         if (window == 0) return;
         SetMaximized(window, false);
+        // The size asked for is that of the program's own part. The title bar of the window manager is not in it, and a shadow that the program draws itself is.
+        if (_conn.GetWindowRootRect(window) is { } own && _conn.GetWindowFrameRect(window) is { } seen)
+            frame = new RectD(frame.X - Math.Max(0, seen.X - own.X), frame.Y - Math.Max(0, seen.Y - own.Y), frame.Width - (seen.Width - own.Width), frame.Height - (seen.Height - own.Height));
         // flags: x, y, width, height present (bits 8-11), gravity NorthWest (1), source indication pager (2 << 12).
         nint flags = 1 | (1 << 8) | (1 << 9) | (1 << 10) | (1 << 11) | (2 << 12);
         _conn.SendClientMessage(window, "_NET_MOVERESIZE_WINDOW", flags,

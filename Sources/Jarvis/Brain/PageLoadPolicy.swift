@@ -44,6 +44,12 @@ public enum PageLoadPolicy {
     /// Where the query ends and the next step begins ("... and press play").
     private static let stepBreaks = [" and then ", " and ", " then ", ", ", ". ", "; "]
 
+    /// True when the text goes on after a joining word or a comma, so that it may hold another step. "Salt and pepper"
+    /// and "salt and play it" look alike from here: an instant path leaves both to the model, which can tell.
+    public static func mayHoldAnotherStep(_ text: String) -> Bool {
+        stepBreaks.contains { text.range(of: $0, options: .caseInsensitive) != nil }
+    }
+
     /// Finds "open YouTube and search for X", "go to YouTube and look up X", "search YouTube for X and play
     /// it" or "search for X on YouTube", and returns that site's search results URL for X. The rest of the
     /// command (playing a result, say) stays with the planner.
@@ -53,6 +59,13 @@ public enum PageLoadPolicy {
         guard !text.isEmpty, text.count <= 300 else { return nil }
         func find(_ s: String, in range: Range<String.Index>? = nil) -> Range<String.Index>? {
             text.range(of: s, options: .caseInsensitive, range: range)
+        }
+
+        /// True where the site's name ends: at a joining word, not inside a longer name ("Google Maps").
+        func nameEnds(at i: String.Index) -> Bool {
+            var rest = text[i...]
+            if rest.first == ".", let end = rest.firstIndex(where: { $0.isWhitespace || $0 == "," }) { rest = rest[end...] }
+            return rest.isEmpty || stepBreaks.contains { rest.lowercased().hasPrefix($0) }
         }
 
         for site in sites {
@@ -66,7 +79,8 @@ public enum PageLoadPolicy {
             if let r = leads.lazy.compactMap({ find($0) }).first {
                 query = text[r.upperBound...]
             } else if opens.contains(where: { o in
-                text.lowercased().hasPrefix(o) || find(" \(o)") != nil
+                guard let r = text.lowercased().hasPrefix(o) ? find(o) : find(" \(o)") else { return false }
+                return nameEnds(at: r.upperBound)
             }) {
                 for verb in ["search for ", "look up ", "find ", "search "] {
                     if let r = [" and \(verb)", " then \(verb)", ", \(verb)"].lazy.compactMap({ find($0) }).first {
@@ -78,7 +92,13 @@ public enum PageLoadPolicy {
                 query = text[r.upperBound..<on.lowerBound]
             }
             guard var q = query.map(String.init) else { continue }
+            // "Search Google Maps for cafes": the name was longer than the site's.
+            if leads.last.map({ find($0)?.upperBound == query?.startIndex }) == true, q.range(of: " for ", options: .caseInsensitive) != nil {
+                return nil
+            }
             if let cut = stepBreaks.compactMap({ q.range(of: $0, options: .caseInsensitive)?.lowerBound }).min() {
+                // "Salt and pepper" may be one thing to look for: the model decides.
+                guard JarvisOrchestrator.looksLikeMultiStepGoal(q) else { return nil }
                 q = String(q[..<cut])
             }
             for suffix in [" on \(name)", " in \(name)"] where q.lowercased().hasSuffix(suffix) {

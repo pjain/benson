@@ -222,7 +222,9 @@ extension AccessibilityEngine {
             AXUIElementSetMessagingTimeout(element, 0.3)
             if AXUIElementSetAttributeValue(element, kAXFocusedAttribute as CFString, kCFBooleanTrue) == .success, waits(isInPage(id: id) ? TypedTextPolicy.keyboardMs : TypedTextPolicy.bringMs, for: hasIt) { return nil }
         }
-        let clicked = click(controlAt: node.center, id: id, backgroundOnly: backgroundOnly)
+        // A box that holds no text yet is only selected by one click, and opened for writing by two.
+        let isBox = lock.withLock({ elementCache[id] }).map { stringAttr($0, kAXRoleAttribute) == kAXUnknownRole as String } == true
+        let clicked = click(controlAt: node.center, id: id, backgroundOnly: backgroundOnly, clickCount: isBox ? 2 : 1)
         guard clicked.ok else { return clicked.detail }
         return waits(TypedTextPolicy.gaveAwayMs, for: hasIt) ? nil : "\(TargetResolver.describe(role: node.role, title: node.title, redactSecrets: privacyShieldEnabled)) did not get the keyboard, so nothing was typed."
     }

@@ -88,7 +88,7 @@ final class SettingsSearchTests: XCTestCase {
     }
 
     func testProviderSpecificRowsShowOnlyForTheirProvider() {
-        func visible(_ provider: LLMProviderChoice, model: String = OpenRouterCatalog.defaultModel) -> [SettingsSearchEntry] {
+        func visible(_ provider: LLMProviderChoice, model: String = OpenRouterCatalog.haikuModel) -> [SettingsSearchEntry] {
             SettingsIndex.visibleEntries(provider: provider, openRouterModelID: model)
         }
         XCTAssertTrue(visible(.openAI).contains(SettingsIndex.openAITerra))
@@ -102,6 +102,16 @@ final class SettingsSearchTests: XCTestCase {
         XCTAssertTrue(visible(.openRouter, model: "deepseek/deepseek-v4-flash").contains(SettingsIndex.numberedMarks))
         XCTAssertTrue(visible(.openRouter).contains(SettingsIndex.openRouterModel))
         XCTAssertFalse(visible(.anthropic).contains(SettingsIndex.openRouterModel))
+        XCTAssertTrue(visible(.openAI).contains(SettingsIndex.chatGPTSignIn), "The choice between a key and the plan")
+        XCTAssertTrue(visible(.chatGPT).contains(SettingsIndex.chatGPTSignIn))
+        XCTAssertFalse(visible(.anthropic).contains(SettingsIndex.chatGPTSignIn))
+        for entry in [SettingsIndex.chatGPTModel, SettingsIndex.chatGPTFastMode] {
+            XCTAssertTrue(visible(.chatGPT).contains(entry), entry.title)
+            XCTAssertFalse(visible(.openAI).contains(entry), entry.title)
+        }
+        XCTAssertFalse(visible(.chatGPT).contains(SettingsIndex.apiKey), "A plan has no key")
+        XCTAssertTrue(visible(.openAI).contains(SettingsIndex.apiKey))
+        XCTAssertTrue(SettingsSearch.results(for: "chatgpt", in: visible(.anthropic)).contains(SettingsIndex.provider), "How to find it at first")
         // A search for a row another provider would show finds nothing to point at.
         XCTAssertTrue(SettingsSearch.results(for: "terra", in: visible(.anthropic)).isEmpty)
         XCTAssertEqual(SettingsSearch.results(for: "terra", in: visible(.openAI)), [SettingsIndex.openAITerra])
@@ -134,8 +144,8 @@ final class SettingsSearchTests: XCTestCase {
 
     func testAdvancedSettingsAreMarked() {
         for entry in [SettingsIndex.stopShortcut, SettingsIndex.echoCancellation, SettingsIndex.rememberMacAudio,
-                      SettingsIndex.clickCoordinates, SettingsIndex.helperKeys, SettingsIndex.terminalCommands,
-                      SettingsIndex.backgroundMode, SettingsIndex.browserCDP, LocalClickModelSlot.model] {
+                      SettingsIndex.clickCoordinates, SettingsIndex.helperKeys, SettingsIndex.jevKey, SettingsIndex.terminalCommands,
+                      SettingsIndex.backgroundMode, SettingsIndex.browserCDP] {
             XCTAssertTrue(entry.isAdvanced, entry.title)
         }
         // "Local or custom" is a provider now, not a switch under Show advanced.
@@ -198,13 +208,5 @@ final class SettingsSearchTests: XCTestCase {
         let urls = LocalModelKind.allCases.compactMap(\.location).map(\.standardizedFileURL.path)
         XCTAssertEqual(urls.count, LocalModelKind.allCases.count)
         XCTAssertEqual(urls.count, Set(urls).count, "two models would share one delete target")
-    }
-
-    func testClickModelSlotIsFilledIn() {
-        XCTAssertTrue(LocalClickModelSlot.isAvailable)
-        XCTAssertEqual(LocalClickModelSlot.searchEntries.map(\.page), [.localModels])
-        XCTAssertEqual(LocalClickModelSlot.creditLine, LocalClickModelInfo.credit)
-        XCTAssertTrue(SettingsSearch.results(for: "swooplet").contains(LocalClickModelSlot.model))
-        XCTAssertTrue(SettingsSearch.results(for: "all clicks").isEmpty, "the all-clicks comparison is a developer key")
     }
 }

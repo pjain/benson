@@ -45,6 +45,11 @@ extension AccessibilityEngine {
                 return .refused(PressTargetPolicy.goneDetail(what))
             }
             var part = PlacePolicy.visiblePart(of: frame, in: clip)
+            if part == nil, forPress, PressTargetPolicy.takesAPressUnseen(role: seen.role, isInPage: isInPage(id: id)) {
+                var tab = seen
+                tab.isOutOfView = true
+                return .ready(tab)
+            }
             if part == nil, scroll {
                 part = scrollIntoView(element, box: box)
                 lock.withLock { lastScrolledAt = ProcessInfo.processInfo.systemUptime }
@@ -238,6 +243,11 @@ extension AccessibilityEngine {
         let front = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0
         let (seen, hasWindows) = lock.withLock { (seenScene.pid, !seenScene.windows.isEmpty) }
         let app = PressTargetPolicy.stepApp(seen: seen, front: front, screenChangedByStep: screenChangedByStep)
+        // No step is meant for Benson. With a window of its own in front, a click is for what showed at that place, and
+        // `SafetyGate` blocks one on the window itself.
+        if app == getpid() {
+            return windowThen(at: point).flatMap { refusal(toPressAt: point, for: [$0], windowThen: .some($0), bringForward: bringForward) }
+        }
         // The work goes on in the app behind it, and a click there gives that app the keyboard back. `SafetyGate` blocks a click
         // on the question itself.
         if SystemQuestion.isNoStepFor(NSRunningApplication(processIdentifier: app)?.bundleIdentifier, isOwn: app == getpid()) { return nil }
@@ -246,8 +256,19 @@ extension AccessibilityEngine {
             return refusal(toPressAt: point, for: [app], bringForward: bringForward)
         }
         let then = windowThen(at: point)
+        // The Desktop showed there and still does. What lies on it can be pressed whichever app is in front.
+        if then == nil, isOnDesktop(point) { return nil }
         let wanted = PressTargetPolicy.clickApp(listedControl: false, seen: app, thereThen: then)
         return refusal(toPressAt: point, for: screenChangedByStep ? [wanted, app] : [wanted], windowThen: .some(then), bringForward: bringForward)
+    }
+
+    /// Whether a file or folder on the Desktop is at `point`. The empty Desktop does not count: a click there can push every
+    /// window aside.
+    private func isOnDesktop(_ point: CGPoint) -> Bool {
+        guard let there = liveElement(at: point), let element = there.element,
+              NSRunningApplication(processIdentifier: there.pid)?.bundleIdentifier == "com.apple.finder",
+              PressTargetPolicy.topWindow(at: point, in: windowsOnScreen(), own: getpid(), displays: Self.displayFrames()) == nil else { return false }
+        return PressTargetPolicy.isDesktopItem(role: stringAttr(element, kAXRoleAttribute))
     }
 
     /// The app that owned the top window at `point` when the model's list was read.

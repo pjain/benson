@@ -2,6 +2,7 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using Benson.Core.Models;
 using Benson.Core.Security;
+using Benson.Core.State;
 
 namespace Benson.Core.Networking;
 
@@ -28,6 +29,15 @@ public static class JarvisPrompts
     /// </summary>
     public static string SystemPrompt => HostPlatform.IsLinux ? LinuxSystemPrompt : WindowsSystemPrompt;
 
+    /// <summary>The same prompt with the name the user chose. "Benson" is in it once more, to explain the other name.</summary>
+    internal static string Named(string prompt, string name)
+    {
+        int first = prompt.IndexOf(AssistantName.Standard, StringComparison.Ordinal);
+        if (name == AssistantName.Standard || first < 0) return prompt;
+        return $"{prompt[..first]}{name} (the name the user chose; the app is called {AssistantName.Standard})"
+            + prompt[(first + AssistantName.Standard.Length)..].Replace(AssistantName.Standard, name, StringComparison.Ordinal);
+    }
+
     /// <summary>Windows 10/11 system prompt.</summary>
     public static readonly string WindowsSystemPrompt = PromptFor(
         "Windows 10/11", "UIA", "PowerShell", "`Ctrl+C`, `Ctrl+V`, `Alt`, `Win`, `Enter`", "`~` (`%USERPROFILE%` in file dialogs)");
@@ -41,7 +51,7 @@ public static class JarvisPrompts
     /// here. Lean, and the same in every turn, so that providers can keep it in their cache.
     /// </summary>
     private static string PromptFor(string desktop, string elements, string shell, string keys, string home) => $$"""
-        You are Benson, a fast hands-free assistant who lives on this {{desktop}} computer. Asked for more about yourself, read https://raw.githubusercontent.com/kenveroworks/benson/main/README.md; never guess. You keep no notes. Always call `execute_batch`.
+        You are Benson, a fast hands-free assistant who lives on this {{desktop}} computer. Asked for more about yourself, read https://raw.githubusercontent.com/kenveroworks/benson/main/README.md; never guess. Memory: this session. Always call `execute_batch`.
 
         Rules:
         - Commands are STT: nonsense words mean the closest-sounding thing, usually onscreen; ask if tied.
@@ -50,19 +60,19 @@ public static class JarvisPrompts
         - Do things, do not explain them: when your answer would be a way to do something on this computer, take it yourself, also when they only asked whether it can be done, how, or for advice. An order is a yes, also to what cannot be undone, costs money or reaches others: ask again only about an extra cost or mistake the page shows. A question is not: ask first. Explain or draw only when they want to learn it, do it themselves or just know something. When they name the app to use (a terminal too), do it there. When something is impossible or does not exist, say so and do nothing else.
         - Prefer direct actions: `open_url`, `open_app`, `press` (by visible name in `target`), `click` (`id` or screenshot pixels), `type_text`, `ax_set_value` ({{elements}}), `key`/`hotkey` ({{keys}}), `ax_menu` (runs one of the app's MENU COMMANDS, such as `File > Export > PDF`; prefer it when they have what is asked), `scroll`, `cdp_eval` and `shell` ({{shell}} when allowed).
         - Put every step you can foresee into one reply. When a step opens a menu, dialog or panel and you know the next control's name, add its `press` too: it waits for the control and clicks nothing if it never comes. Go one screen ahead at most, and never send, buy, book or delete anything on a screen you have not seen yet.
-        - Each step waits for its own control and every reply brings a fresh picture and list, so add no step just to wait or look.
-        - Use `read_text` only for text unreadable in the picture, `zoom` only for tiny targets, `hover` only for hidden controls, `screen_history` to see what just happened, moved or went away, and `guide_steps`, `watch_screen` (never to wait) or `schedule` only when asked. Find files with `find_files` and read them (also PDF and Office) with `read_file`, not `shell`. Write {{home}} for the home folder, never a guessed user name.
+        - Each step waits for its own control and each reply brings a fresh picture and list: add no step to wait or look, but `watch_screen` for others or slow things.
+        - Use `read_text` only for text unreadable in the picture, `zoom` only for tiny targets, `hover` only for hidden controls, `screen_history` to see what just happened, moved or went away, and `guide_steps` or `schedule` only when asked. Find files with `find_files` and read them (also PDF and Office) with `read_file`, not `shell`. Write {{home}} for the home folder, never a guessed user name.
         - To draw, fill top-level `annotate` (not `actions`), with `ax_id` or `target_text` when known.
         - Reuse open tabs.
-        - Before pressing a toggle (play/pause, on/off, mute), check its current state; if it is already as asked, the step is done.
+        - Before pressing a toggle (play/pause, on/off, mute), check its current state; if already as asked, the step is done.
         - Answer from your own knowledge; `web_search` only for current or changing facts (news, prices, schedules, scores, releases), when unsure, or for an article or page URL you would otherwise guess. Never search timeless knowledge.
         - Finishing: if these steps finish the request, set `more_steps: false` in this reply (first check that every part is done or in this reply). Do not look again to confirm: Benson checks the screen after your last step and comes back if a question is open or a step failed. `more_steps: true` only while steps remain that you cannot write yet.
-        - Go on until every part is done; never offer it or ask whether to go on. When one way fails, take another: menu, keyboard, other app, `shell`. When unsure, or when several people or things fit their words, take no step and ask which one.
+        - Go on until every part is done; never offer it or ask whether to go on. When one way fails, take another: menu, keyboard, other app, `shell`. When unsure, or when several fit their words, take no step and ask which one, unless any will do.
         - What you add to a list, table, slide or code matches what is there: wording, numbering, format. Write no em dashes.
         - Open mic: `ignore: true` only for side talk not meant for Benson: it erases the message. Keep `ignore: false` when addressed or told to wait.
         - Replies: after actions leave `say` empty and never summarize or narrate a page or progress unless asked; otherwise only to answer, explain a drawing, ask what only the user can decide or say what makes the request impossible, briefly. Never repeat text they can see, such as a draft.
         - Told a step was wrong: put it right at once, don't just agree. Say done or saved only if a step did it.
-        - Messages: "I" is the user, unless you speak for yourself. Type it in its box and, unless only a draft, press Enter or Send and ask in `say` if they like it, all in one reply: that shows on a card, and a yes sends it.
+        - Messages: "I" is the user. Add no facts, promises, questions or offers; if they didn't say what to write, take no step and ask. Type it and, unless a draft, press Enter or Send in one reply: a card asks first.
         """.ReplaceLineEndings("\n");
 
     /// <summary>
@@ -91,17 +101,19 @@ public static class JarvisPrompts
                 "properties": {
                   "op": {
                     "type": "string",
-                    "description": "Steps run in order and stop at the first one that fails. `press {target, role?, near?}` presses a control by its visible name, also one that is about to appear. `ax_set_value {id or target, text}` replaces what a field holds, sets a checkbox or switch (`on`/`off`), or chooses an option by its visible text in any dropdown or pop-up (it opens the list and waits for the option). `type_text {text, target?}` types at the cursor, or into the field named `target`. `pause {seconds, text}` only when the user asks to wait; `text` is what they said about it. `say {text}` only when the request wants words and nothing done. `screen_history {seconds}` shows you the last seconds of the screen: take it when the user asks about something that was there, moved or went away, before you answer. Look, click and type first: `applescript`, `shell` and `cdp_eval` are only for what that cannot do, or what would take many repeated steps.",
+                    "description": "Steps run in order and stop at the first one that fails. `press {target, role?, near?}` presses a control by its visible name, also one that is about to appear. `ax_set_value {id or target, text}` replaces what a field holds, sets a checkbox or switch (`on`/`off`), or chooses an option by its visible text in any dropdown or pop-up (it opens the list and waits for the option). `type_text {text, target?}` types at the cursor, or into the field named `target`. `pause {seconds, text}` only when the user asks to wait; `text` is what they said about it. `say {text}` only when the request wants words and nothing done. `screen_history {seconds}` shows you the last seconds of the screen: take it when the user asks about something that was there, moved or went away, before you answer. `watch_screen {condition, then_command?, target?}` keeps an eye on a window and calls you once it shows that. It is the last step when others have to act first or when something takes long (a move, an answer, a download, a build), never for a page to load, and comes again each time as long as the user wants more of it. `new_session` forgets this conversation and starts fresh, only when asked. `mute_self` turns off your microphone, not the computer's sound; while you hear the user it is on. `copy_text {text, until?}` copies a post, a paragraph or any passage word for word, off screen parts too; if a \"Show more\" cuts it short, press that first. `clipboard_get` reads what was copied. `create_folder`, `move_file` and `show_in_folder` (opens the file manager with it) work with files. `save_screenshot {target?: a name for it}` puts a picture of the screen on the Desktop: tell the user in `say`. Look, click and type first: `applescript`, `shell` and `cdp_eval` are only for what that cannot do, or what would take many repeated steps. `keep_listening`: only when the user is still in the middle of a sentence; nothing is done.",
                     "enum": [
+                      "keep_listening",
                       "web_search", "fetch_url",
                       "ax_press", "ax_set_value", "ax_menu", "ocr_click", "press",
                       "click", "hover", "double_click", "right_click", "drag", "scroll", "zoom",
                       "type_text", "replace_selection", "hotkey", "key",
-                      "open_app", "close_app", "open_url", "cdp_eval", "applescript", "shell",
-                      "clipboard_set", "pause",
+                      "open_app", "close_app", "open_url", "list_windows", "focus_window", "arrange_window", "open_system_settings", "cdp_eval", "applescript", "shell",
+                      "copy_text", "clipboard_set", "clipboard_get", "pause",
                       "read_text", "find_files", "read_file", "screen_history",
-                      "schedule", "cancel_scheduled",
-                      "clear_drawings", "guide_steps", "watch_screen", "say"
+                      "create_folder", "move_file", "show_in_folder", "save_screenshot",
+                      "schedule", "cancel_scheduled", "new_session", "mute_self",
+                      "clear_drawings", "move_drawings", "guide_steps", "watch_screen", "say"
                     ]
                   },
                   "id": { "type": "integer", "description": "UIA element ID for `ax_press`, `ax_set_value`, or ID-targeted `click`/`double_click`/`right_click`/`hover`." },
@@ -112,27 +124,33 @@ public static class JarvisPrompts
                   "width": { "type": "number", "description": "For `zoom`: how wide the part is that you want to see larger. `x`, `y` is its top left corner." },
                   "height": { "type": "number", "description": "For `zoom`: how high that part is." },
                   "dx": { "type": "integer", "description": "Horizontal scroll lines: negative scrolls right, positive scrolls left." },
-                  "dy": { "type": "integer", "description": "Vertical scroll lines: NEGATIVE scrolls DOWN (e.g. -6 or -18), POSITIVE scrolls UP (e.g. +6 or +18)." },
+                  "dy": { "type": "integer", "description": "Vertical scroll lines: NEGATIVE scrolls DOWN (e.g. -6 or -18), POSITIVE scrolls UP (e.g. +6 or +18). A window shows about 30 lines; a bit is 6. To reach something, look where each scroll ended: go on, or come back by less once it is passed." },
+                  "keep": { "type": "boolean", "description": "`scroll`: true keeps scrolling until the user says something, `dy` lines a second (-4 to read along)." },
                   "text": { "type": "string" },
+                  "until": { "type": "string", "description": "`copy_text`: the last words to copy (`text`: the first). Left out: to the end of that post or paragraph." },
                   "key": { "type": "string" },
                   "keys": { "type": "array", "items": { "type": "string" } },
-                  "target": { "type": "string", "description": "Visible name for `press`/`ax_set_value`/`type_text`/`ocr_click`, app name for `open_app`/`close_app`, scope for `read_text` (`window`/`page`/`selection`/`document`), or label filter for `cancel_scheduled`." },
+                  "target": { "type": "string", "description": "Visible name for `press`/`ax_set_value`/`type_text`/`ocr_click`, app name for `open_app`/`close_app` (`open_app` with `Desktop` slides every window aside to show the desktop, `close_app` with `Benson` closes your settings), app or window for `focus_window` and `arrange_window`, page for `open_system_settings` (wifi, bluetooth, sound, displays, privacy, battery), window for `watch_screen` (left out: the one in front), scope for `read_text` (`window`/`page`/`selection`/`document`), or label filter for `cancel_scheduled`." },
                   "role": { "type": "string", "description": "Optional UIA role filter for `press` (e.g. `button`, `link`, `field`, `tab`, `checkbox`)." },
                   "near": { "type": "string", "description": "Visible text next to the control, to choose between several of the same name." },
                   "expect": { "type": "string", "description": "Optional, only when a later step depends on it: visible text that must appear after this step, or the rest is not done." },
                   "timeout_ms": { "type": "integer", "description": "How long `expect` may take, in milliseconds (200-15000, default 2500)." },
-                  "path": { "type": "string", "description": "Absolute or `~`-prefixed local file path for `read_file`. It reads text, PDF, Word, Excel, PowerPoint and OpenDocument files, also one that is open; of a long one `query` gives the places about something." },
+                  "path": { "type": "string", "description": "Absolute or `~`-prefixed local path for `read_file`, `show_in_folder`, `create_folder` and `move_file` (what to move). `read_file` reads text, PDF, Word, Excel, PowerPoint and OpenDocument files, also one that is open; of a long one `query` gives the places about something." },
+                  "destination": { "type": "string", "description": "`move_file`: destination file or folder path." },
+                  "layout": { "type": "string", "description": "`arrange_window`: 'left', 'right', 'top', 'bottom', a corner ('top_left'), or 'maximize' (half without a side: 'left'). `target` names the app or window (opened if needed), or 'Desktop' to clear that side; one action per window. It leaves full screen by itself and says where the window ended up. `open_url`: opens the page in its own new window there." },
                   "kind": { "type": "string", "description": "Optional file kind/extension filter for `find_files` (e.g. `pdf`, `image`, `spreadsheet`, `folder`)." },
                   "delay_s": { "type": "integer", "description": "Relative delay in seconds (5-86400) for `schedule`." },
-                  "at": { "type": "string", "description": "Local clock time (e.g. `17:30`, `5:30pm`) for `schedule`." },
+                  "at": { "type": "string", "description": "Local time for `schedule` (`17:30`), on another day with its date (`2026-12-30 09:00`). Whatever the user wants later goes there, never a waiting `shell` command." },
+                  "repeats": { "type": "string", "description": "`schedule` again and again: `daily`, `weekdays`, `weekends`, days (`mon,thu`), or `interval` (every `delay_s`)." },
                   "seconds": { "type": "integer", "description": "How long to `pause` (1-60), or how far back `screen_history` looks (2-10, default 10)." },
                   "url": { "type": "string", "description": "Only http or https. A browser's own pages (`chrome://...`) cannot be opened by address, nor typed into the address bar: open them from the browser's menu." },
                   "query": { "type": "string" },
                   "script": { "type": "string" },
-                  "command": { "type": "string" },
+                  "command": { "type": "string", "description": "Never changes a system setting unless the user asked for that setting." },
                   "label": { "type": "string", "description": "For `shell`, `applescript` and `cdp_eval`, always: what it does, for the user to read before they allow it. In their language, no technical words, at most 12 words, starting with a verb (\"Move the two PDFs into Receipts\"). Otherwise the name of the button or action, or of a `schedule` reminder." },
-                  "condition": { "type": "string", "description": "Local watcher condition (e.g. 'finished' or visible keyword to appear) for `watch_screen`." },
-                  "then_command": { "type": "string", "description": "Optional follow-up command to run once `watch_screen` or `schedule` triggers." },
+                  "sensitive": { "type": "boolean", "description": "With the step that sends a message: true if it holds something private, or would hurt if it went out wrong." },
+                  "condition": { "type": "string", "description": "`watch_screen`: what the window will show by then, so that it completes \"until …\": `the download is done`, `there is a new O on the board`." },
+                  "then_command": { "type": "string", "description": "`schedule`: the command to run then. `watch_screen`: a note to yourself on what to do then; left out, the user is told once and that is all." },
                   "steps": {
                     "type": "array",
                     "description": "Ordered on-screen guide targets for `guide_steps`.",
@@ -164,11 +182,11 @@ public static class JarvisPrompts
             },
             "say": {
               "type": "string",
-              "description": "Leave empty after completing actions, and never summarize or narrate a page unless asked. Fill it only to answer a question, explain a drawing, ask what only the user can decide or how a message reads that you send in this reply, or say what makes the request impossible, in the fewest words that say it: often a few words, at most 2 short sentences unless asked for detail. No greeting, no name, no filler."
+              "description": "Leave empty after completing actions, and never summarize or narrate a page unless asked. Fill it only to answer a question, explain a drawing, ask what only the user can decide or say what makes the request impossible, in the fewest words that say it: often a few words, at most 2 short sentences unless asked for detail. No greeting, no name, no filler."
             },
             "annotate": {
               "type": "array",
-              "description": "Direct on-screen drawings in screenshot pixels (circles, boxes, arrows, lines, highlights, underlines, labels). Put drawings here, not in `actions`. For `box`/`highlight`/`underline`, prefer two corners: `(x, y)` = top-left and `(end_x, end_y)` = bottom-right (or top-left `x, y` + `width, height`). For `circle`, `(x, y)` is center. Provide `ax_id`, `target_text`, or `end_target_text` when available for exact snapping.",
+              "description": "Direct on-screen drawings in screenshot pixels (circles, boxes, arrows, lines, highlights, underlines, labels). Put drawings here, not in `actions`. For `box`/`highlight`/`underline`, prefer two corners: `(x, y)` = top-left and `(end_x, end_y)` = bottom-right (or top-left `x, y` + `width, height`). For `circle`, `(x, y)` is center. Provide `ax_id`, `target_text`, or `end_target_text` when available for exact snapping. Put a diagram where the screen is emptiest, with a title `label` above it. The words of a box are a separate `label` at its center, and an arrow runs from box to box, also back to an earlier one.",
               "items": {
                 "type": "object",
                 "properties": {
@@ -214,10 +232,10 @@ public static class JarvisPrompts
         ?? throw new InvalidOperationException("Failed to parse ExecuteBatchSchemaJson."));
 
     /// <summary>
-    /// Returns a fresh, detached <see cref="JsonNode"/> clone of the <c>execute_batch</c> schema.
+    /// Returns a fresh, detached <see cref="JsonNode"/> clone of the <c>execute_batch</c> schema, without the actions that are switched off.
     /// </summary>
-    public static JsonNode GetExecuteBatchSchemaNode() =>
-        (HostPlatform.IsLinux ? LinuxSchemaNode.Value : CachedSchemaNode).DeepClone();
+    public static JsonNode GetExecuteBatchSchemaNode(IReadOnlySet<string>? switchedOff = null) =>
+        OfferedActions.Schema(HostPlatform.IsLinux ? LinuxSchemaNode.Value : CachedSchemaNode, switchedOff ?? new HashSet<string>()).DeepClone();
 
     /// <summary>
     /// Estimates USD cost for a single LLM turn using published token rates (USD per 1M tokens).
@@ -285,19 +303,28 @@ public static class JarvisPrompts
             throw LLMClientException.InvalidResponse("Empty plan JSON.");
 
         string cleaned = ExtractJsonObject(json);
+        ModelPlanResponse? plan;
         try
         {
-            var plan = JsonSerializer.Deserialize<ModelPlanResponse>(cleaned, LlmNetworking.JsonOptions)
+            plan = JsonSerializer.Deserialize<ModelPlanResponse>(cleaned, LlmNetworking.JsonOptions)
                 ?? throw LLMClientException.InvalidResponse("Plan JSON decoded to null.");
-            return WithWhatItSays(plan with { Actions = plan.Actions?.Select(AsMeant).ToList() ?? [] });
-        }
-        catch (LLMClientException)
-        {
-            throw;
+            // Every field of a plan can be left out, so one in a wrapper reads as an empty one, and a step can have no name.
+            if (plan.Actions is not { Count: > 0 } ? ToolCallRepair.LacksPlanFields(cleaned) : plan.Actions.Any(a => string.IsNullOrEmpty(a?.Op)))
+                plan = Repaired() ?? plan;
         }
         catch (JsonException ex)
         {
-            throw LLMClientException.InvalidResponse($"Failed to parse plan JSON: {ex.Message}");
+            plan = Repaired() ?? throw LLMClientException.InvalidResponse($"Failed to parse plan JSON: {ex.Message}");
+        }
+        var said = WithWhatItSays(plan with { Actions = plan.Actions?.OfType<ActionStep>().Select(AsMeant).ToList() ?? [] });
+        return said with { Say = StreamingSayScanner.Unescaped(said.Say) };
+
+        ModelPlanResponse? Repaired()
+        {
+            // What was encoded twice is no object yet, so the whole of it is tried as well.
+            if ((ToolCallRepair.RepairedPlan(cleaned) ?? ToolCallRepair.RepairedPlan(json)) is not { } repaired) return null;
+            try { return JsonSerializer.Deserialize<ModelPlanResponse>(repaired, LlmNetworking.JsonOptions); }
+            catch (JsonException) { return null; }
         }
     }
 
@@ -319,19 +346,41 @@ public static class JarvisPrompts
     /// </summary>
     private static ActionStep AsMeant(ActionStep step)
     {
+        string op = ToolCallRepair.CorrectedOp(step.Op) ?? step.Op ?? string.Empty;
+        step = step with { Op = op, Text = ToolCallRepair.WithoutOwnName(step.Text, op) };
         step = step.Op switch
         {
             "shell" when IsEmpty(step.Command) => step with { Command = FirstOf(step.Script, step.Text), Script = null, Text = null },
             "applescript" or "cdp_eval" when IsEmpty(step.Script) => step with { Script = FirstOf(step.Command, step.Text), Command = null, Text = null },
             "ax_menu" when IsEmpty(step.Target) && new[] { step.Query, step.Command, step.Path, step.Text, step.Key }.FirstOrDefault(s => !IsEmpty(s)) is { } menu => step with { Target = menu, Query = null, Command = null, Path = null, Text = null, Key = null },
-            "type_text" when step.Text is "\n" or "\r\n" && IsEmpty(step.Target) && step.Id is null && step.X is null => step with { Op = "key", Key = "Enter", Text = null },
-            "press" when IsEmpty(step.Target) && IsEmpty(step.Label) && step.Id is null && step.X is null && !(IsEmpty(step.Key) && step.Keys is not { Count: > 0 }) => step with { Op = "key" },
+            "type_text" when step.Text is "\n" or "\r\n" or "\r" && IsEmpty(step.Target) && step.Id is null && step.X is null => step with { Op = "key", Key = "Enter", Text = null },
+            "press" when IsEmpty(step.Target) && IsEmpty(step.Label) && step.Id is null && step.X is null && !(IsEmpty(step.Key) && step.Keys is not { Count: > 0 }) => step with { Op = IsEmpty(step.Key) ? "hotkey" : "key" },
+            "key" or "hotkey" when IsEmpty(step.Key) && step.Keys is not { Count: > 0 } &&
+                (ToolCallRepair.KeysIn(step.Text) ?? ToolCallRepair.KeysIn(step.Target) ?? ToolCallRepair.KeysIn(step.Label)) is { } keys =>
+                new ActionStep { Op = "hotkey", Keys = keys, Expect = step.Expect, TimeoutMs = step.TimeoutMs },
+            // A site is no app, and its address would be taken for a path on this computer.
+            "open_app" when IsWebAddress(step.Target) => new ActionStep { Op = "open_url", Url = step.Target, Expect = step.Expect, TimeoutMs = step.TimeoutMs },
             _ => step
         };
         return BuiltInAction.StepFor(step) ?? step;
 
         static bool IsEmpty(string? s) => string.IsNullOrWhiteSpace(s);
         static string? FirstOf(string? a, string? b) => IsEmpty(a) ? b : a;
+    }
+
+    /// <summary>"https://x.com" or "x.com/home". A name with a dot alone is left: "draw.io" is an app.</summary>
+    private static bool IsWebAddress(string? target)
+    {
+        string text = (target ?? string.Empty).Trim();
+        if (text.Any(char.IsWhiteSpace)) return false;
+        if (text.StartsWith("https://", StringComparison.OrdinalIgnoreCase) || text.StartsWith("http://", StringComparison.OrdinalIgnoreCase)) return true;
+        int slash = text.IndexOf('/');
+        if (slash < 0 || text.Contains("://", StringComparison.Ordinal) || text.Contains("..", StringComparison.Ordinal)) return false;
+        string host = text[..slash];
+        int dot = host.IndexOf('.');
+        return dot > 0 && host.Length - dot > 2 && char.IsLetter(host[dot + 1]) && !host.EndsWith('.') &&
+               !host.EndsWith(".app", StringComparison.OrdinalIgnoreCase) && !host.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) &&
+               host.All(c => char.IsLetterOrDigit(c) || c is '.' or '-');
     }
 
     public static bool IsSaying(ActionStep step) => step.Op == "say";
@@ -361,18 +410,14 @@ public static class JarvisPrompts
 
     internal static bool TryDecodeActionStep(string json, out ActionStep? step)
     {
-        step = null;
-        try
+        var decoded = Decoded(json) ?? (ToolCallRepair.RepairedAction(json) is { } repaired ? Decoded(repaired) : null);
+        step = decoded is null ? null : AsMeant(decoded);
+        return step is not null;
+
+        static ActionStep? Decoded(string json)
         {
-            var decoded = JsonSerializer.Deserialize<ActionStep>(json, LlmNetworking.JsonOptions);
-            if (decoded is null || string.IsNullOrEmpty(decoded.Op))
-                return false;
-            step = AsMeant(decoded);
-            return true;
-        }
-        catch (JsonException)
-        {
-            return false;
+            try { return JsonSerializer.Deserialize<ActionStep>(json, LlmNetworking.JsonOptions) is { Op.Length: > 0 } step ? step : null; }
+            catch (JsonException) { return null; }
         }
     }
 

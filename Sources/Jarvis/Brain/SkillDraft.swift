@@ -61,6 +61,7 @@ public struct SkillDraft: Equatable, Sendable {
     public enum Place: String, CaseIterable, Sendable {
         case tab, left, right, full, top, bottom
         case topLeft = "top_left", topRight = "top_right", bottomLeft = "bottom_left", bottomRight = "bottom_right"
+        case fullScreen = "full_screen"
 
         var layout: String? {
             switch self {

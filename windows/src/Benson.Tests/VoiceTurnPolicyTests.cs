@@ -145,12 +145,11 @@ public sealed class VoiceTurnPolicyTests
         Assert.That(VoiceEndpointPolicy.TargetSilenceMs("can you explain that", earlybird, _english), Is.EqualTo(460));
         Assert.That(VoiceEndpointPolicy.TargetSilenceMs("summarize this", earlybird, _english), Is.LessThan(1000));
 
-        // Real mid-thought endings still get the long wait.
-        Assert.That(VoiceEndpointPolicy.TargetSilenceMs("send a message to", earlybird, _english), Is.EqualTo(2200));
+        // Whatever the last word is: when more follows, it joins the command.
+        Assert.That(VoiceEndpointPolicy.TargetSilenceMs("send a message to my", earlybird, _english), Is.EqualTo(460));
 
-        // Fallback timers follow the same lexicon continuation list.
         Assert.That(VoiceEndpointPolicy.FallbackSilenceMs("what is this", _english), Is.EqualTo(1100));
-        Assert.That(VoiceEndpointPolicy.FallbackSilenceMs("open youtube and", _english), Is.EqualTo(2500));
+        Assert.That(VoiceEndpointPolicy.FallbackSilenceMs("open youtube and", _english), Is.EqualTo(1100));
         Assert.That(VoiceEndpointPolicy.FallbackSilenceMs("open the quarterly report now", _english), Is.EqualTo(850));
     }
 
@@ -699,7 +698,7 @@ public sealed class VoiceTurnPolicyTests
 
     internal sealed class FakeSoundCuePlayer : ISoundCuePlayer
     {
-        public void Play(SoundCue cue) { }
+        public void Play(SoundCue cue, bool isAwaited = false) { }
         public void Dispose() { }
     }
 }

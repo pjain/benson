@@ -6,6 +6,7 @@ APP_NAME="Benson"
 SWIFT_EXEC_NAME="Jarvis"
 BUNDLE_ID="com.kenveroworks.benson"
 APP_DIR="${ROOT_DIR}/build/${APP_NAME}.app"
+CONFIGURATION="release"
 
 # Automatic updates (docs/auto-updates.md): where new releases are announced, and the public key that has to have
 # signed them. A build made before the key is set never updates itself.
@@ -13,9 +14,10 @@ UPDATE_FEED_URL="https://github.com/kenveroworks/benson/releases/latest/download
 UPDATE_KEY_FILE="${ROOT_DIR}/Resources/update-public-key.txt"
 
 # scripts/update_rehearsal.py only: the updater alone, under its own bundle ID, with a throwaway key and a local feed.
-# The app people get never contains it.
+# The app people get never contains it. Only the update is rehearsed, so the quick build will do.
 if [[ -n "${BENSON_UPDATE_REHEARSAL_DIR:-}" ]]; then
   SWIFT_EXEC_NAME="BensonUpdateRehearsal"
+  CONFIGURATION="debug"
   BUNDLE_ID="com.kenveroworks.benson.updatetest"
   APP_DIR="${BENSON_UPDATE_REHEARSAL_DIR}/build/${APP_NAME}.app"
   UPDATE_FEED_URL="${BENSON_UPDATE_REHEARSAL_FEED}"
@@ -30,7 +32,7 @@ if [[ -z "${RAW_VERSION}" && "${GITHUB_REF_NAME:-}" == v[0-9]* ]]; then
   RAW_VERSION="${GITHUB_REF_NAME#v}"
 fi
 BUNDLE_SHORT_VERSION="${RAW_VERSION#v}"
-BUNDLE_SHORT_VERSION="${BUNDLE_SHORT_VERSION:-1.1.2}"
+BUNDLE_SHORT_VERSION="${BUNDLE_SHORT_VERSION:-1.2.4}"
 # Updates compare CFBundleVersion, so it is the version itself: a build number could rank an older release above a
 # newer one.
 BUNDLE_VERSION="${BUNDLE_SHORT_VERSION%%[-+]*}"
@@ -41,7 +43,7 @@ if [[ -n "${UPDATE_PUBLIC_KEY}" && ! "${UPDATE_PUBLIC_KEY}" =~ ^[A-Za-z0-9+/]{43
   exit 1
 fi
 
-echo "Building ${APP_NAME} ${BUNDLE_SHORT_VERSION} (${BUNDLE_VERSION}) (release, Apple Silicon)..."
+echo "Building ${APP_NAME} ${BUNDLE_SHORT_VERSION} (${BUNDLE_VERSION}) (${CONFIGURATION}, Apple Silicon)..."
 cd "${ROOT_DIR}"
 BUILD_SCRATCH="${BENSON_BUILD_PATH:-${JARVIS_BUILD_PATH:-${ROOT_DIR}/.build}}"
 SWIFT_EXTRA_ARGS=()
@@ -52,11 +54,11 @@ if [[ "${JARVIS_DISABLE_SPM_SANDBOX:-0}" == "1" ]]; then
   SWIFT_EXTRA_ARGS+=(--disable-sandbox --cache-path "${SPM_CACHE}")
 fi
 if [[ -n "${BENSON_BUILD_JOBS:-}" ]]; then SWIFT_EXTRA_ARGS+=(-j "${BENSON_BUILD_JOBS}"); fi
-swift build -c release --scratch-path "${BUILD_SCRATCH}" "${SWIFT_EXTRA_ARGS[@]}"
+swift build -c "${CONFIGURATION}" --scratch-path "${BUILD_SCRATCH}" "${SWIFT_EXTRA_ARGS[@]}"
 
-BIN_PATH="${BUILD_SCRATCH}/release/${SWIFT_EXEC_NAME}"
+BIN_PATH="${BUILD_SCRATCH}/${CONFIGURATION}/${SWIFT_EXEC_NAME}"
 if [[ ! -f "${BIN_PATH}" ]]; then
-  echo "Release binary not found at ${BIN_PATH}" >&2
+  echo "No ${CONFIGURATION} binary at ${BIN_PATH}" >&2
   exit 1
 fi
 
@@ -107,34 +109,12 @@ for tier in pico nano clear; do
   fi
 done
 
-# Optional local click model runtime: llama-server built from a pinned llama.cpp release
-# (scripts/build_llama_server.sh, cached in Vendor/llama.cpp). Without it the app works as before and
-# Settings says the runtime is not included. CI builds (CI=true) and BENSON_REQUIRE_LLAMA_SERVER=1 fail
-# instead, so a release never ships without it by accident. BENSON_SKIP_LLAMA_SERVER=1 leaves it out.
-REQUIRE_LLAMA_SERVER="${BENSON_REQUIRE_LLAMA_SERVER:-${CI:+1}}"
-if [[ "${BENSON_SKIP_LLAMA_SERVER:-0}" != "1" ]]; then
-  LLAMA_SERVER_BIN=""
-  if zsh "${ROOT_DIR}/scripts/build_llama_server.sh"; then
-    LLAMA_SERVER_BIN="$(zsh "${ROOT_DIR}/scripts/build_llama_server.sh" --print)"
-  fi
-  if [[ -n "${LLAMA_SERVER_BIN}" && -x "${LLAMA_SERVER_BIN}" ]]; then
-    cp "${LLAMA_SERVER_BIN}" "${HELPERS_DIR}/llama-server"
-    chmod 755 "${HELPERS_DIR}/llama-server"
-    if [[ -d "$(dirname "${LLAMA_SERVER_BIN}")/licenses" ]]; then
-      mkdir -p "${CONTENTS_DIR}/Resources/LICENSES/llama.cpp"
-      cp "$(dirname "${LLAMA_SERVER_BIN}")/licenses/"* "${CONTENTS_DIR}/Resources/LICENSES/llama.cpp/"
-    fi
-  elif [[ "${REQUIRE_LLAMA_SERVER}" == "1" ]]; then
-    echo "error: llama-server could not be built, and this build requires it." >&2
-    exit 1
-  else
-    echo "warning: llama-server could not be built; the local click model is unavailable in this build." >&2
-  fi
-fi
+# The background browser reads and presses pages the way the extension does (Sources/Jarvis/Errands/ErrandPage.swift).
+cp "${ROOT_DIR}/browser-extension/extension/content.js" "${CONTENTS_DIR}/Resources/page-agent.js"
 
 # Native messaging host for the browser extension (Sources/BensonBrowserHost, built above with the app).
 # Benson registers it with each Chromium browser at launch; the browser starts it for the extension.
-BROWSER_HOST_BIN="${BUILD_SCRATCH}/release/BensonBrowserHost"
+BROWSER_HOST_BIN="${BUILD_SCRATCH}/${CONFIGURATION}/BensonBrowserHost"
 if [[ ! -x "${BROWSER_HOST_BIN}" ]]; then
   echo "error: the browser extension host was not built (${BROWSER_HOST_BIN})." >&2
   exit 1
@@ -143,7 +123,7 @@ cp "${BROWSER_HOST_BIN}" "${HELPERS_DIR}/benson-browser-host"
 chmod 755 "${HELPERS_DIR}/benson-browser-host"
 
 # Sparkle installs updates (Sources/Jarvis/App/AppUpdater.swift). Its XPC services are only for sandboxed apps.
-SPARKLE_SOURCE="${BUILD_SCRATCH}/release/Sparkle.framework"
+SPARKLE_SOURCE="${BUILD_SCRATCH}/${CONFIGURATION}/Sparkle.framework"
 if [[ ! -d "${SPARKLE_SOURCE}" ]]; then
   echo "error: Sparkle.framework was not built (${SPARKLE_SOURCE})." >&2
   exit 1
@@ -341,8 +321,8 @@ fi
 SIGN_ARGS+=(--entitlements "${ENTITLEMENTS_PATH}")
 
 # Sign nested helper binaries FIRST (required for Hardened Runtime & Gatekeeper verification), with the
-# same identity as the app. llama-server and the browser host need no entitlements.
-for helper in "${HELPERS_DIR}"/darian-*(N) "${HELPERS_DIR}"/llama-server(N); do
+# same identity as the app. The browser host needs no entitlements.
+for helper in "${HELPERS_DIR}"/darian-*(N); do
   codesign "${HELPER_SIGN_ARGS[@]}" "${helper}"
 done
 codesign "${HELPER_SIGN_ARGS[@]}" --identifier com.kenveroworks.benson.browser-host "${HELPERS_DIR}/benson-browser-host"

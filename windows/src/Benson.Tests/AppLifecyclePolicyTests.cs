@@ -118,10 +118,19 @@ public sealed class AppLifecyclePolicyTests
         Assert.That(recorder.FinishTurn(), Is.Null);
     }
 
-    [TestCase("Watcher started: private notes", "Watcher started: [2 words]")]
-    [TestCase("Watcher fired: private notes", "Watcher fired: [2 words]")]
-    [TestCase("Watcher expired after 30 min: private notes", "Watcher expired after 30 min: [2 words]")]
+    [TestCase("Watching (Safari): until private notes", "Watching (Safari): [3 words]")]
+    [TestCase("Watching, it has happened: They took the corner.", "Watching, it has happened: [4 words]")]
+    [TestCase("Watching, it can no longer happen: private notes", "Watching, it can no longer happen: [2 words]")]
+    [TestCase("Watching, not yet", "Watching, not yet")]
     [TestCase("Cancelled: Schedule: read the blue notebook", "Cancelled: [5 words]")]
+    [TestCase("Scheduled today at 17:00: private notes", "Scheduled today at 17:00: [2 words]")]
+    [TestCase("Timed command due: read the blue notebook", "Timed command due: [4 words]")]
+    [TestCase("Timed command missed: private notes", "Timed command missed: [2 words]")]
+    [TestCase("Jarvis (while working): Anna has two left.", "Jarvis (while working): [4 words]")]
+    [TestCase("Scrolled while working: scroll down to Anna", "Scrolled while working: [4 words]")]
+    [TestCase("Stopped after 3 failed tries in a row: I can't find Anna.", "Stopped after 3 failed tries in a row: [4 words]")]
+    [TestCase("Heard \"blue notebook\": opened the closest name, Notes (12 ms)", "Heard [text]: opened the closest name, Notes (12 ms)")]
+    [TestCase("Shortcut \"the \"blue\" one\", steps: 2", "Shortcut [text], steps: 2")]
     [TestCase("Scheduled item \"read \"private\" notes\" skipped while screen is locked.",
         "Scheduled item skipped while screen is locked.")]
     [TestCase("Scheduled command \"private: first\nsecond\" skipped because another task is active.",

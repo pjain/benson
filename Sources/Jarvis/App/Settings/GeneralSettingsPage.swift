@@ -21,7 +21,7 @@ struct GeneralSettingsPage: View {
             Section("Startup") {
                 SettingsToggle(
                     title: "Launch at login",
-                    detail: launchAtLoginNote.isEmpty ? "Start Benson when you sign in to your Mac." : launchAtLoginNote,
+                    detail: launchAtLoginNote.isEmpty ? "Start \(AssistantName.current) when you sign in to your Mac." : launchAtLoginNote,
                     detailTint: launchAtLoginNote.isEmpty ? nil : .orange,
                     isOn: launchAtLoginBinding,
                     entry: SettingsIndex.launchAtLogin
@@ -29,12 +29,12 @@ struct GeneralSettingsPage: View {
             }
 
             Section("Shortcuts") {
-                ShortcutRow(appState: appState, use: .onOff, title: "Turn Benson on or off",
+                ShortcutRow(appState: appState, use: .onOff, title: "Turn \(AssistantName.current) on or off",
                             detail: "On, it listens at once and until you turn it off. Off, everything stops and the microphone is off, for its name too.",
                             entry: SettingsIndex.onOffShortcut)
                 ShortcutRow(appState: appState, use: .mute, title: "Mute the microphone",
-                            detail: "While Benson is on. What it is doing goes on, and you can type.", entry: SettingsIndex.muteShortcut)
-                ShortcutRow(appState: appState, use: .talk, title: "Talk to Benson",
+                            detail: "While \(AssistantName.current) is on. What it is doing goes on, and you can type.", entry: SettingsIndex.muteShortcut)
+                ShortcutRow(appState: appState, use: .talk, title: "Talk to \(AssistantName.current)",
                             detail: "Press to talk and again to stop. Press twice quickly to type instead.", entry: SettingsIndex.commandBarShortcut)
 
                 if let warning = appState.commandShortcut.warning {
@@ -43,7 +43,7 @@ struct GeneralSettingsPage: View {
 
                 SettingsToggle(
                     title: "Always show command bar",
-                    detail: "Keeps the compact type and voice bar at the top of the screen while Benson is idle, not while it is off. Click it to type. Drag it to move it; right-click it to put it back.",
+                    detail: "Keeps the compact type and voice bar at the top of the screen while \(AssistantName.current) is idle, not while it is off. Click it to type. Drag it to move it; right-click it to put it back.",
                     isOn: $alwaysShowCommandBar,
                     entry: SettingsIndex.alwaysShowCommandBar
                 )
@@ -78,15 +78,16 @@ struct GeneralSettingsPage: View {
                     entry: SettingsIndex.updateAutomatically
                 )
                 if let tag = appState.availableUpdateTag {
+                    let canUpdate = AppUpdater.shared.canUpdate
                     SettingsRow(
                         title: "Update available: \(tag)",
-                        detail: "Opens the release on GitHub, for you to download.",
+                        detail: canUpdate ? "Downloads it, checks its signature and restarts Benson." : "Opens the release on GitHub, for you to download.",
                         entry: SettingsIndex.updates
                     ) {
                         Button {
-                            NSWorkspace.shared.open(UpdateChecker.releasesPageURL)
+                            Task { await UpdateNews.shared.update(toTag: tag) }
                         } label: {
-                            Label("Download", systemImage: "arrow.up.right")
+                            if canUpdate { Text("Update now") } else { Label("Download", systemImage: "arrow.up.right") }
                         }
                         .buttonStyle(.borderedProminent)
                     }
@@ -96,8 +97,7 @@ struct GeneralSettingsPage: View {
                             appState.updateStatus, automatic: appState.updatesAutomatically, updatedTo: appState.updatedToVersion
                         ),
                         detail: UpdateText.statusDetail(
-                            appState.updateStatus, automatic: appState.updatesAutomatically, current: currentVersion,
-                            hasReminders: !LocalScheduler.shared.items.isEmpty
+                            appState.updateStatus, automatic: appState.updatesAutomatically, current: currentVersion
                         ),
                         entry: SettingsIndex.updates
                     ) {
@@ -116,12 +116,12 @@ struct GeneralSettingsPage: View {
 
             Section {
                 LabeledContent {
-                    TextField("What Benson calls you", text: $appState.callMe, prompt: Text("Nothing"))
+                    TextField("What \(AssistantName.current) calls you", text: $appState.callMe, prompt: Text("Nothing"))
                         .labelsHidden()
                         .multilineTextAlignment(.trailing)
                         .frame(maxWidth: 180)
                 } label: {
-                    SettingLabel(title: "What Benson calls you", detail: "Your name, \u{201C}sir\u{201D}, \u{201C}boss\u{201D}, anything.")
+                    SettingLabel(title: "What \(AssistantName.current) calls you", detail: "Your name, \u{201C}sir\u{201D}, \u{201C}boss\u{201D}, anything.")
                 }
                 .settingAnchor(SettingsIndex.callMe)
                 SettingsRow(
@@ -141,9 +141,9 @@ struct GeneralSettingsPage: View {
                     .fixedSize()
                 }
             } header: {
-                Text("How Benson talks")
+                Text("How \(AssistantName.current) talks")
             } footer: {
-                Text("Changes only how replies are worded, never what Benson does or asks. Sent to your AI model with each request.")
+                Text("Changes only how replies are worded, never what \(AssistantName.current) does or asks. Sent to your AI model with each request.")
                     .foregroundStyle(.secondary)
             }
 
@@ -194,11 +194,11 @@ struct GeneralSettingsPage: View {
                             .accessibilityElement(children: .combine)
                     }
                     SettingsNote(
-                        text: ThingsToTry.howToStop + " Moving the mouse while Benson is clicking also takes control back.",
+                        text: ThingsToTry.howToStop + " Moving the mouse while \(AssistantName.current) is clicking also takes control back.",
                         systemImage: "stop.circle"
                     )
                 } label: {
-                    SettingLabel(title: "Things to try", detail: "Example commands, and how to stop Benson.")
+                    SettingLabel(title: "Things to try", detail: "Example commands, and how to stop \(AssistantName.current).")
                 }
                 .settingAnchor(SettingsIndex.thingsToTry)
             }
@@ -207,7 +207,7 @@ struct GeneralSettingsPage: View {
             if navigatorExpanded {
                 Section("Stop") {
                     ShortcutRow(appState: appState, use: .stop, title: "Stop shortcut",
-                                detail: "Halts whatever Benson is doing. Esc twice and the Stop button always work too.", entry: SettingsIndex.stopShortcut)
+                                detail: "Halts whatever \(AssistantName.current) is doing. Esc twice and the Stop button always work too.", entry: SettingsIndex.stopShortcut)
                 }
                 Section("Setup") {
                     SettingsRow(
@@ -224,7 +224,7 @@ struct GeneralSettingsPage: View {
                 Section("Integrations") {
                     SettingsRow(
                         title: "MCP server",
-                        detail: "Lets Claude Code, Cursor or Codex drive Benson safely (Benson --mcp).",
+                        detail: "Lets Claude Code, Codex or Grok Build drive Benson safely (Benson --mcp).",
                         entry: SettingsIndex.mcpServer
                     ) {
                         Button(mcpCopiedNote ? "Copied!" : "Copy Config") {
@@ -277,7 +277,7 @@ struct GeneralSettingsPage: View {
     private var memoryDetail: String {
         if memoryClearedNote { return "Memory cleared." }
         return appState.usesMemory
-            ? "Standing instructions in memory.md. Say \u{201C}Benson, remember that…\u{201D} to add one."
+            ? "Standing instructions in memory.md. Say \u{201C}\(AssistantName.current), remember that…\u{201D} to add one."
             : "Off. Nothing is added, and what is saved is not used."
     }
 

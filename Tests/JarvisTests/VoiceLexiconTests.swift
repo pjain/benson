@@ -53,21 +53,6 @@ final class VoiceLexiconTests: XCTestCase {
         XCTAssertNil(VoiceLexicon.decode(try JSONEncoder().encode(futureSchema)))
     }
 
-    func testSentenceFinalContinuationListDropsPronounsAndVerbs() {
-        let words = VoiceLexicon.active.continuationWords
-        for kept in ["and", "or", "to", "of", "the", "my", "best", "um", "uh"] {
-            XCTAssertTrue(words.contains(kept), "\(kept) still means the speaker is mid-thought")
-        }
-        for removed in ["this", "that", "these", "those", "open", "play", "check", "show", "tell", "go", "find", "click", "type", "send", "search"] {
-            XCTAssertFalse(words.contains(removed), "\(removed) can end a complete command")
-        }
-        XCTAssertFalse(WakeAndSTTManager.hasTrailingContinuationWord("what is this"))
-        XCTAssertFalse(WakeAndSTTManager.hasTrailingContinuationWord("explain that"))
-        XCTAssertFalse(WakeAndSTTManager.hasTrailingContinuationWord("press play"))
-        XCTAssertTrue(WakeAndSTTManager.hasTrailingContinuationWord("open youtube and"))
-        XCTAssertTrue(WakeAndSTTManager.hasTrailingContinuationWord("find the best"))
-    }
-
     func testLocalePacksActivateForPreferredLanguagesOnly() {
         let english = VoiceLexicon.Resolved(.builtIn, preferredLanguages: ["en-US"])
         XCTAssertTrue(english.activeLanguages.isEmpty)

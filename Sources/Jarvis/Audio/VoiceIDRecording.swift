@@ -12,8 +12,13 @@ enum VoiceIDRecording {
 
     /// The speech without the silence around it, nil when there is too little of it.
     static func speech(in recorded: [Int16]) -> [Int16]? {
-        let rate = Double(SpeakerVerifierController.sampleRate)
-        let samples = recorded.dropLast(Int(buttonSeconds * rate))
+        guard let found = voice(in: Array(recorded.dropLast(Int(buttonSeconds * Double(SpeakerVerifierController.sampleRate))))),
+              found.seconds >= shortestSpeechSeconds else { return nil }
+        return found.samples
+    }
+
+    /// From the first sound of a voice to the last, and how much of it is speech. Nil when no voice stands out.
+    static func voice(in samples: [Int16]) -> (samples: [Int16], seconds: Double)? {
         let levels = stride(from: 0, to: samples.count - frame + 1, by: frame).map { rms(samples[$0..<$0 + frame]) }
         guard !levels.isEmpty else { return nil }
         let sorted = levels.sorted()
@@ -27,10 +32,9 @@ enum VoiceIDRecording {
                 start + 2 < levels.count && (start...start + 2).allSatisfy { levels[$0] > bar }
             }
         }
-        guard let first = voiced.first, let last = voiced.last,
-              Double(voiced.count * frame) / rate >= shortestSpeechSeconds else { return nil }
+        guard let first = voiced.first, let last = voiced.last else { return nil }
         let start = max(0, (first - 5) * frame), end = min(samples.count, (last + 6) * frame)
-        return Array(samples[start..<end])
+        return (Array(samples[start..<end]), Double(voiced.count * frame) / Double(SpeakerVerifierController.sampleRate))
     }
 
     /// 0 for silence, 1 for a loud voice.
@@ -41,7 +45,7 @@ enum VoiceIDRecording {
     }
 
     private static func rms(_ samples: ArraySlice<Int16>) -> Double {
-        (samples.reduce(0.0) { $0 + pow(Double($1) / 32_768, 2) } / Double(max(1, samples.count))).squareRoot()
+        (samples.reduce(0.0) { $0 + Double($1) * Double($1) } / Double(max(1, samples.count))).squareRoot() / 32_768
     }
 
     /// Everyday sentences, long enough to hear a voice in. `index` counts from 0.

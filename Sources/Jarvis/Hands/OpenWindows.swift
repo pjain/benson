@@ -18,6 +18,23 @@ enum OpenWindows {
         return end.isEmpty || rest.first?.isWhitespace == true && end.first?.unicodeScalars.first?.properties.generalCategory == .dashPunctuation
     }
 
+    /// Which of `names` means the window called `title`: the one with all of its words and the fewest others. The signs and
+    /// the size in a terminal's title move, and its tabs show the whole folder and no size, so only words with a letter count.
+    static func index(of title: String, among names: [String]) -> Int? {
+        func words(_ text: String) -> [Substring] { text.lowercased().split { !$0.isLetter && !$0.isNumber }.filter { $0.contains(where: \.isLetter) } }
+        let wanted = words(title)
+        guard !wanted.isEmpty else { return nil }
+        var best: (index: Int, others: Int)?
+        for (index, name) in names.enumerated() {
+            let has = words(name)
+            var open = wanted[...]
+            for word in has where word == open.first { open = open.dropFirst() }
+            let others = has.count - wanted.count
+            if open.isEmpty, best == nil || others < best!.others { best = (index, others) }
+        }
+        return best?.index
+    }
+
     /// What is said once an app has come forward. `others`: the titles of its other windows that may be told.
     static func told(_ name: String, wasInFront: Bool, others: [String]) -> String {
         (wasInFront ? "\(name) is open and in front" : "Switched to \(name)")
@@ -43,6 +60,27 @@ extension AccessibilityEngine {
             let raw = multiAttrs(window, [kAXTitleAttribute, kAXMinimizedAttribute] as CFArray, count: 2)
             return AppWindow(element: window, title: (raw[0] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines), isMinimized: Self.extractBool(raw[1]) == true)
         }
+    }
+
+    /// Brings the tab forward that macOS counts as a window called `title`: it does so for every tab of a terminal, a document
+    /// or the Finder, while the app itself only lists the window with the tab in front. Nil when there is no such tab.
+    func showTab(called title: String, of pid: pid_t) -> Bool? {
+        func inside(_ element: AXUIElement, _ name: String) -> [AXUIElement] {
+            multiAttrs(element, [name] as CFArray, count: 1)[0] as? [AXUIElement] ?? []
+        }
+        for window in windows(of: pid) where !window.isMinimized {
+            let tabs = inside(window.element, kAXChildrenAttribute).filter { stringAttr($0, kAXRoleAttribute) == kAXTabGroupRole }
+                .flatMap { inside($0, kAXTabsAttribute) }
+            guard let at = OpenWindows.index(of: title, among: tabs.map { stringAttr($0, kAXTitleAttribute) ?? "" }) else { continue }
+            AXUIElementPerformAction(window.element, kAXRaiseAction as CFString)
+            guard AXUIElementPerformAction(tabs[at], kAXPressAction as CFString) == .success else { return false }
+            for _ in 0..<10 {
+                if Self.extractBool(multiAttrs(tabs[at], [kAXValueAttribute] as CFArray, count: 1)[0]) == true { return true }
+                usleep(50_000)
+            }
+            return false
+        }
+        return nil
     }
 
     /// The titles of an app's windows besides the one in front. Which pages are open behind the others is nobody's business:

@@ -8,6 +8,8 @@ using Benson.Core.Security;
 using Benson.Linux.Platform.Apps;
 using Benson.Linux.Platform.AtSpi;
 using Benson.Linux.Platform.Audio;
+using Benson.Linux.Platform.DBus;
+using Tmds.DBus.Protocol;
 
 namespace Benson.Linux.Platform.Tools;
 
@@ -170,6 +172,8 @@ internal sealed class LinuxSystemToolsEngine : ISystemToolsEngine, IDisposable
         return Apps.DesktopEntries.FindBest(entries, query);
     }
 
+    public IReadOnlyList<string> InstalledAppNames() => [.. DesktopEntries.Where(static e => !e.NoDisplay).Select(static e => e.Name.Trim())];
+
     public Task<ToolExecResult> OpenAppAsync(string nameOrPath, IReadOnlySet<string>? excludedAppNames = null, CancellationToken ct = default)
     {
         return Task.Run(() =>
@@ -199,14 +203,35 @@ internal sealed class LinuxSystemToolsEngine : ISystemToolsEngine, IDisposable
             var open = _ax.WindowsOf(entry, string.Empty);
             if (open.Count > 0) return BringForward(entry.Name, open[0].App, OpenWindows.TitlesToTell(open.Skip(1), excluded));
 
-            bool ok;
-            string? gio = ProcessRunner.Find("/usr/bin/gio", "/bin/gio");
-            if (gio is not null && File.Exists(entry.Path))
-                ok = ProcessRunner.LaunchDetached([gio, "launch", entry.Path]);
-            else
-                ok = ProcessRunner.LaunchDetached(Apps.DesktopEntries.ParseExec(entry.Exec));
-            return ok ? new ToolExecResult(true, $"Opened {entry.Name}") : new ToolExecResult(false, $"Could not start {entry.Name}");
+            return Launch(entry);
         }, ct);
+    }
+
+    public AppPresence PresenceOf(string name)
+    {
+        if (ResolveApp(name) is not { } entry) return AppPresence.NotOpen;
+        var front = _ax.GetFrontmostApp();
+        return MatchesEntry(entry, front.ProcessName, front.AppName) ? AppPresence.InFront : _ax.WindowsOf(entry, string.Empty).Count > 0 ? AppPresence.Open : AppPresence.NotOpen;
+    }
+
+    public Task<ToolExecResult> StartInBackgroundAsync(string name, IReadOnlySet<string> excludedAppNames, CancellationToken ct = default) => Task.Run(() =>
+    {
+        // On Wayland nothing tells which apps are open, and a second window would be one too many.
+        if (_session.IsWayland) return new ToolExecResult(false, "Wayland does not tell which apps are open");
+        if (ResolveApp(name) is not { Terminal: false } entry || !IsCalled(entry, name)) return new ToolExecResult(false, $"No installed app matches \"{name}\"");
+        if (PrivacyAppPolicy.IsSystemSecurityOrSelf(entry.ExecutableName) || PrivacyAppPolicy.IsPrivacyBlocked(entry.Name, entry.ExecutableName, excludedAppNames))
+            return new ToolExecResult(false, "Blocked by Privacy Shield");
+        if (PresenceOf(name) != AppPresence.NotOpen) return new ToolExecResult(true, $"{entry.Name} is open");
+        return Launch(entry, comesForward: false);
+    }, ct);
+
+    private static ToolExecResult Launch(DesktopEntry entry, bool comesForward = true)
+    {
+        // The time in this name is when the user asked for the app. With 0 the desktop leaves the window in front where it is.
+        var environment = comesForward ? null : new Dictionary<string, string> { ["DESKTOP_STARTUP_ID"] = $"benson-{Environment.TickCount64}_TIME0" };
+        string? gio = ProcessRunner.Find("/usr/bin/gio", "/bin/gio");
+        bool ok = ProcessRunner.LaunchDetached(gio is not null && File.Exists(entry.Path) ? [gio, "launch", entry.Path] : Apps.DesktopEntries.ParseExec(entry.Exec), environment);
+        return ok ? new ToolExecResult(true, $"Opened {entry.Name}") : new ToolExecResult(false, $"Could not start {entry.Name}");
     }
 
     private static bool IsCalled(DesktopEntry? entry, string name) => entry is not null && Apps.DesktopEntries.Normalize(entry.Name) == Apps.DesktopEntries.Normalize(name);
@@ -317,20 +342,22 @@ internal sealed class LinuxSystemToolsEngine : ISystemToolsEngine, IDisposable
 
     public string? GetClipboardIfSafe(bool redactSecrets = true)
     {
-        try
-        {
-            if (Clipboard.IsConcealed()) return null;
-            string? text = Clipboard.GetText();
-            if (string.IsNullOrEmpty(text)) return null;
-            string cleaned = (redactSecrets ? PrivacyRedactor.RedactText(text) : text).Trim();
-            if (cleaned.Length == 0) return null;
-            return cleaned.Length <= 2000 ? cleaned : cleaned[..2000];
-        }
-        catch
-        {
-            return null;
-        }
+        string? text = ClipboardText();
+        if (string.IsNullOrEmpty(text)) return null;
+        string cleaned = (redactSecrets ? PrivacyRedactor.RedactText(text) : text).Trim();
+        if (cleaned.Length == 0) return null;
+        return cleaned.Length <= 2000 ? cleaned : cleaned[..2000];
     }
+
+    public string? ClipboardText()
+    {
+        try { return Clipboard.IsConcealed() ? null : Clipboard.GetText(); }
+        catch { return null; }
+    }
+
+    public Func<long?>? ClipboardChanges { get; set; }
+
+    public string? ClipboardMark() => ClipboardChanges?.Invoke()?.ToString(System.Globalization.CultureInfo.InvariantCulture);
 
     public void SetClipboard(string? text)
     {
@@ -466,6 +493,75 @@ internal sealed class LinuxSystemToolsEngine : ISystemToolsEngine, IDisposable
         catch
         {
         }
+    }
+
+    public Task<ToolExecResult> OpenSettingsAsync(SettingsPage page, CancellationToken ct = default)
+    {
+        // The page, and the program that shows it. Desktops without either open their settings as a whole.
+        string? program = _session.IsKde ? ProcessRunner.FindOnPath("systemsettings") ?? ProcessRunner.FindOnPath("systemsettings5")
+            : _session.IsGnome ? ProcessRunner.FindOnPath("gnome-control-center") : null;
+        if (program is null) return OpenAppAsync("settings", null, ct);
+        string name = _session.IsKde ? KdeSettings(page) : GnomeSettings(page);
+        return Task.FromResult(ProcessRunner.LaunchDetached(name.Length > 0 ? [program, name] : [program])
+            ? new ToolExecResult(true, "Opened Settings")
+            : new ToolExecResult(false, "Could not open the settings"));
+    }
+
+    private static string GnomeSettings(SettingsPage page) => page switch
+    {
+        SettingsPage.Wifi => "wifi",
+        SettingsPage.Bluetooth => "bluetooth",
+        SettingsPage.Network => "network",
+        SettingsPage.Sound => "sound",
+        SettingsPage.Display => "display",
+        SettingsPage.Notifications or SettingsPage.Focus => "notifications",
+        SettingsPage.Appearance or SettingsPage.Wallpaper => "background",
+        SettingsPage.Battery => "power",
+        SettingsPage.Keyboard => "keyboard",
+        SettingsPage.Mouse or SettingsPage.Touchpad => "mouse",
+        SettingsPage.Privacy or SettingsPage.Security or SettingsPage.ScreenRecording or SettingsPage.Microphone or SettingsPage.Camera => "privacy",
+        SettingsPage.Accessibility => "universal-access",
+        SettingsPage.Users => "user-accounts",
+        _ => string.Empty
+    };
+
+    private static string KdeSettings(SettingsPage page) => page switch
+    {
+        SettingsPage.Wifi or SettingsPage.Network => "kcm_networkmanagement",
+        SettingsPage.Bluetooth => "kcm_bluetooth",
+        SettingsPage.Sound => "kcm_pulseaudio",
+        SettingsPage.Display => "kcm_kscreen",
+        SettingsPage.Notifications or SettingsPage.Focus => "kcm_notifications",
+        SettingsPage.Appearance => "kcm_lookandfeel",
+        SettingsPage.Battery => "kcm_powerdevilprofilesconfig",
+        SettingsPage.Keyboard => "kcm_keyboard",
+        SettingsPage.Touchpad => "kcm_touchpad",
+        SettingsPage.Mouse => "kcm_mouse",
+        SettingsPage.SoftwareUpdate => "kcm_updates",
+        SettingsPage.Accessibility => "kcm_access",
+        SettingsPage.Users => "kcm_users",
+        _ => string.Empty
+    };
+
+    public async Task<bool> ShowInFolderAsync(string path, CancellationToken ct = default)
+    {
+        const string FileManager = "org.freedesktop.FileManager1";
+        string address = new Uri(path).AbsoluteUri;
+        using var bus = await DBusConnection.ConnectSessionAsync().ConfigureAwait(false);
+        if (bus is not null)
+        {
+            try
+            {
+                await bus.CallVoidAsync(FileManager, "/org/freedesktop/FileManager1", FileManager, "ShowItems", "ass",
+                    (ref MessageWriter w) => { w.WriteArray(new[] { address }); w.WriteString(string.Empty); }, TimeSpan.FromSeconds(5)).ConfigureAwait(false);
+                return true;
+            }
+            catch (Exception ex) when (ex is not OutOfMemoryException)
+            {
+                // No file manager that can point at a file. Its folder alone will do.
+            }
+        }
+        return Path.GetDirectoryName(path) is { Length: > 0 } folder && ProcessRunner.FindOnPath("xdg-open") is { } xdg && ProcessRunner.LaunchDetached([xdg, folder]);
     }
 
     public void OpenUrlExternal(string url)

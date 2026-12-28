@@ -1,8 +1,10 @@
+using Benson.Core.Accessibility;
 using Benson.Core.Audio;
 using Benson.Core.Brain;
 using Benson.Core.Security;
 using Benson.Core.Models;
 using Benson.Core.Vision;
+using Benson.Core.Watching;
 
 namespace Benson.Core.Abstractions;
 
@@ -27,7 +29,6 @@ public interface IAccessibilityEngine
     ToolExecResult SetValue(int id, string value, bool backgroundOnly = false);
     AXNodeSnapshot? FindBestMatch(string query, AccessibilitySnapshot? snapshot = null);
     AXNodeSnapshot? FindBestTextField(string query, AccessibilitySnapshot? snapshot = null);
-    ToolExecResult ArrangeFrontmostWindow(WindowTileLayout layout);
     bool FillFrontmostWindowIfCompact(int pid);
     void ActivateWindow(IntPtr hwnd, string? processName = null);
     PointD? ResolveScrollFallbackPoint(PointD cursor) => null;
@@ -47,6 +48,12 @@ public interface IAccessibilityEngine
     FocusedField? ReadFocusedField() => null;
 
     /// <summary>
+    /// The text field of the browser in front that has the keyboard, when it belongs to the browser itself and not to a
+    /// page. Null for anything else, and when the app does not tell.
+    /// </summary>
+    AddressField? ReadAddressBar() => null;
+
+    /// <summary>
     /// Reads the front window again while waiting for it to change or settle. May leave out what is slow to read and
     /// does not matter for that, and gives that back as it was.
     /// </summary>
@@ -64,7 +71,8 @@ public interface IAccessibilityEngine
 
     /// <summary>
     /// What one would have to scroll to: the other entries of the list or menu that is open, else the controls of the page
-    /// in front that are below its visible part, from top to bottom.
+    /// in front that are below its visible part, from top to bottom, and then a few of those above it, the nearest first
+    /// (<see cref="AXNodeSnapshot.IsAbove"/>).
     /// </summary>
     IReadOnlyList<AXNodeSnapshot> FurtherDown(int atMost = 60) => [];
 
@@ -81,6 +89,12 @@ public interface IAccessibilityEngine
     /// </summary>
     void KeepOnlyTyped(AXNodeSnapshot field, string text) { }
 
+    /// <summary>A field for a date or a time, asked at this moment. Null when it is gone.</summary>
+    DateReading? ReadDate(AXNodeSnapshot field) => null;
+
+    /// <summary>Asks for the keyboard for one box of a date field. Whether it went there, <see cref="ReadDate"/> tells.</summary>
+    void FocusDate(AXNodeSnapshot field, int box) { }
+
     /// <summary>A spreadsheet cell by its address, such as "C7". Null when there is none on screen.</summary>
     AXNodeSnapshot? FindCell(string address) => null;
 
@@ -96,12 +110,51 @@ public interface IAccessibilityEngine
     /// <summary>The visible windows, the top one first. Empty when the system does not say.</summary>
     IReadOnlyList<WindowOnScreen> WindowsFromTop() => [];
 
+    /// <summary>
+    /// The windows the user could switch to, the one used last first and the minimized ones last. Empty when the system
+    /// does not say, or not of all of them.
+    /// </summary>
+    IReadOnlyList<OpenWindow> SwitchableWindows() => [];
+
+    /// <summary>A window of an app with the title it has by now. Null when it is closed, or is no window of an app.</summary>
+    OpenWindow? WindowNow(OpenWindow window) =>
+        SwitchableWindows().FirstOrDefault(w => w.App.MainWindowHandle == window.App.MainWindowHandle && w.App.Pid == window.App.Pid);
+
+    /// <summary>How much of a part of the screen the windows of apps cover, 0 to 1: all of the screen with the pointer when <paramref name="part"/> is null. Null when the system does not say.</summary>
+    double? ScreenCovered(RectD? part = null) => null;
+
+    /// <summary>Uncovers the desktop the way the system itself does it. It may be a switch: only for a desktop that is covered. False when that cannot be asked for.</summary>
+    bool ShowDesktop() => false;
+
+    /// <summary>Minimizes every window the user could switch to. False when there was none.</summary>
+    bool MinimizeWindows() => false;
+
+    /// <summary>Minimizes every window the user could switch to, except those of one app.</summary>
+    void MinimizeOtherApps(int pid) { }
+
+    /// <summary>Where a window is. Null when it is gone, or the system does not say.</summary>
+    WindowPlacement? PlacementOf(IntPtr window) => null;
+
+    /// <summary>Moves a window and gives it another size, so that what the user sees of it fills <paramref name="frame"/>. The whole of its area makes it as large as it gets.</summary>
+    void PlaceWindow(IntPtr window, RectD frame) { }
+
+    /// <summary>Asks a window to leave full screen. False when the system has no way to do that.</summary>
+    bool LeaveFullScreen(IntPtr window) => false;
+
+    /// <summary>Why the window in front cannot be moved here, in words for the model. Null when nothing speaks against it.</summary>
+    string? WhyWindowsStay => null;
+
     /// <summary>Presses a control from any list, also one that has been read again since.</summary>
     ToolExecResult Press(AXNodeSnapshot node, bool backgroundOnly = false) => Press(node.Id, backgroundOnly);
     ToolExecResult SetValue(AXNodeSnapshot node, string value, bool backgroundOnly = false) => SetValue(node.Id, value, backgroundOnly);
 }
 
-public sealed record WindowOnScreen(RunningAppInfo App, RectD Frame);
+/// <param name="Frame">Empty when the system does not say where the window is.</param>
+/// <param name="Covers">Whether nothing of what is behind it shows through. False when that is not certain.</param>
+public sealed record WindowOnScreen(RunningAppInfo App, RectD Frame, string Title = "", bool Covers = true);
+
+/// <param name="Area">The screen the window is on, without the taskbar and panels.</param>
+public readonly record struct WindowPlacement(RectD Frame, RectD Area, bool IsFullScreen = false, bool IsMinimized = false);
 
 /// <summary>A control read again: the control as it is now, that it is gone, or that the app does not say.</summary>
 public readonly record struct ControlNow(bool Known, AXNodeSnapshot? Node)
@@ -114,7 +167,8 @@ public readonly record struct ControlNow(bool Known, AXNodeSnapshot? Node)
 public interface IInputInjector : IDisposable
 {
     event Action? DoubleEscapeAbort;
-    event Action? ManualWakeHotkey;
+    /// <summary>One of the keys the user chose. Stop comes as <see cref="DoubleEscapeAbort"/>, like Esc twice.</summary>
+    event Action<ShortcutUse>? ShortcutPressed;
     event Action? HumanMouseOverride;
     event Action<PointD>? CursorGlideFrame;
     event Action? PushToTalkDown;
@@ -123,11 +177,27 @@ public interface IInputInjector : IDisposable
 
     /// <summary>When a person last pressed a key or a mouse button, in the time of <see cref="Environment.TickCount64"/>. 0 when that cannot be seen here.</summary>
     long LastHumanInputAt => 0;
+    /// <summary>When a person last turned the wheel, in the same time. 0 when that cannot be seen here.</summary>
+    long LastHumanScrollAt => 0;
+    /// <summary>When the keyboard, the mouse or the wheel was last used, by a person or a program, in the same time. 0 when that cannot be seen here.</summary>
+    long LastInputAt => Math.Max(LastHumanInputAt, LastHumanScrollAt);
+    /// <summary>The least that <see cref="ScrollSmoothAsync(int, int, int, PointD?, CancellationToken)"/> can move a page by, and what it moves in steps of.</summary>
+    int SmallestScrollPixels => 1;
     bool IsCurrentlyActing { get; }
     ulong BeginAgentActing();
     void EndAgentActing(ulong token);
     void SetAgentActing(bool acting);
-    void UpdateHotkeys(CommandBarHotkey commandBar, AbortHotkey abort, PushToTalkTrigger pushToTalk);
+    /// <summary>The shortcuts that have a key.</summary>
+    void UpdateHotkeys(IReadOnlyDictionary<ShortcutUse, KeyCombo> shortcuts, PushToTalkTrigger pushToTalk);
+    /// <summary>The mute key is only taken from other apps while Benson is on.</summary>
+    void SetMuteKeyActive(bool active) { }
+    /// <summary>
+    /// While the user chooses keys no shortcut does anything. Where Benson sees every key first, what is pressed comes to
+    /// <paramref name="pressed"/> and to nobody else, and this is true. Otherwise the window gets it as usual. Null ends it.
+    /// </summary>
+    bool ChooseKeys(Action<KeyCombo>? pressed) => false;
+    /// <summary>Whether the system would give Benson these keys now.</summary>
+    bool IsFree(KeyCombo keys) => true;
     void StartHardwareMonitor();
     void StopHardwareMonitor();
     PointD CurrentMouseLocation();
@@ -184,6 +254,10 @@ public interface IWindowTextReader
         bool privacyShieldEnabled,
         IReadOnlyCollection<string> excludedApps,
         CancellationToken ct = default);
+
+    /// <summary>All the text of the window in front in the order it is read, also what is off screen. Null when it shows none, or must not be read.</summary>
+    Task<IReadOnlyList<Brain.TextPassage.Piece>?> ReadPassagesAsync(bool privacyShieldEnabled, IReadOnlyCollection<string> excludedApps, CancellationToken ct = default) =>
+        Task.FromResult<IReadOnlyList<Brain.TextPassage.Piece>?>(null);
 }
 
 public interface IAudioInputDeviceProvider
@@ -200,6 +274,9 @@ public interface IScreenVisionEngine : IDisposable
     void StopLiveBuffer();
     void SetActingHighFps(bool high);
     void InvalidateBuffer();
+
+    /// <summary>The screen as it is, in full size, as a PNG file for the user. Nothing in it is covered, so it never goes to a model.</summary>
+    Task<byte[]?> TakePictureAsync(CancellationToken ct = default) => Task.FromResult<byte[]?>(null);
     void UpdateExcludedApps(IReadOnlySet<string> excludedAppNames);
     ulong CurrentRingHash();
 
@@ -239,6 +316,27 @@ public interface IScreenVisionEngine : IDisposable
     void PurgeSystemAudio();
     void ClearScreenHistory() { }
     int ScreenHistoryCount => 0;
+
+    /// <summary>
+    /// The app that must not be in a picture, has a window open, and cannot be painted over, because nobody knows where the window
+    /// is. No picture of the screen is taken then. Null when nothing speaks against one.
+    /// </summary>
+    string? InTheWayOfPictures(IReadOnlySet<string> excludedAppNames) => null;
+
+    /// <summary>Why there is no picture of one window by itself here, in words for the model. Null when there is.</summary>
+    string? WhyNoWindowPictures => "this system gives no picture of one window by itself";
+
+    /// <summary>A browser stops drawing a page once other windows lie all over it, so what a picture of it shows may be old.</summary>
+    bool CoveredPagesStandStill => false;
+
+    /// <summary>What one window shows, whatever lies over it or beside it. The window is not touched for that.</summary>
+    Task<WindowLook> LookAtAsync(IntPtr window, CancellationToken ct = default) => Task.FromResult(WindowLook.Hidden("there are no pictures of one window here"));
+
+    /// <summary>The picture as it goes to the AI: small enough for it, and with <paramref name="hidesSecrets"/> without keys, card numbers and the like.</summary>
+    Task<byte[]> ForAIAsync(WindowPicture picture, bool hidesSecrets, CancellationToken ct = default) => throw new NotSupportedException();
+
+    /// <summary>A part of a JPEG picture, as one of its own. Null when it cannot be read.</summary>
+    byte[]? Cut(byte[] jpeg, RectI part) => null;
     Task<ScreenFilmstrip?> BuildRecentScreenFilmstripAsync(
         double windowSeconds = ScreenHistoryPolicy.MaxAgeSeconds,
         bool privacyShieldEnabled = true,
@@ -255,14 +353,31 @@ public interface IScreenRecorderEngine
     Task<string?> StopRecordingAsync();
 }
 
+public enum AppPresence
+{
+    NotOpen,
+    Open,
+    InFront
+}
+
 public interface ISystemToolsEngine
 {
     string DefaultBrowserName();
     Task<ToolExecResult> OpenAppAsync(string nameOrPath, IReadOnlySet<string>? excludedAppNames = null, CancellationToken ct = default);
+    /// <summary>What the installed apps are called, as the menu of apps shows them. Kept for a while, so it is quick.</summary>
+    IReadOnlyList<string> InstalledAppNames() => [];
+    /// <summary>Whether an app has a window open, by its name.</summary>
+    AppPresence PresenceOf(string name) => AppPresence.NotOpen;
+    /// <summary>Starts an app and leaves what is in front where it is. It takes the apps that <see cref="OpenAppAsync"/> takes, and no others.</summary>
+    Task<ToolExecResult> StartInBackgroundAsync(string name, IReadOnlySet<string> excludedAppNames, CancellationToken ct = default) => Task.FromResult(new ToolExecResult(false, "This cannot be done here"));
     Task<ToolExecResult> CloseAppAsync(string name, IReadOnlySet<string>? excludedAppNames = null, CancellationToken ct = default);
     Task<(bool Ok, string Detail, bool ReusedTab)> OpenUrlAsync(string url, bool activateBrowser = true, bool allowTabReuse = true, int? cdpPort = null, CancellationToken ct = default);
     Task<ToolExecResult> CloseBrowserTabAsync(string urlOrHost, bool allowScriptReuse = true, int? cdpPort = null, CancellationToken ct = default);
     string? GetClipboardIfSafe(bool redactSecrets = true);
+    /// <summary>All the text on the clipboard as it is. Null for anything else, and for what a password manager put there.</summary>
+    string? ClipboardText() => GetClipboardIfSafe(redactSecrets: false);
+    /// <summary>Another one each time something is copied, also when it is the same again. Null when the system does not tell.</summary>
+    string? ClipboardMark() => null;
     void SetClipboard(string? text);
     bool IsClipboardConcealed();
     IReadOnlyList<string> GetExplorerSelectedPaths(bool redactSecrets = true);
@@ -279,6 +394,10 @@ public interface ISystemToolsEngine
     Task<bool> CdpDispatchKeyAsync(int port, string tabId, string key, CancellationToken ct = default);
     Task<bool> CdpFocusTabAsync(int port, string tabId, CancellationToken ct = default);
     void OpenFileInDefaultEditor(string path);
+    /// <summary>Opens the system's own settings on one of their pages.</summary>
+    Task<ToolExecResult> OpenSettingsAsync(SettingsPage page, CancellationToken ct = default) => Task.FromResult(new ToolExecResult(false, "The settings cannot be opened here"));
+    /// <summary>Shows a file or folder in the file manager, without opening it.</summary>
+    Task<bool> ShowInFolderAsync(string path, CancellationToken ct = default) => Task.FromResult(false);
     void OpenUrlExternal(string url);
     PermissionStatus CheckPermissions();
     Task<string?> ReadFocusedWindowTextAsync(
@@ -331,12 +450,30 @@ public interface ISileroVad : IDisposable
     void Reset();
 }
 
+/// <summary>Tells voices apart: a list of numbers for each, alike for the same person.</summary>
+public interface IVoiceModel : IDisposable
+{
+    bool IsReady { get; }
+    void WarmLoadIfCached();
+    Task<bool> DownloadAndLoadAsync(IProgress<string>? status = null, CancellationToken ct = default);
+    float[]? VoiceOf(ReadOnlySpan<short> pcm16k);
+}
+
 public interface ITtsPlayer : IDisposable
 {
     bool IsSpeaking { get; }
     bool IsDarianBinaryAvailable(DarianVoiceChoice voice);
     void Speak(string text, DarianVoiceChoice voice, Action<bool>? setMicMuted = null);
     void Stop();
+
+    /// <summary>The reply so far, while it is still being written: each sentence is said as soon as it is complete.</summary>
+    void SpeakStreamingSnapshot(string snapshot, DarianVoiceChoice voice, Action<bool>? setMicMuted = null) { }
+
+    /// <summary>The reply is final: says the rest of it, or all of it when nothing was said yet.</summary>
+    void FinishStreamingReply(string finalText, DarianVoiceChoice voice, Action<bool>? setMicMuted = null) => Speak(finalText, voice, setMicMuted);
+
+    /// <summary>The rest of the reply is only shown.</summary>
+    void EndStreamingReplySilently() { }
 
     /// <summary>A reply is on its way: a voice that has to be loaded first gets ready.</summary>
     void WarmUp(DarianVoiceChoice voice) { }
@@ -382,7 +519,11 @@ public interface IReplyListener
 
 public interface ISoundCuePlayer : IDisposable
 {
-    void Play(SoundCue cue);
+    /// <param name="isAwaited">
+    /// The user asked to be told later (a reminder, something to watch for) and may not be looking. It sounds with the chimes
+    /// off too.
+    /// </param>
+    void Play(SoundCue cue, bool isAwaited = false);
 }
 
 /// <summary>
@@ -413,6 +554,11 @@ public interface IWindowsSpeechEngine : IDisposable
 public interface IOverlayHost
 {
     void CloseSettingsPopover();
+    /// <summary>
+    /// Closes Benson's own windows that have a close button, and says how many. One that the current command has closed by
+    /// itself counts. The titles are of those that something in front of them keeps open.
+    /// </summary>
+    Task<(int Closed, IReadOnlyList<string> StillOpen)> CloseOwnWindowsAsync() => Task.FromResult<(int, IReadOnlyList<string>)>((0, []));
     void RecordCommandHistory(string command);
     Task<T> WithStatusPillDodgeAsync<T>(PointD globalPoint, Func<Task<T>> action);
     void SyncStatusPillNow();
@@ -421,5 +567,7 @@ public interface IOverlayHost
     void RunOnUiThread(Action action);
     void ShowSettingsWindow();
     void ToggleCommandBar();
+    /// <summary>The user has the bar open to type to Benson.</summary>
+    bool IsTyping => false;
     void RequestQuit();
 }

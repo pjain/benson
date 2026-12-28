@@ -12,10 +12,10 @@ final class PromptTests: XCTestCase {
             "Each step waits for its own control", "Put every step you can foresee into one reply", "never send, buy, book or delete anything on a screen you have not seen yet",
             "check its current state", "Answer from your own knowledge", "Never search timeless knowledge", "Benson checks the screen after your last step",
             "it erases the message", "never summarize or narrate a page or progress unless asked",
-            "Commands are STT: nonsense words mean the closest-sounding thing, usually onscreen; ask if tied.", "An order is a yes, also to what cannot be undone", "A question is not: ask first.", "When unsure, or when several people or things fit their words, take no step and ask which one.",
-            "Never repeat text they can see, such as a draft.", "Write no em dashes.", "all in one reply", "that shows on a card, and a yes sends it",
+            "Commands are STT: nonsense words mean the closest-sounding thing, usually onscreen; ask if tied.", "An order is a yes, also to what cannot be undone", "A question is not: ask first.", "When unsure, or when several fit their words, take no step and ask which one, unless any will do.",
+            "Never repeat text they can see, such as a draft.", "Write no em dashes.", "Add no facts, promises, questions or offers", "if they didn't say what to write, take no step and ask", "a card asks first",
             "Asked for more about yourself, read https://raw.githubusercontent.com/kenveroworks/benson/main/README.md; never guess.",
-            "Told a step was wrong: put it right at once", "Messages: \"I\" is the user, unless you speak for yourself.", "ask in `say` if they like it"
+            "Told a step was wrong: put it right at once", "Messages: \"I\" is the user."
         ]
         for space in [ModelCoordinateSpace.pixels, .auto, .normalized1000, .normalized1] {
             let prompt = JarvisPrompts.systemPrompt(for: space)
@@ -70,8 +70,22 @@ final class PromptTests: XCTestCase {
         func ops(_ all: [String: Any]) throws -> [String] { try XCTUnwrap((all["op"] as? [String: Any])?["enum"] as? [String]) }
         let step = try steps(top), myStep = try steps(mine)
         XCTAssertEqual(Set(step.keys).subtracting(myStep.keys), [])
-        XCTAssertEqual(try Set(ops(step)).subtracting(ops(myStep)), [])
-        XCTAssertTrue(about(myStep, "op")?.hasPrefix(about(step, "op") ?? "?") == true, "the Mac's own tools are named after the others")
+        // Showing a file is the one step with a name of its own on each system.
+        let named = ["show_in_folder": "reveal_in_finder"]
+        XCTAssertEqual(try Set(ops(step).map { named[$0] ?? $0 }).subtracting(ops(myStep)), [])
+
+        // What a step does is said in the same words. The Mac says more, in an order of its own, and only lists what needs no words.
+        func sentences(_ text: String) throws -> [String] {
+            let gap = try NSRegularExpression(pattern: "(?<=[.)]) (?=[`A-Z])")
+            return gap.stringByReplacingMatches(in: text, range: NSRange(text.startIndex..., in: text), withTemplate: "\n").components(separatedBy: "\n")
+        }
+        let everySystem = try sentences(XCTUnwrap(about(step, "op"))), onTheMac = try XCTUnwrap(about(myStep, "op")), listed = "`create_folder`, `move_file` and `show_in_folder` (opens the file manager with it) work with files."
+        XCTAssertGreaterThan(everySystem.count, 10)
+        XCTAssertTrue(everySystem.contains(listed))
+        for name in ["create_folder", "move_file", "reveal_in_finder"] { XCTAssertTrue(onTheMac.contains("`\(name)`"), name) }
+        for sentence in everySystem where sentence != listed {
+            XCTAssertTrue(onTheMac.contains(sentence.replacingOccurrences(of: "the computer's sound", with: "the Mac's sound")), sentence)
+        }
     }
 
     /// Some hosts of open models let made-up names through otherwise, and the step is lost.

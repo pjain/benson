@@ -24,6 +24,13 @@ final class VoiceHoldTests: XCTestCase {
         XCTAssertFalse(VoiceHoldPolicy.isShortCorrection("top"), "a lone word that is no cue stays dropped")
         XCTAssertFalse(VoiceHoldPolicy.isShortCorrection("uh"))
         XCTAssertFalse(VoiceHoldPolicy.isShortCorrection("no I want you to open the report in numbers please"))
+        // All the way to the task: the last look for noise dropped them again.
+        for answer in ["no", "No.", "yes", "okay", "wait"] {
+            XCTAssertFalse(WakeAndSTTManager.isNoiseMidTask(answer, wakeWord: "benson"), answer)
+        }
+        for noise in ["um", "uh", "hmm", "Benson", "or"] {
+            XCTAssertTrue(WakeAndSTTManager.isNoiseMidTask(noise, wakeWord: "benson"), noise)
+        }
     }
 
     func testNoiseWithoutWordsCarriesOn() {

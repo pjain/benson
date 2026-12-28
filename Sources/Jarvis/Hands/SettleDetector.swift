@@ -599,6 +599,38 @@ public final class SettleDetector: @unchecked Sendable {
         return SettleChangeClassifier.keepsMoving(times, nowMs: Int(((Self.now() - since) * 1000).rounded()))
     }
 
+    /// What was opened is at rest when the screen has been still for so long, and is given so long for its first change.
+    static let stillMs = 160, noChangeMs = 650
+
+    /// How much longer, in seconds, what was opened at `opened` needs until it counts as at rest. `changed`: when the screen
+    /// last changed since then. Where nothing says that it is there, its first change is waited for.
+    static func restLeft(now: Double, opened: Double, changed: Double?, isThere: Bool) -> Double {
+        let still = Double(stillMs) / 1000, noChange = Double(noChangeMs) / 1000
+        return max(0, (changed.map { $0 + still } ?? opened + (isThere ? still : noChange)) - now)
+    }
+
+    /// Waits until what was opened at `opened` is at rest, `timeoutMs` at most. The time before this call counts too, so what
+    /// has long been there is not waited for.
+    func waitForRest(openedAt opened: Double, isThere: Bool, timeoutMs: Int) async {
+        ScreenVisionEngine.shared.beginSettleBoost()
+        defer { ScreenVisionEngine.shared.endSettleBoost() }
+        let mark = mark(trackMoving: false), deadline = Self.now() + Double(timeoutMs) / 1000
+        while !Task.isCancelled {
+            let now = Self.now()
+            // What has changed in one place all through the last second is a video or a spinner, and does not count.
+            let changed = lastPixelChange(after: mark, since: max(opened, now - 1), quiet: [])
+            let left = min(deadline - now, Self.restLeft(now: now, opened: opened, changed: changed, isThere: isThere))
+            guard left > 0 else { return }
+            await nextEvent(timeoutMs: max(1, Int((left * 1000).rounded(.up))))
+        }
+    }
+
+    /// Whether the app in front came there after `since`, and has a window.
+    func hasComeForward(since: Double) -> Bool {
+        guard let front = NSWorkspace.shared.frontmostApplication?.processIdentifier else { return false }
+        return lock.withLock { activations.contains { $0.uptime > since && $0.pid == front } } && !Self.windowFrames(of: [front]).isEmpty
+    }
+
     /// Starts receiving notifications from `pid` (a few ms the first time).
     public func observe(pid: pid_t) {
         start()

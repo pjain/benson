@@ -8,7 +8,7 @@
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <RootNamespace>Benson.Linux</RootNamespace>
     <AssemblyName>Benson</AssemblyName>
-    <Version>1.1.2</Version>
+    <Version>1.2.4</Version>
     <Product>Benson</Product>
     <Company>Kenvero Works</Company>
     <Description>Linux voice and vision desktop agent</Description>
@@ -35,8 +35,8 @@
     <PackageReference Include="Avalonia.Desktop" Version="11.3.24" />
     <PackageReference Include="Avalonia.Themes.Fluent" Version="11.3.24" />
     <PackageReference Include="Tmds.DBus.Protocol" Version="0.21.3" />
-    <PackageReference Include="org.k2fsa.sherpa.onnx" Version="1.12.20" />
-    <!-- Only the C# side: the library itself is the one sherpa-onnx brings along, 1.17.1. -->
+    <PackageReference Include="org.k2fsa.sherpa.onnx" Version="1.13.8" />
+    <!-- Only the C# side: the library itself is the one sherpa-onnx brings along (1.28.2), which still takes this version's calls. -->
     <PackageReference Include="Microsoft.ML.OnnxRuntime.Managed" Version="1.17.1" />
   </ItemGroup>
 
@@ -45,6 +45,7 @@
     <Compile Include="..\..\..\windows\src\Benson.Windows\Audio\SherpaLibrary.cs" Link="Shared\SherpaLibrary.cs" />
     <Compile Include="..\..\..\windows\src\Benson.Windows\Audio\SherpaParakeetStt.cs" Link="Shared\SherpaParakeetStt.cs" />
     <Compile Include="..\..\..\windows\src\Benson.Windows\Audio\SherpaSileroVad.cs" Link="Shared\SherpaSileroVad.cs" />
+    <Compile Include="..\..\..\windows\src\Benson.Windows\Audio\SherpaVoiceModel.cs" Link="Shared\SherpaVoiceModel.cs" />
     <Compile Include="..\..\..\windows\src\Benson.Windows\Audio\ParadeeVoice.cs" Link="Shared\ParadeeVoice.cs" />
   </ItemGroup>
 

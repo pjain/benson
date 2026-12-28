@@ -74,6 +74,7 @@ final class UpdateQuestionWindowController: NSObject, NSWindowDelegate {
     static let size = NSSize(width: 432, height: 330)
 
     private var panel: NSPanel?
+    var isShowing: Bool { panel != nil }
 
     func show() {
         guard panel == nil else { return }

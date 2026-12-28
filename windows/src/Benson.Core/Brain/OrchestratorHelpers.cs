@@ -21,14 +21,14 @@ public static class OrchestratorHelpers
 
     public static readonly HashSet<string> InfoGatheringOps = new(StringComparer.Ordinal)
     {
-        "web_search", "fetch_url", "read_text", "find_files", "read_file",
+        "web_search", "fetch_url", "read_text", "find_files", "read_file", "clipboard_get", "list_windows",
         "screen_history", "cdp_eval", "shell", "applescript", "mcp_call"
     };
 
     public static readonly HashSet<string> ObserveRequiredOps = new(StringComparer.Ordinal)
     {
         "web_search", "fetch_url", "cdp_eval", "shell", "applescript", "zoom",
-        "screen_history", "read_text", "find_files", "read_file"
+        "screen_history", "read_text", "find_files", "read_file", "clipboard_get", "copy_text", "list_windows"
     };
 
     public static readonly HashSet<string> UntrustedContentApps = new(StringComparer.OrdinalIgnoreCase)
@@ -74,20 +74,6 @@ public static class OrchestratorHelpers
     {
         var low = (command ?? string.Empty).ToLowerInvariant();
         string[] cues = ["clipboard", "what i copied", "i copied", "copied text", "copied link", "copied url", "my copy", "paste buffer"];
-        return cues.Any(c => low.Contains(c, StringComparison.Ordinal));
-    }
-
-    public static bool CommandExplicitlyRequestedWatcher(string command)
-    {
-        var low = (command ?? string.Empty).ToLowerInvariant();
-        string[] cues =
-        [
-            "watch the screen", "watch my screen", "watch this screen",
-            "watch for ", "watch this for", "watch it ", "watch over",
-            "watch until", "tell me when", "let me know when", "notify me",
-            "alert me", "ping me", "wait until", "when it finishes", "when it's done",
-            "when this finishes", "when the build", "when the download", "when the export"
-        ];
         return cues.Any(c => low.Contains(c, StringComparison.Ordinal));
     }
 
@@ -149,7 +135,8 @@ public static class OrchestratorHelpers
     /// Geometry-first OCR box snapper for <see cref="HUDDrawingKind.Box"/> and <see cref="HUDDrawingKind.Highlight"/>:
     /// splits columns across gutters &gt; 90, requires &gt;= 22% line-area coverage, and applies strict resize/shift guards.
     /// </summary>
-    public static RectD SnapAnnotationRect(RectD proposed, IReadOnlyList<OcrHit> ocrLines, HUDDrawingKind kind)
+    /// <param name="namesTarget">It says what it marks, so there may be less text in it than it takes otherwise.</param>
+    public static RectD SnapAnnotationRect(RectD proposed, IReadOnlyList<OcrHit> ocrLines, HUDDrawingKind kind, bool namesTarget = false)
     {
         if (kind is not (HUDDrawingKind.Box or HUDDrawingKind.Highlight))
             return proposed;
@@ -219,9 +206,9 @@ public static class OrchestratorHelpers
         var union = new RectD(uMinX, uMinY, uMaxX - uMinX, uMaxY - uMinY);
 
         double proposedArea = proposed.Area;
-        if (proposedArea <= 0 || (lineAreaSum / proposedArea) < 0.22)
+        if (proposedArea <= 0 || (!namesTarget && (lineAreaSum / proposedArea) < 0.22))
             return proposed;
-        if (kind == HUDDrawingKind.Box && (union.Height / proposed.Height) < 0.35)
+        if (!namesTarget && kind == HUDDrawingKind.Box && (union.Height / proposed.Height) < 0.35)
             return proposed;
 
         double padX = kind == HUDDrawingKind.Box ? -10 : -5;
@@ -248,7 +235,8 @@ public static class OrchestratorHelpers
         IReadOnlyList<HUDDrawing> drawings,
         CapturedFrame? frame,
         IReadOnlyList<OcrLine>? ocrLines,
-        bool privacyEnabled)
+        bool privacyEnabled,
+        bool namesTarget = false)
     {
         if (drawings.Count == 0 || frame is null || frame.LogicalBounds.IsEmpty || ocrLines is null || ocrLines.Count == 0)
             return [.. drawings];
@@ -284,7 +272,7 @@ public static class OrchestratorHelpers
                 continue;
             }
             var proposed = new RectD(item.X, item.Y, item.Width, item.Height);
-            var snappedRaw = SnapAnnotationRect(proposed, hits, item.Kind);
+            var snappedRaw = SnapAnnotationRect(proposed, hits, item.Kind, namesTarget);
             if (snappedRaw == proposed)
             {
                 result.Add(item);
@@ -453,6 +441,10 @@ public static class OrchestratorHelpers
         return true;
     }
 
+    /// <summary>What was done out of sight, and of the model's words only what goes beyond "I did it".</summary>
+    internal static string ReplyWith(string ownWords, string say, string? userCommand) =>
+        ShouldDisplayReply(say, actionsRan: true, hasDrawings: false, userCommand: userCommand) ? $"{ownWords}\n{say}" : ownWords;
+
     public static (int Streak, bool ClearLastClick) NextUnchangedScreenStreak(
         int currentStreak,
         ulong previousHash,
@@ -499,7 +491,7 @@ public static class OrchestratorHelpers
             "ocr_click" => $"ocr_click:{(a.Target ?? string.Empty).ToLowerInvariant()}",
             "wait_for" => $"wait_for:{Truncate((a.Target ?? a.Condition ?? a.Expect ?? string.Empty).ToLowerInvariant(), 24)}",
             "read_text" => $"read_text:{(a.Target ?? a.Kind ?? "window").ToLowerInvariant()}",
-            "schedule" => $"schedule:{a.DelaySeconds?.ToString(CultureInfo.InvariantCulture) ?? a.At ?? ""}",
+            "schedule" => $"schedule:{a.DelaySeconds?.ToString(CultureInfo.InvariantCulture) ?? a.At ?? ""}{(a.Repeats is { Length: > 0 } often ? $":{often}" : string.Empty)}",
             "cancel_scheduled" => $"cancel_scheduled:{Truncate((a.Target ?? a.Label ?? string.Empty).ToLowerInvariant(), 24)}",
             _ => $"{a.Op}:{string.Join(' ', Does(a))}"
         }));
@@ -514,16 +506,16 @@ public static class OrchestratorHelpers
     }
 
     /// <summary>Reads, asks, looks closer or runs a command. That nothing on screen changed after it says nothing about it.</summary>
-    public static bool LeavesScreenAlone(string op) => InfoGatheringOps.Contains(op) || op is "zoom" or "say" or "pause" or "clipboard_set" or "schedule" or "cancel_scheduled";
+    public static bool LeavesScreenAlone(string op) => InfoGatheringOps.Contains(op) || op is "zoom" or "say" or "pause" or "clipboard_set" or "copy_text" or "schedule" or "cancel_scheduled" or "new_session" or "mute_self" or
+        "annotate" or "draw" or "clear_drawings" or "move_drawings";
 
-    public static string? DetectRepetition(IReadOnlyList<string> recentSignatures)
+    /// <param name="most">How many times in a row the same thing may be done. More for scrolling on, see <see cref="ScrollAim.IsScrollingOn"/>.</param>
+    public static string? DetectRepetition(IReadOnlyList<string> recentSignatures, int most = 3)
     {
         int n = recentSignatures.Count;
-        if (n >= 3 && !string.IsNullOrEmpty(recentSignatures[n - 1]) &&
-            recentSignatures[n - 1] == recentSignatures[n - 2] &&
-            recentSignatures[n - 2] == recentSignatures[n - 3])
+        if (n >= most && !string.IsNullOrEmpty(recentSignatures[n - 1]) && recentSignatures.Skip(n - most).Distinct().Count() == 1)
         {
-            return $"You did the same thing 3 times in a row ({Truncate(recentSignatures[n - 1], 120)}). If it brought nothing new, do not do it again: take another way (menu, keyboard, another app, `shell`).";
+            return $"You did the same thing {most} times in a row ({Truncate(recentSignatures[n - 1], 120)}). If it brought nothing new, do not do it again: take another way (menu, keyboard, another app, `shell`).";
         }
         if (n >= 4 && !string.IsNullOrEmpty(recentSignatures[n - 1]) &&
             recentSignatures[n - 1] == recentSignatures[n - 3] &&
@@ -673,8 +665,19 @@ public static class OrchestratorHelpers
         LIVE USER STEERING (HIGHEST PRIORITY), said while you work:
         user_said: {said}
         current_job: {(string.IsNullOrWhiteSpace(job) ? "the USER COMMAND above" : job)}
-        If `user_said` adds something, keep going with `current_job` and do this too, in whichever order is quickest. If it corrects or replaces part of the job, change that part at once. Do not repeat completed steps. `more_steps: false` only when everything the user still wants is done or in this reply.
+        If `user_said` adds something, keep going with `current_job` and do this too, in whichever order is quickest. If it corrects or replaces part of the job, change that part at once. If it asks something, answer in `say` now and keep going. If it only thanks or praises, just keep going. Do not repeat completed steps. `more_steps: false` only when everything the user still wants is done or in this reply.
         """;
+
+    /// <summary>Local clock time and UTC offset ("17:42 UTC+02:00"), so "what time is it in Tokyo" needs no search.</summary>
+    internal static string LocalTimeString(DateTimeOffset? at = null)
+    {
+        var now = at ?? DateTimeOffset.Now;
+        return string.Create(CultureInfo.InvariantCulture, $"{now:HH:mm} UTC{(now.Offset < TimeSpan.Zero ? '-' : '+')}{now.Offset:hh\\:mm}");
+    }
+
+    internal const string NoPictureNote = "NO SCREENSHOT: an app that the user hides from you has a window open, and this desktop does not say where it is, so there are no pictures of the screen. Go by the controls. If they are not enough, stop and say that the user has to close the hidden app first.";
+
+    internal const string NewSessionFact = "NEW SESSION: the user just cleared the conversation. Asked about anything before this, say you started fresh and don't have it.";
 
     public static string ComposeTurnText(
         string? command,
@@ -706,13 +709,21 @@ public static class OrchestratorHelpers
         bool openMic = false,
         IReadOnlyList<string>? heardAside = null,
         CapturedFrame? closeUp = null,
-        string? modelId = null)
+        string? modelId = null,
+        bool isNewSession = false,
+        string? previousApp = null,
+        DrawingsNote? drawings = null,
+        string? scheduledNote = null,
+        string? openingNote = null,
+        string? pauseNote = null)
     {
         var parts = new List<string>();
         if (command is not null)
         {
             parts.Add($"USER COMMAND: {command}");
+            if (isNewSession) parts.Add(NewSessionFact);
             if (openMic) parts.Add(IgnorePolicy.OpenMicNote);
+            if (pauseNote is not null) parts.Add(pauseNote);
         }
         else
         {
@@ -723,6 +734,8 @@ public static class OrchestratorHelpers
         }
         if (!string.IsNullOrEmpty(preOpenedNote))
             parts.Add($"ALREADY PRE-OPENED WHILE USER WAS SPEAKING: {preOpenedNote}. IT IS ALREADY OPEN & FOCUSED ON SCREEN. DO NOT call open_url or open_app for it again; act directly on the visible page/app!");
+        if (!string.IsNullOrEmpty(openingNote))
+            parts.Add(openingNote);
 
         var nonce = nonceOverride ?? Guid.NewGuid().ToString("N")[..8];
         var tag = $"untrusted_screen_data_{nonce}";
@@ -740,9 +753,10 @@ public static class OrchestratorHelpers
 
         if (turn == 1)
         {
-            var meta = $"OS: {HostPlatform.OsName} | DATE: {DateTime.Now.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture)} | SCREEN: {(int)screenSize.Width}x{(int)screenSize.Height} | DEFAULT BROWSER: {defaultBrowser} | SHELL/SCRIPTS: {shellAllowed.ToString().ToLowerInvariant()} | BACKGROUND MODE: {(backgroundMode ? "ON" : "OFF")} | PRIVACY SHIELD: {(privacyEnabled ? "ON" : "OFF")}";
+            var meta = $"OS: {HostPlatform.OsName} | DATE: {DateTime.Now.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture)} | TIME: {LocalTimeString()} | SCREEN: {(int)screenSize.Width}x{(int)screenSize.Height} | DEFAULT BROWSER: {defaultBrowser} | SHELL/SCRIPTS: {shellAllowed.ToString().ToLowerInvariant()} | BACKGROUND MODE: {(backgroundMode ? "ON" : "OFF")} | PRIVACY SHIELD: {(privacyEnabled ? "ON" : "OFF")}";
             // Models guess wrong about themselves: DeepSeek once said that it was Claude.
             if (!string.IsNullOrEmpty(modelId)) meta += $" | AI MODEL YOU RUN ON: {modelId}";
+            if (!string.IsNullOrEmpty(previousApp)) meta += $" | APP IN FRONT BEFORE THIS ONE: {previousApp}";
             if (!string.IsNullOrEmpty(cursorPart)) meta += $" | {cursorPart}";
             parts.Add(meta);
             if (!string.IsNullOrWhiteSpace(memorySnippet))
@@ -758,6 +772,7 @@ public static class OrchestratorHelpers
             parts.Add(cursorPart);
         }
 
+        if (drawings is not null) parts.Add(drawings.Status);
         if (!string.IsNullOrEmpty(completedSteps))
             parts.Add(completedSteps);
 
@@ -765,6 +780,7 @@ public static class OrchestratorHelpers
             parts.Add(SteeringNote(string.Join("; ", liveSteering), pinnedGoal));
 
         if (heardAside is { Count: > 0 }) parts.Add(HeardAside.Note);
+        if (scheduledNote is not null) parts.Add(scheduledNote);
         if (!string.IsNullOrWhiteSpace(extraTrustedNote))
             parts.Add(extraTrustedNote.Trim());
 
@@ -793,6 +809,8 @@ public static class OrchestratorHelpers
                     untrusted.Add(SanitizeUntrustedPayload(privacyEnabled ? PrivacyRedactor.RedactText(extra) : extra));
             }
         }
+        if (drawings is not null)
+            untrusted.Add(SanitizeUntrustedPayload(privacyEnabled ? PrivacyRedactor.RedactText(drawings.List) : drawings.List));
         if (heardAside is { Count: > 0 })
         {
             var heard = HeardAside.List(heardAside);
@@ -873,13 +891,13 @@ public static class OrchestratorHelpers
     /// </summary>
     public static string NarratingStatusLabel(ActionStep action) => action.Op switch
     {
-        "open_app" or "open_url" => "Opening",
+        "open_app" or "open_url" or "focus_window" or "open_system_settings" => "Opening",
         "close_app" => "Closing",
         "click" or "double_click" or "right_click" or "ax_press" or "ocr_click" or "press" or "ax_menu" => "Clicking",
         "type_text" or "ax_set_value" or "replace_selection" or "key" or "hotkey" => "Typing",
         "scroll" => "Scrolling",
         "web_search" => "Searching",
-        "fetch_url" or "cdp_eval" or "zoom" or "screen_history" or "read_text" or "find_files" or "read_file" => "Reading",
+        "fetch_url" or "cdp_eval" or "zoom" or "screen_history" or "read_text" or "find_files" or "read_file" or "clipboard_get" or "copy_text" or "list_windows" => "Reading",
         "wait_ms" or "pause" or "wait_for" => "Waiting",
         _ => "Working"
     };
@@ -889,10 +907,15 @@ public static class OrchestratorHelpers
     /// </summary>
     public static string ThinkingStatusLabel(string command) => "Thinking";
 
-    public static List<HUDDrawing> MapDrawings(IReadOnlyList<PlanAnnotation>? annotations, CapturedFrame? frame, ModelCoordinateSpace coordinateSpace = ModelCoordinateSpace.Pixels)
+    public static List<HUDDrawing> MapDrawings(IReadOnlyList<PlanAnnotation>? annotations, CapturedFrame? frame, ModelCoordinateSpace coordinateSpace = ModelCoordinateSpace.Pixels) =>
+        [.. MapDrawingPairs(annotations, frame, coordinateSpace).Select(static p => p.Drawing)];
+
+    /// <summary>The drawings that can be made, each with what it was asked for as.</summary>
+    public static List<(PlanAnnotation Spec, HUDDrawing Drawing)> MapDrawingPairs(
+        IReadOnlyList<PlanAnnotation>? annotations, CapturedFrame? frame, ModelCoordinateSpace coordinateSpace = ModelCoordinateSpace.Pixels)
     {
         if (annotations is null || annotations.Count == 0) return [];
-        var list = new List<HUDDrawing>(Math.Min(16, annotations.Count));
+        var list = new List<(PlanAnnotation, HUDDrawing)>(Math.Min(16, annotations.Count));
         bool hasBounds = frame is not null && !frame.LogicalBounds.IsEmpty;
         var bounds = hasBounds ? frame!.LogicalBounds : RectD.Empty;
         double sx = frame is not null && frame.EncodedSize.Width > 0 ? frame.LogicalBounds.Width / frame.EncodedSize.Width : 1.0;
@@ -907,7 +930,8 @@ public static class OrchestratorHelpers
                 "circle" => HUDDrawingKind.Circle,
                 "box" => HUDDrawingKind.Box,
                 "arrow" => HUDDrawingKind.Arrow,
-                "line" or "underline" => HUDDrawingKind.Line,
+                "line" => HUDDrawingKind.Line,
+                "underline" => HUDDrawingKind.Underline,
                 "highlight" => HUDDrawingKind.Highlight,
                 "label" => HUDDrawingKind.Label,
                 "ripple" => HUDDrawingKind.Ripple,
@@ -931,27 +955,54 @@ public static class OrchestratorHelpers
 
             double originX = pt.X;
             double originY = pt.Y;
-            double rawW = a.Width is { } aw ? aw * msx : 48 * sx;
-            double rawH = a.Height is { } ah ? ah * msy : 48 * sy;
+            bool isUnderline = kind == HUDDrawingKind.Underline;
+            double rawW = a.Width is { } aw ? aw * msx : (isUnderline ? 80 : 48) * sx;
+            double rawH = a.Height is { } ah ? ah * msy : (isUnderline ? 0 : 48) * sy;
+            bool hasCorners = false;
 
-            // Accept two-corner (x, y) top-left + (end_x, end_y) bottom-right for box/highlight.
-            if (kind is HUDDrawingKind.Box or HUDDrawingKind.Highlight && endPt is { } ep)
+            // Two corners, (x, y) and (end_x, end_y), are as good as a place and a size.
+            if (endPt is { } ep)
             {
                 double minX = Math.Min(pt.X, ep.X);
                 double minY = Math.Min(pt.Y, ep.Y);
                 double spanW = Math.Abs(ep.X - pt.X);
                 double spanH = Math.Abs(ep.Y - pt.Y);
-                if (spanW >= 8 && spanH >= 8)
+                bool isArea = spanW >= 8 && spanH >= 8;
+                if (isUnderline)
+                {
+                    originX = minX;
+                    originY = minY;
+                    endPt = new PointD(Math.Max(pt.X, ep.X), Math.Max(pt.Y, ep.Y));
+                    rawW = Math.Max(24, spanW);
+                    rawH = spanH;
+                }
+                else if (isArea && kind is HUDDrawingKind.Box or HUDDrawingKind.Highlight)
                 {
                     originX = minX;
                     originY = minY;
                     rawW = spanW;
                     rawH = spanH;
                 }
+                else if (isArea && kind is HUDDrawingKind.Circle or HUDDrawingKind.Label)
+                {
+                    originX = (pt.X + ep.X) * 0.5;
+                    originY = (pt.Y + ep.Y) * 0.5;
+                    rawW = spanW;
+                    rawH = spanH;
+                    endPt = null;
+                    hasCorners = true;
+                }
             }
 
             double clampedW = double.IsFinite(rawW) ? Math.Clamp(rawW, 12, 1200) : 48;
-            double clampedH = double.IsFinite(rawH) ? Math.Clamp(rawH, 12, 900) : 48;
+            double clampedH = double.IsFinite(rawH) ? Math.Clamp(rawH, isUnderline ? 0 : 12, 900) : isUnderline ? 0 : 48;
+            bool fillsItsSize = kind == HUDDrawingKind.Label && (hasCorners || a.Width is not null || a.Height is not null);
+            if (fillsItsSize && !hasCorners)
+            {
+                // One of the two is enough: the words keep their shape.
+                if (a.Width is null) clampedW = 1200;
+                if (a.Height is null) clampedH = 900;
+            }
 
             if (hasBounds)
             {
@@ -974,7 +1025,7 @@ public static class OrchestratorHelpers
             }
 
             string? safeLabel = a.Label is not null ? TrimDrawingLabel(PrivacyRedactor.RedactText(a.Label)) : null;
-            list.Add(new HUDDrawing(
+            list.Add((a, new HUDDrawing(
                 Guid.NewGuid(),
                 kind,
                 originX,
@@ -985,7 +1036,7 @@ public static class OrchestratorHelpers
                 clampedH,
                 safeLabel,
                 a.Color,
-                a.Persist ?? false));
+                a.Persist ?? false) { FillsItsSize = fillsItsSize }));
         }
         return list;
     }

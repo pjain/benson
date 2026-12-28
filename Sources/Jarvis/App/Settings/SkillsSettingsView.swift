@@ -46,7 +46,7 @@ struct SkillsSettingsView: View {
         if isOn {
             Section {
                 if skills.isEmpty {
-                    SettingLabel(title: "No skills yet", detail: "Make one here, or by talking to Benson.")
+                    SettingLabel(title: "No skills yet", detail: "Make one here, or by talking to \(AssistantName.current).")
                 }
                 ForEach(skills) { skill in
                     SkillSettingsRow(
@@ -79,7 +79,7 @@ struct SkillsSettingsView: View {
         guard isOn else {
             return skills.isEmpty ? "Off. No task is kept or saved." : "Off. Your saved skills are kept, but none of them runs."
         }
-        return "A few steps under one name. Say the name and Benson does them all."
+        return "A few steps under one name. Say the name and \(AssistantName.current) does them all."
     }
 
     private func reload() { skills = store.allSkills() }

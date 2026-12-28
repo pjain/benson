@@ -25,6 +25,9 @@ public static class AtspiRoles
     /// <summary>What Benson calls a button that opens choices. AT-SPI has only "toggle button" for it.</summary>
     public const string MenuButton = "menu button";
 
+    /// <summary>What Benson calls a field for a date or a time that has a box for each part. See <see cref="AtspiDates"/>.</summary>
+    public const string DateField = "date field";
+
     // The roles by their number (GetRole), which never changes.
     private static readonly string[] Names = (
         "invalid|accelerator label|alert|animation|arrow|calendar|canvas|check box|check menu item|color chooser|column header|combo box|date editor|" +
@@ -69,6 +72,8 @@ public static class AtspiRoles
                 return new("Edit", AtspiRoleKind.Interactive, true, true);
             case "spin button":
                 return new("Spinner", AtspiRoleKind.Interactive, true, true);
+            case DateField:
+                return new(Benson.Core.Accessibility.DateField.Role, AtspiRoleKind.Interactive, true, true);
             case "combo box" or "autocomplete":
                 return new("ComboBox", AtspiRoleKind.Interactive, false, true);
             case "page tab":

@@ -164,6 +164,68 @@ public class DoneGateTests
         Assert.That(GateThatSaw(now).StillOpen(seen, now, arrivedOnly: false), Is.Null, "the model has seen it before");
     }
 
+    // ---------------- what a step closes ----------------
+
+    [Test]
+    public void ThePageBehindAClosedTabAsksNothing()
+    {
+        var seen = Screen(Text("Inbox", 10, 60), Button("Reply", 10, 100));
+        var behind = Screen(Text("Why open source?", 10, 60), Button("Open menu", 300, 60));
+        Assert.That(GateThatSaw(seen).StillOpen(seen, behind, arrivedOnly: true), Is.Null);
+        Assert.That(GateThatSaw(seen).StillOpen(seen, behind, arrivedOnly: false), Does.Contain("Why open source? [Open menu]"), "a step that did not close anything has brought it");
+        var asks = behind with { Dialogs = [new OpenDialog("Leave the page?", new RectD(0, 40, 400, 80))] };
+        Assert.That(GateThatSaw(seen).StillOpen(seen, asks, arrivedOnly: true), Does.Contain("Leave the page?"), "a dialog always counts");
+    }
+
+    [Test]
+    public void OnlyAnotherWindowOrTabWasBehind()
+    {
+        AccessibilitySnapshot Window(string title, int app = 7) => Screen() with { WindowTitle = title, Pid = app };
+        foreach (var step in new ActionStep[] { new() { Op = "close_app", Target = "Mail" }, new() { Op = "hotkey", Keys = ["ctrl", "w"] } })
+        {
+            Assert.That(JarvisOrchestrator.ShowsWhatWasBehind(step, Window("Inbox"), Window("Benson")), Is.True);
+            Assert.That(JarvisOrchestrator.ShowsWhatWasBehind(step, Window("Inbox"), Window("Inbox", 8)), Is.True);
+            Assert.That(JarvisOrchestrator.ShowsWhatWasBehind(step, Window("Draft"), Window("Draft")), Is.False, "it may ask whether to save the draft");
+        }
+        Assert.That(JarvisOrchestrator.ShowsWhatWasBehind(new ActionStep { Op = "press", Target = "Next" }, Window("Inbox"), Window("Benson")), Is.False);
+        Assert.That(JarvisOrchestrator.ShowsWhatWasBehind(null, Window("Inbox"), Window("Benson")), Is.False);
+    }
+
+    [TestCase(true, "ctrl", "w")]
+    [TestCase(true, "ctrl", "shift", "w")]
+    [TestCase(true, "ctrl", "q")]
+    [TestCase(true, "ctrl+w")]
+    [TestCase(true, "alt", "f4")]
+    [TestCase(false, "w")]
+    [TestCase(false, "shift", "w")]
+    [TestCase(false, "ctrl", "c")]
+    [TestCase(false, "ctrl", "t")]
+    [TestCase(false, "f4")]
+    public void WhichKeysCloseSomething(bool closes, params string[] keys) =>
+        Assert.That(JarvisOrchestrator.Closes(new ActionStep { Op = "hotkey", Keys = [.. keys] }), Is.EqualTo(closes));
+
+    [Test]
+    public void WhichStepsCloseSomething()
+    {
+        Assert.That(JarvisOrchestrator.Closes(new ActionStep { Op = "close_app", Target = "Notes" }), Is.True);
+        Assert.That(JarvisOrchestrator.Closes(new ActionStep { Op = "open_app", Target = "Notes" }), Is.False);
+    }
+
+    // ---------------- Benson's own windows ----------------
+
+    [Test]
+    public void WhatIsToldAboutClosingItsOwnWindows()
+    {
+        Assert.That(OwnWindows.Told(1, []), Is.EqualTo(("closed your own window", true)));
+        Assert.That(OwnWindows.Told(0, []).Ok, Is.False, "the user hears that there was nothing to close");
+        var stuck = OwnWindows.Told(1, ["Benson Settings"]);
+        Assert.That(stuck.Ok, Is.False);
+        Assert.That(stuck.Text, Does.Contain("Benson Settings"));
+        // Closing them is all it may do there.
+        Assert.That(SafetyGate.EvaluateRisk(new ActionStep { Op = "close_app", Target = "Benson" }, "Notes", outbound: new SafetyOutboundContext(UserCommand: "close your settings")), Is.Null);
+        Assert.That(SafetyGate.EvaluateRisk(new ActionStep { Op = "press", Target = "Delete" }, "Benson")?.HardBlocked, Is.True);
+    }
+
     [Test]
     public void AnOrdinaryResultIsDone()
     {

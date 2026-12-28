@@ -194,7 +194,10 @@ final class InkDrawingTests: XCTestCase {
         let items = marks(), page = page(items)
         let box = bounds(try part(page, items[1], "box"))
         XCTAssertEqual(box.midX, 710, accuracy: 5); XCTAssertEqual(box.midY, 300, accuracy: 5)
-        XCTAssertEqual(box.width, 220, accuracy: 12); XCTAssertEqual(box.height, 80, accuracy: 12)
+        // As far as the pen may go past an edge: a corner slips by 2.2, the side bows by 2.6 (or, where the line runs past its
+        // start, climbs by 3.6), the hand drifts by 0.95, and half the line is 2.25 wide at its thickest.
+        let past = 2.2 + 0.95 + 2.25
+        XCTAssertEqual(box.width, 220, accuracy: 2 * (past + 2.6)); XCTAssertEqual(box.height, 80, accuracy: 2 * past + 2.6 + 3.6)
         let circle = bounds(try part(page, items[0], "circle"))
         XCTAssertTrue(circle.contains(CGRect(x: 275, y: 275, width: 50, height: 50)))
         XCTAssertEqual(circle.midX, 300, accuracy: 8)

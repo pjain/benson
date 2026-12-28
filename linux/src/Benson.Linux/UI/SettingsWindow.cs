@@ -40,32 +40,69 @@ internal sealed record SettingsHost(
     Action RestartToUpdate,
     Func<Task<string>> InstallGnomeShortcuts,
     Func<string> RefusedShortcuts,
+    bool DesktopHoldsShortcuts,
     Action PreviewVoice,
     Action Quit,
     Func<string?>? PrivacyMaskingWarning = null,
-    Action? OpenPersonaFile = null);
+    Action? OpenPersonaFile = null,
+    IInputInjector? Input = null,
+    Func<Uri, Task<bool>>? OpenBrowser = null,
+    Func<Task<OpenRouterCatalog.Catalog>>? LoadModels = null,
+    Action? OpenMemoryFile = null,
+    VoiceShortcutStore? VoiceShortcuts = null,
+    Action? OpenShortcutsFile = null,
+    Action<string>? OpenFile = null,
+    bool SeesInput = true,
+    LocalScheduler? Scheduler = null,
+    Action<ScheduledItem>? RunScheduled = null,
+    Action<AboutBenson.Link>? OpenLink = null,
+    UpdateNews? News = null);
 
 /// <summary>
-/// Benson's settings, grouped like the Windows app: Setup, Voice, Shortcuts, Privacy &amp; Safety, About. Only the
+/// Benson's settings, grouped like the Windows app: Setup, Voice, Shortcuts, Schedule, Privacy &amp; Safety, About. Only the
 /// choices people need are settings; speech recognition, Privacy Shield and the rest just work (see AppState's
 /// automatic behaviour). The few rarely needed switches sit in the collapsed Advanced section of Setup.
 /// </summary>
 internal sealed class SettingsWindow : Window
 {
+    internal static string Version { get; } = typeof(SettingsWindow).Assembly.GetName().Version?.ToString(3) ?? BensonInfo.Version;
+
     private readonly SettingsHost _host;
     private readonly AppState _state;
     private readonly TabControl _tabs = new();
+    private readonly OpenRouterSignIn _signIn;
+    /// <summary>Brings the sign-in buttons on the page up to date.</summary>
+    private Action? _syncSignIn;
+    /// <summary>They picked a provider here, so a first setup no longer starts on OpenRouter.</summary>
+    private bool _providerPicked;
+    /// <summary>"Run setup again" was pressed: the Setup page shows what a first setup shows, until it is finished or closed.</summary>
+    private bool _runsSetupAgain;
     private TextBlock? _keyStatus;
     /// <summary>What the person chose for "Launch at login" here, so a rebuilt page keeps it.</summary>
     private bool? _launchAtLoginChoice;
-    private TextBlock? _voicePackStatus;
-    private Button? _voicePackDownload;
+    /// <summary>The same for the switch about updates in a first setup, which starts on.</summary>
+    private bool _updatesChoice = true;
+    // These are on the Voice page, and on the Setup page too until setup is done.
+    private readonly List<ComboBox> _wakePhrases = [];
+    private readonly List<TextBlock> _voicePackLines = [];
+    private readonly List<Button> _voicePackDownloads = [];
+    private readonly List<TextBlock> _micLines = [];
     private Button? _voicePackRemove;
-    private TextBlock? _micStatus;
     private TextBlock? _shortcutStatus;
+    private readonly ShortcutRecorder _recorder;
+    private readonly Dictionary<ShortcutUse, ShortcutControls> _shortcutRows = new();
+    /// <summary>The key that was pressed for a shortcut, until it is let go.</summary>
+    private Avalonia.Input.Key? _chosenKey;
+    private TextBlock? _sessionCost;
+    private TextBlock? _monthCost;
+    private ContentControl? _updateAvailable;
     private TextBlock? _updateLine;
     private ProgressBar? _updateProgress;
     private Button? _restartToUpdate;
+    private SelectableTextBlock? _logText;
+    private ScrollViewer? _logScroll;
+    private Button? _clearLog;
+    private int _logIsWaiting;
     private readonly List<(Control Host, TextBlock Line)> _maskingLines = [];
     private bool _disposed;
 
@@ -73,7 +110,10 @@ internal sealed class SettingsWindow : Window
     {
         _host = host;
         _state = host.State;
-        Title = "Benson Settings";
+        _signIn = new OpenRouterSignIn(_state, host.Secrets, host.OpenBrowser ?? (_ => Task.FromResult(false)));
+        _signIn.Changed += () => Dispatcher.UIThread.Post(() => _syncSignIn?.Invoke());
+        _recorder = new ShortcutRecorder(_state, action => Dispatcher.UIThread.Post(action)) { Input = host.Input };
+        _recorder.Changed += SyncShortcuts;
         Width = 640;
         Height = 720;
         MinWidth = 520;
@@ -86,24 +126,42 @@ internal sealed class SettingsWindow : Window
             e.Cancel = true;
             Hide();
         };
-        _state.PropertyChanged += OnUpdateStateChanged;
+        AddHandler(KeyDownEvent, OnShortcutKeyDown, Avalonia.Interactivity.RoutingStrategies.Tunnel);
+        AddHandler(KeyUpEvent, OnShortcutKeyUp, Avalonia.Interactivity.RoutingStrategies.Tunnel);
+        Deactivated += (_, _) => _recorder.Stop();
+        PropertyChanged += (_, e) =>
+        {
+            if (e.Property != IsVisibleProperty || IsVisible) return;
+            _recorder.Stop();
+            _runsSetupAgain = false;
+        };
+        _state.PropertyChanged += OnStateChanged;
+        _state.LogChanged += OnLogChanged;
         Rebuild();
     }
 
-    private void OnUpdateStateChanged(object? sender, PropertyChangedEventArgs e)
+    private void OnStateChanged(object? sender, PropertyChangedEventArgs e)
     {
         if (e.PropertyName is nameof(AppState.UpdateStatus) or nameof(AppState.AvailableUpdateTag) or nameof(AppState.UpdatesAutomatically))
             Dispatcher.UIThread.Post(RefreshUpdateLine);
+        else if (e.PropertyName is nameof(AppState.UsageStats) or nameof(AppState.MonthlyUsageStats))
+            Dispatcher.UIThread.Post(ShowSpending);
     }
 
     public void Rebuild()
     {
+        Title = $"{AssistantName.Current} Settings";
         int selected = Math.Max(0, _tabs.SelectedIndex);
         _maskingLines.Clear();
+        _wakePhrases.Clear();
+        _voicePackLines.Clear();
+        _voicePackDownloads.Clear();
+        _micLines.Clear();
         _tabs.Items.Clear();
         _tabs.Items.Add(Tab("Setup", BuildSetup()));
         _tabs.Items.Add(Tab("Voice", BuildVoice()));
         _tabs.Items.Add(Tab("Shortcuts", BuildShortcuts()));
+        _tabs.Items.Add(Tab("Schedule", new SchedulePage(_host.Scheduler ?? LocalScheduler.Shared, item => _host.RunScheduled?.Invoke(item))));
         _tabs.Items.Add(Tab("Privacy & Safety", BuildPrivacy()));
         _tabs.Items.Add(Tab("About", BuildAbout()));
         _tabs.SelectedIndex = Math.Min(selected, _tabs.Items.Count - 1);
@@ -145,24 +203,28 @@ internal sealed class SettingsWindow : Window
         if (!_state.HasUsablePrimaryProvider)
         {
             stack.Children.Add(UiKit.Section("Welcome to Benson",
-                UiKit.Text("Add a model provider key below. Benson uses your own key, so you pay the provider directly and nothing to Benson. Claude Haiku 5.5 from Anthropic is recommended.", 12, UiKit.Muted, wrap: true),
+                UiKit.Text("Add a model provider key below. Benson uses your own key, so you pay the provider directly and nothing to Benson. Recommended: OpenRouter with DeepSeek V4.1 Flash.", 12, UiKit.Muted, wrap: true),
                 UiKit.Text(_host.PlatformSummary(), 12, UiKit.Accent, wrap: true)));
         }
 
+        var shown = ShownProvider;
         var providers = new (LLMProviderChoice, string)[]
         {
-            (LLMProviderChoice.Anthropic, "Anthropic (recommended)"),
-            (LLMProviderChoice.OpenAI, "OpenAI"),
             (LLMProviderChoice.OpenRouter, "OpenRouter"),
+            (LLMProviderChoice.Anthropic, "Anthropic"),
+            (LLMProviderChoice.OpenAI, "OpenAI"),
             (LLMProviderChoice.Custom, "Custom / local (advanced)")
         };
-        var providerCombo = UiKit.Combo(providers, _state.ProviderChoice == LLMProviderChoice.Auto ? LLMProviderChoice.Anthropic : _state.ProviderChoice, v =>
+        var providerCombo = UiKit.Combo(providers, shown, v =>
         {
+            _signIn.Cancel();
+            _providerPicked = true;
             _state.ProviderChoice = v;
             Dispatcher.UIThread.Post(Rebuild);
         });
+        providerCombo.Name = "ProviderCombo";
 
-        var account = _state.ProviderChoice switch
+        var account = shown switch
         {
             LLMProviderChoice.OpenAI => SecretAccount.OpenAI,
             LLMProviderChoice.OpenRouter => SecretAccount.OpenRouter,
@@ -173,31 +235,49 @@ internal sealed class SettingsWindow : Window
         _keyStatus = UiKit.Text(_host.Secrets.Exists(account) ? "A key is saved in your keyring." : "No key saved yet.", 11.5, UiKit.Muted, wrap: true);
         var keyRow = KeyRow(account, keyBox, _keyStatus);
 
-        var providerSection = UiKit.Section("Model provider",
-            UiKit.Row("Provider", providerCombo),
-            keyRow,
-            _keyStatus);
+        var providerSection = UiKit.Section("Model provider", UiKit.Row("Provider", providerCombo));
         var providerRows = (StackPanel)providerSection.Child!;
-        switch (_state.ProviderChoice)
+        _syncSignIn = null;
+        if (shown == LLMProviderChoice.OpenRouter && !_state.HasOpenRouterKey)
+        {
+            providerRows.Children.Add(BuildSignIn(keyBox));
+            providerRows.Children.Add(UiKit.Text("Or paste a key", 12.5));
+        }
+        providerRows.Children.Add(keyRow);
+        providerRows.Children.Add(_keyStatus);
+        switch (shown)
         {
             case LLMProviderChoice.OpenRouter:
-                providerRows.Children.Add(UiKit.Row("Model", TextField(_state.OpenRouterModelId, v => _state.OpenRouterModelId = v),
-                    "The OpenRouter model ID, for example anthropic/claude-haiku-5.5."));
+                var modelId = TextField(_state.OpenRouterModelId, v => _state.OpenRouterModelId = v);
+                providerRows.Children.Add(UiKit.Row("Model", modelId, $"The OpenRouter model ID, for example {OpenRouterCatalog.DefaultModel}."));
                 providerRows.Children.Add(UiKit.Row("Quick pick", QuickPicks(), OpenRouterCatalog.QuickPickNote));
+                // Not in a first setup, which asks for no more than it needs.
+                if (_host.LoadModels is { } load && !IsSetup)
+                {
+                    providerRows.Children.Add(new OpenRouterModelList(_state.OpenRouterModelId, load, id =>
+                    {
+                        _state.OpenRouterModelId = id;
+                        modelId.Text = id;
+                    }));
+                }
                 break;
             case LLMProviderChoice.Custom:
-                providerRows.Children.Add(UiKit.Row("Model", TextField(_state.CustomModelId, v => _state.CustomModelId = v), "The model ID your endpoint expects."));
-                providerRows.Children.Add(UiKit.Row("Base URL", TextField(_state.CustomBaseUrl, v => _state.CustomBaseUrl = v),
-                    "An OpenAI-compatible endpoint, for example http://localhost:11434/v1 for Ollama."));
+                foreach (var row in EndpointRows()) providerRows.Children.Add(row);
                 break;
             default:
-                // Anthropic and OpenAI use the model Benson is tuned for.
-                providerRows.Children.Add(UiKit.Row("Model", UiKit.Text(TunedModelName(_state.ProviderChoice), 12, UiKit.Muted), "The model Benson is tuned for."));
+                providerRows.Children.Add(UiKit.Row("Model", UiKit.Text(TunedModelName(shown), 12, UiKit.Muted), shown == LLMProviderChoice.OpenAI ? $"The OpenAI model {AssistantName.Current} uses." : $"The Claude model {AssistantName.Current} uses."));
+                if (IsSetup) break;
+                providerRows.Children.Add(shown == LLMProviderChoice.OpenAI
+                    ? UiKit.Row("GPT-6.1 Terra for screenshots", UiKit.Toggle(_state.UseOpenAITerraForVision, v => _state.UseOpenAITerraForVision = v),
+                        "Stronger vision on steps with a screenshot, at about 10 times the token price of GPT-6 Luna.")
+                    : UiKit.Row("Server-side web search", UiKit.Toggle(_state.EnableAnthropicWebSearch, v => _state.EnableAnthropicWebSearch = v),
+                        $"Experimental. Search results arrive in the same reply for $10 per 1,000 searches on top of tokens. {AssistantName.Current}'s own search works without it."));
                 break;
         }
         stack.Children.Add(providerSection);
         // Not in a first setup, which asks for no more than it needs.
-        if (_state.HasCompletedOnboarding) stack.Children.Add(BuildHelperModel());
+        if (!IsSetup) stack.Children.Add(BuildHelperModel());
+        else stack.Children.Add(BuildVoiceSetup());
         stack.Children.Add(MaskingLine(inSection: true));
 
         var effort = UiKit.Combo(CoreEnumExtensions.SettingLevels.Select(l => (l, l.DisplayName())), _state.ReasoningEffort.Folded(), v => _state.ReasoningEffort = v);
@@ -212,53 +292,93 @@ internal sealed class SettingsWindow : Window
         launchAtLogin.Name = "LaunchAtLogin";
         stack.Children.Add(UiKit.Section("Behaviour",
             UiKit.Row("Effort", effort, "Fast acts right away, and thinks first only when you ask for a lot at once. Balanced thinks a little before every step. Thorough thinks carefully before every step. It is best for hard tasks, but slower and costs more."),
-            UiKit.Row("Show the bar when idle", UiKit.Toggle(_state.AlwaysShowCommandBar, v => _state.AlwaysShowCommandBar = v), "The resting \"Ask Benson\" bar at the top of the screen."),
-            UiKit.Row("Bar position", UiKit.Combo(new[] { ("topLeft", "Left"), ("topCenter", "Center"), ("topRight", "Right") }, _state.StatusPillPlacement, v => _state.StatusPillPlacement = v),
-                "The bar stays where you put it here."),
-            UiKit.Row("Launch at login", launchAtLogin, "Opens Benson when you sign in, so it is always ready."),
-            UiKit.Row("Daily spending limit", UiKit.Combo(DailyLimitChoices(), _state.DailySpendLimitUsd, v => _state.DailySpendLimitUsd = v),
-                $"Benson asks before paid models cost more than this in a day. A command that passes {SpendingGuard.FormatUsd(SpendingGuard.FirstCommandCheckpointUsd)} asks first.")));
+            UiKit.Row("Show the bar when idle", UiKit.Toggle(_state.AlwaysShowCommandBar, v => _state.AlwaysShowCommandBar = v), $"The resting \"Ask {AssistantName.Current}\" bar at the top of the screen. It goes away while listening is off. Drag it to move it; right-click it to put it back."),
+            UiKit.Row("Launch at login", launchAtLogin, $"Opens {AssistantName.Current} when you sign in, so it is always ready.")));
+        stack.Children.Add(BuildSpending());
 
         var callMe = new TextBox { Name = "CallMe", Text = _state.CallMe, Watermark = "Optional", MinWidth = 160, FontSize = 12, MaxLength = Personas.LongestName };
         callMe.TextChanged += (_, _) => _state.CallMe = callMe.Text ?? string.Empty;
         var openPersona = UiKit.Button("Open persona.md", () => _host.OpenPersonaFile?.Invoke());
         openPersona.IsVisible = _state.Persona == Persona.Own;
-        stack.Children.Add(UiKit.Section("How Benson talks",
+        stack.Children.Add(UiKit.Section($"How {AssistantName.Current} talks",
             UiKit.Row("What should I call you?", callMe, "Your name, \"sir\", \"boss\", or leave it empty."),
             UiKit.Row("Personality", UiKit.Combo(Personas.All.Select(p => (p, p.DisplayName())), _state.Persona, p =>
             {
                 _state.Persona = p;
                 openPersona.IsVisible = p == Persona.Own;
-            }), "Changes only how replies are worded, never what Benson does or asks. Sent to your AI model with each request."),
+            }), $"Changes only how replies are worded, never what {AssistantName.Current} does or asks. Sent to your AI model with each request."),
             openPersona));
+        if (!IsSetup)
+        {
+            stack.Children.Add(BuildMemory());
+            stack.Children.Add(BuildThingsToTry());
+        }
 
         stack.Children.Add(BuildAdvanced());
 
-        if (!_state.HasCompletedOnboarding)
+        if (IsSetup)
         {
             if (_state.ShouldAskAboutUpdates)
             {
-                Border question = null!;
-                question = UiKit.Section(UpdateText.Question, UpdateQuestionWindow.Answers(yes =>
-                {
-                    _state.UpdateQuestionAsked = true;
-                    _state.UpdatesAutomatically = yes;
-                    question.IsVisible = false;
-                }));
+                var question = UiKit.Section(UpdateText.Question, UpdateQuestionWindow.Switch(_updatesChoice, on => _updatesChoice = on, _host.UpdatesInstallWhenIdle));
                 question.Name = "UpdateQuestion";
                 stack.Children.Add(question);
             }
             stack.Children.Add(UiKit.Button("Finish setup", () =>
             {
-                // Setup without an answer is a no, and Benson does not ask again.
+                // Finish setup applies the switch they saw, and Benson does not ask again. Whoever moved it elsewhere in
+                // Settings meanwhile has already chosen.
+                if (_state.ShouldAskAboutUpdates) _state.UpdatesAutomatically = _updatesChoice;
                 if (_state.CanUpdateItself) _state.UpdateQuestionAsked = true;
                 if (launchAtLogin.IsChecked == true && !_host.LaunchAtLogin()) _host.SetLaunchAtLogin(true);
                 _state.HasCompletedOnboarding = true;
+                _runsSetupAgain = false;
                 Hide();
                 _host.OpenCommandBar();
             }, primary: true));
         }
         return stack;
+    }
+
+    private bool IsSetup => _runsSetupAgain || !_state.HasCompletedOnboarding;
+
+    /// <summary>A first setup without a key starts on OpenRouter, because signing in is the shortest way.</summary>
+    private LLMProviderChoice ShownProvider =>
+        !_state.HasCompletedOnboarding && !_providerPicked ? OpenRouterSignIn.FirstShown(_state)
+        : _state.ProviderChoice == LLMProviderChoice.Auto ? LLMProviderChoice.Anthropic
+        : _state.ProviderChoice;
+
+    /// <summary>The main way to connect OpenRouter: one approval in the browser instead of copying a key.</summary>
+    private StackPanel BuildSignIn(TextBox keyBox)
+    {
+        var note = UiKit.Text(string.Empty, 11.5, UiKit.Muted, wrap: true);
+        var start = UiKit.Button(OpenRouterSignIn.Title, () => _ = SignInAsync(keyBox), primary: true);
+        var cancel = UiKit.Button("Cancel", _signIn.Cancel);
+        _syncSignIn = () =>
+        {
+            start.Content = _signIn.IsWaiting ? OpenRouterSignIn.Waiting : OpenRouterSignIn.Title;
+            start.IsEnabled = !_signIn.IsWaiting;
+            cancel.IsVisible = _signIn.IsWaiting;
+            note.Text = _signIn.Note;
+            note.Foreground = _signIn.Problem is null ? UiKit.Muted : UiKit.Amber;
+        };
+        _syncSignIn();
+        return new StackPanel
+        {
+            Name = "OpenRouterSignIn",
+            Spacing = 5,
+            Children = { new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6, Children = { start, cancel } }, note }
+        };
+    }
+
+    private async Task SignInAsync(TextBox keyBox)
+    {
+        keyBox.Text = string.Empty;
+        if (!await _signIn.StartAsync() || _disposed) return;
+        Rebuild();
+        if (_keyStatus is not null) _keyStatus.Text = OpenRouterSignIn.Done;
+        // Benson comes back in front of the browser.
+        if (IsVisible) Activate();
     }
 
     /// <summary>The key of the helper model in use, under a switch between the two.</summary>
@@ -301,6 +421,86 @@ internal sealed class SettingsWindow : Window
     /// The one Advanced section: the stop shortcut, terminal commands and the browser bridge. Collapsed, and its open
     /// state is not saved.
     /// </summary>
+    private Border BuildThingsToTry()
+    {
+        var rows = new StackPanel { Spacing = 8, Margin = new Thickness(0, 8, 0, 0) };
+        foreach (var example in ThingsToTry.Examples)
+            rows.Children.Add(UiKit.Row($"\u201C{example.Phrase}\u201D", new Panel(), example.Note));
+        rows.Children.Add(UiKit.Text(ThingsToTry.HowToStop(_host.SeesInput), 11.5, UiKit.Muted, wrap: true));
+        return Folded("ThingsToTry", ThingsToTry.Title, rows);
+    }
+
+    /// <summary>What Benson has cost, and the most it may cost in a day.</summary>
+    private Border BuildSpending()
+    {
+        var limit = UiKit.Row("Daily spending limit", UiKit.Combo(DailyLimitChoices(), _state.DailySpendLimitUsd, v => _state.DailySpendLimitUsd = v),
+            $"{AssistantName.Current} asks before paid models cost more than this in a day. Today so far: {SpendingGuard.FormatUsd(_state.TodaySpendUsd)}. A command that passes {SpendingGuard.FormatUsd(SpendingGuard.FirstCommandCheckpointUsd)} asks first.");
+        (_sessionCost, _monthCost) = (null, null);
+        // Before the first command there is nothing to show.
+        if (IsSetup) return UiKit.Section("Spending", limit);
+        _sessionCost = UiKit.Text(string.Empty, 12, UiKit.Muted);
+        _monthCost = UiKit.Text(string.Empty, 12, UiKit.Muted);
+        ShowSpending();
+        return UiKit.Section("Spending",
+            UiKit.Row("This session", _sessionCost, "Since the current session began."),
+            UiKit.Row("Last 30 days", _monthCost, "Estimated from token counts. Models on this computer are free."),
+            limit);
+    }
+
+    private void ShowSpending()
+    {
+        if (_sessionCost is { } session) session.Text = _state.UsageStats.FormattedCost;
+        if (_monthCost is { } month) month.Text = _state.MonthlyUsageStats.FormattedCost;
+    }
+
+    private Border BuildMemory()
+    {
+        var detail = UiKit.Text(JarvisMemoryStore.Detail(_state.UsesMemory), 11, UiKit.Muted, wrap: true);
+        var shortcuts = UiKit.Text(VoiceShortcutStore.Detail, 11, UiKit.Muted, wrap: true);
+        var clearShortcuts = UiKit.Button("Clear", () =>
+        {
+            _host.VoiceShortcuts?.Clear();
+            Flash(shortcuts, VoiceShortcutStore.Cleared, () => VoiceShortcutStore.Detail);
+        }, destructive: true);
+        clearShortcuts.Name = "ClearVoiceShortcuts";
+        return UiKit.Section("Memory and voice shortcuts",
+            UiKit.Row("Personal memory", UiKit.Toggle(_state.UsesMemory, on =>
+            {
+                _state.UsesMemory = on;
+                detail.Text = JarvisMemoryStore.Detail(on);
+            })),
+            detail,
+            new StackPanel
+            {
+                Orientation = Orientation.Horizontal,
+                Spacing = 6,
+                Children =
+                {
+                    UiKit.Button("Open memory.md", () => _host.OpenMemoryFile?.Invoke()),
+                    UiKit.Button("Clear", () =>
+                    {
+                        _host.Memory.Clear();
+                        Flash(detail, JarvisMemoryStore.Cleared, () => JarvisMemoryStore.Detail(_state.UsesMemory));
+                    }, destructive: true)
+                }
+            },
+            UiKit.Text(VoiceShortcutStore.Title, 12.5),
+            shortcuts,
+            new StackPanel
+            {
+                Orientation = Orientation.Horizontal,
+                Spacing = 6,
+                Children = { UiKit.Button("Open shortcuts.md", () => _host.OpenShortcutsFile?.Invoke()), clearShortcuts }
+            });
+    }
+
+    /// <summary>Says for a moment what was done, and then what the line always says.</summary>
+    private static void Flash(TextBlock line, string done, Func<string> after)
+    {
+        line.Text = done;
+        DispatcherTimer.RunOnce(() => line.Text = after(), TimeSpan.FromSeconds(2));
+    }
+
     private Control BuildAdvanced()
     {
         var body = new StackPanel
@@ -309,30 +509,42 @@ internal sealed class SettingsWindow : Window
             Margin = new Thickness(0, 8, 0, 0),
             Children =
             {
-                UiKit.Row("Stop shortcut", UiKit.Combo(Enum.GetValues<AbortHotkey>().Select(h => (h, h.DisplayName())), _state.AbortHotkey, v => _state.AbortHotkey = v),
-                    "Esc twice always works on X11."),
+                ShortcutRow(ShortcutUse.Stop, "Stop shortcut", $"Halts whatever {AssistantName.Current} is doing. Esc twice always works on X11."),
                 UiKit.Row("Terminal and script commands", UiKit.Toggle(_state.AllowShellCommands, v => _state.AllowShellCommands = v),
-                    "Lets Benson run short bash commands in a clean environment; risky ones always ask. Its own app and tab shortcuts always work."),
+                    $"Lets {AssistantName.Current} run short bash commands in a clean environment; risky ones always ask. Its own app and tab shortcuts always work."),
+                UiKit.Row("Background mode", UiKit.Toggle(_state.BackgroundModeEnabled, v => _state.BackgroundModeEnabled = v),
+                    "Prefers background accessibility actions and scripts, and puts your pointer back after a click."),
                 UiKit.Row("Use the browser's debugging port", UiKit.Toggle(_state.EnableBrowserCdp, v => _state.EnableBrowserCdp = v),
-                    "Faster tab switching and page reading in Chrome or Chromium started with --remote-debugging-port. Benson finds the port itself. Local only.")
+                    $"Faster tab switching and page reading in Chrome or Chromium started with --remote-debugging-port. {AssistantName.Current} finds the port itself. Local only.")
             }
         };
-        return new Border
+        if (!IsSetup)
         {
-            Background = UiKit.CardBg,
-            CornerRadius = new CornerRadius(10),
-            Padding = new Thickness(14, 10),
-            Margin = new Thickness(0, 0, 0, 10),
-            Child = new Expander
+            body.Children.Add(UiKit.Row("Run setup again", UiKit.Button("Open setup\u2026", () =>
             {
-                Name = "AdvancedSection",
-                Header = UiKit.Text("Advanced", 13.5, UiKit.White, FontWeight.SemiBold),
-                IsExpanded = false,
-                HorizontalAlignment = HorizontalAlignment.Stretch,
-                Content = body
-            }
-        };
+                _runsSetupAgain = true;
+                ShowTab(0);
+            }), "Shows the first-run page: model, microphone and voice pack."));
+        }
+        return Folded("AdvancedSection", "Advanced", body);
     }
+
+    /// <summary>A section that starts closed.</summary>
+    private static Border Folded(string name, string title, Control body) => new()
+    {
+        Background = UiKit.CardBg,
+        CornerRadius = new CornerRadius(10),
+        Padding = new Thickness(14, 10),
+        Margin = new Thickness(0, 0, 0, 10),
+        Child = new Expander
+        {
+            Name = name,
+            Header = UiKit.Text(title, 13.5, UiKit.White, FontWeight.SemiBold),
+            IsExpanded = false,
+            HorizontalAlignment = HorizontalAlignment.Stretch,
+            Content = body
+        }
+    };
 
     /// <summary>The offered daily limits, plus a saved value that is not one of them.</summary>
     private IEnumerable<(double, string)> DailyLimitChoices()
@@ -357,13 +569,73 @@ internal sealed class SettingsWindow : Window
         return row;
     }
 
+    /// <summary>A local or custom endpoint: presets, the address, the model, which models it serves, and its click scale.</summary>
+    private IEnumerable<Control> EndpointRows()
+    {
+        var presets = new WrapPanel();
+        foreach (var preset in EndpointModels.Presets)
+        {
+            var chip = UiKit.Button(preset.Title, () =>
+            {
+                preset.Use(_state);
+                Dispatcher.UIThread.Post(Rebuild);
+            }, primary: preset.IsChosen(_state), tip: preset.Tip);
+            chip.Margin = new Thickness(0, 0, 6, 6);
+            presets.Children.Add(chip);
+        }
+        yield return UiKit.Text("Presets fill in the server and model for you.", 11.5, UiKit.Muted, wrap: true);
+        yield return presets;
+        var model = TextField(_state.CustomModelId, v => _state.CustomModelId = v);
+        var detect = UiKit.Button(EndpointModels.ButtonTitle(_state.CustomBaseUrl), () => { });
+        yield return UiKit.Row("Base URL", TextField(_state.CustomBaseUrl, v =>
+            {
+                _state.CustomBaseUrl = v;
+                detect.Content = EndpointModels.ButtonTitle(v);
+            }),
+            "An OpenAI-compatible endpoint, for example http://localhost:11434/v1 for Ollama.");
+        yield return UiKit.Row("Model", model, $"The model ID your endpoint expects. Pick a vision model, because {AssistantName.Current} sends screenshots.");
+
+        var found = new WrapPanel();
+        var note = UiKit.Text(string.Empty, 11.5, UiKit.Muted, wrap: true);
+        detect.Click += async (_, _) =>
+        {
+            detect.IsEnabled = false;
+            found.Children.Clear();
+            note.Text = "Detecting\u2026";
+            string address = _state.CustomBaseUrl;
+            // Reading the key can wait for the keyring.
+            var result = await Task.Run(() => EndpointModels.FindAsync(address, _host.Secrets));
+            if (_disposed) return;
+            result.Apply(_state);
+            model.Text = _state.CustomModelId;
+            note.Text = result.Note;
+            detect.IsEnabled = true;
+            foreach (string id in result.Models)
+            {
+                var chip = UiKit.Button(id, () =>
+                {
+                    note.Text = result.Choose(_state, id);
+                    model.Text = id;
+                }, tip: EndpointModels.PickAVisionModel);
+                chip.Margin = new Thickness(0, 0, 6, 6);
+                found.Children.Add(chip);
+            }
+        };
+        yield return UiKit.Row("Detect models", detect, "Lists the models served at the Base URL. With none set, it looks for Ollama on this computer.");
+        yield return note;
+        yield return found;
+
+        var scales = Enum.GetValues<ModelCoordinateSpace>().Select(s => (s, s.ShortLabel()));
+        yield return UiKit.Row("Click coordinates", UiKit.Combo(scales, _state.CustomCoordinateSpace, s => _state.CustomCoordinateSpace = s), EndpointModels.CoordinatesNote);
+    }
+
     private static TextBox TextField(string value, Action<string> onCommit)
     {
         var box = new TextBox { Text = value, MinWidth = 260, FontSize = 12 };
         box.LostFocus += (_, _) =>
         {
             string v = (box.Text ?? string.Empty).Trim();
-            if (v.Length > 0 && v != value) onCommit(v);
+            if (v.Length > 0) onCommit(v);
         };
         return box;
     }
@@ -381,6 +653,8 @@ internal sealed class SettingsWindow : Window
             return;
         }
         _state.RefreshSecretStatus();
+        // A first setup shows OpenRouter before it is the provider in use.
+        if (account == SecretAccount.OpenRouter) _state.ProviderChoice = LLMProviderChoice.OpenRouter;
         if (account is SecretAccount.GeminiDecision or SecretAccount.Jev)
         {
             status.Text = "Key saved.";
@@ -407,39 +681,111 @@ internal sealed class SettingsWindow : Window
 
     // ---------------- Voice ----------------
 
+    /// <summary>What a first setup needs before you can talk to Benson.</summary>
+    private Border BuildVoiceSetup()
+    {
+        var section = UiKit.Section("Voice",
+            UiKit.Row("Wake phrase", WakePhrase(), "\"Hey Benson\" is harder to trigger by accident."),
+            UiKit.Row("Microphone", UiKit.Button("Retry microphone", _host.RetryMicrophone)),
+            MicLine(),
+            VoicePackLineText(),
+            VoicePackDownload());
+        section.Name = "VoiceSetup";
+        SyncVoicePackButtons();
+        return section;
+    }
+
+    /// <param name="ownName">The row for a name of one's own. Without it there is only a choice between the usual ones, and the own name where one is set.</param>
+    private ComboBox WakePhrase(Control? ownName = null)
+    {
+        var usual = WakePhraseChoice.DefaultPresets.Select(p => (WakePhraseChoice.FromPreset(p), WakePhraseChoice.DisplayNameForPreset(p)));
+        var current = WakePhraseChoice.From(_state.WakeWord);
+        bool offersOwn = ownName is not null || current.IsCustom;
+        ComboBox? combo = null;
+        combo = UiKit.Combo(offersOwn ? usual.Append((WakePhraseChoice.CustomChoice, "Custom\u2026")) : usual, current, choice =>
+        {
+            // The phrase stays until another name is typed, so there is always one that Benson listens for.
+            if (choice.Preset is { } phrase) _state.WakeWord = phrase;
+            if (ownName is not null) ownName.IsVisible = choice.IsCustom;
+            foreach (var other in _wakePhrases)
+                if (combo!.SelectedIndex < other.ItemCount) other.SelectedIndex = combo.SelectedIndex;
+        });
+        combo.Name = "WakePhrase";
+        if (ownName is not null) ownName.IsVisible = current.IsCustom;
+        _wakePhrases.Add(combo);
+        return combo;
+    }
+
+    private Control OwnWakePhrase()
+    {
+        var box = TextField(WakePhraseChoice.From(_state.WakeWord).IsCustom ? _state.WakeWord : string.Empty, name => _state.WakeWord = name);
+        box.Name = "OwnWakePhrase";
+        box.Watermark = "for example: Athena";
+        Avalonia.Automation.AutomationProperties.SetName(box, "Custom wake name");
+        return UiKit.Row("Custom name", box, "Pick a name of two or more syllables that you do not say often.");
+    }
+
+    private TextBlock MicLine()
+    {
+        var line = UiKit.Text(string.Empty, 11.5, wrap: true);
+        ShowMicStatus(line);
+        _micLines.Add(line);
+        return line;
+    }
+
+    private void ShowMicStatus(TextBlock line)
+    {
+        string? failure = _host.MicFailure();
+        line.Text = failure ?? "Microphone ready.";
+        line.Foreground = failure is null ? UiKit.Muted : UiKit.ErrorText;
+    }
+
+    private TextBlock VoicePackLineText()
+    {
+        var line = UiKit.Text(VoicePackLine(), 11.5, UiKit.Muted, wrap: true);
+        _voicePackLines.Add(line);
+        return line;
+    }
+
+    private Button VoicePackDownload()
+    {
+        var button = UiKit.Button("Download voice pack", _host.DownloadParakeet, primary: true);
+        _voicePackDownloads.Add(button);
+        return button;
+    }
+
     private Control BuildVoice()
     {
         var stack = new StackPanel();
-        var wake = UiKit.Combo(new[] { ("benson", "Benson"), ("hey benson", "Hey Benson") }, _state.WakeWord.ToLowerInvariant() == "hey benson" ? "hey benson" : "benson", v => _state.WakeWord = v);
+        var ownName = OwnWakePhrase();
         stack.Children.Add(UiKit.Section("Listening",
             UiKit.Row("Listen for the wake word", UiKit.Toggle(_state.IsWakeListeningEnabled, v => _host.SetListening(v)), "Listening pauses by itself while the computer is locked or asleep."),
-            UiKit.Row("Wake phrase", wake, "\"Hey Benson\" wakes less often when people only mention the name."),
-            UiKit.Row("Keep listening for", UiKit.Combo(OpenMicWindow.Choices.Select(m => (m, OpenMicWindow.Label(m))), _state.OpenMicMinutes, m => _state.OpenMicMinutes = m), "Counted from the last time you used Benson. After that, say its name again. \"Sleep\" ends it at once."),
-            UiKit.Row("Chimes", UiKit.Toggle(_state.EnableChimes, v => _state.EnableChimes = v))));
+            UiKit.Row("Wake phrase", WakePhrase(ownName), "\"Hey Benson\" is harder to trigger by accident than the name alone."),
+            ownName,
+            UiKit.Row("Keep listening for", UiKit.Combo(OpenMicWindow.Choices.Select(m => (m, OpenMicWindow.Label(m))), _state.OpenMicMinutes, m => _state.OpenMicMinutes = m), $"Counted from the last time you used {AssistantName.Current}. After that, say its name again. \"Sleep\" ends it at once."),
+            UiKit.Row("Sound chimes", UiKit.Toggle(_state.EnableChimes, v => _state.EnableChimes = v), $"Subtle sounds when {AssistantName.Current} wakes, finishes a task or needs you to confirm. Reminders always make one.")));
 
         // Speech recognition picks itself: Earlybird hears the wake phrase and the voice pack transcribes commands.
-        _voicePackStatus = UiKit.Text(VoicePackLine(), 11.5, UiKit.Muted, wrap: true);
-        _voicePackDownload = UiKit.Button("Download voice pack", _host.DownloadParakeet, primary: true);
+        var voicePackDownload = VoicePackDownload();
         _voicePackRemove = UiKit.Button("Remove", _host.RemoveParakeet, destructive: true);
         SyncVoicePackButtons();
         stack.Children.Add(UiKit.Section("Speech recognition",
             UiKit.Text("Speech is recognized on this computer. Earlybird hears the wake phrase; the voice pack (Parakeet, in your language) writes down what you say, and Silero speech detection ignores noise.", 12, UiKit.Muted, wrap: true),
-            _voicePackStatus,
+            VoicePackLineText(),
             new StackPanel
             {
                 Orientation = Orientation.Horizontal,
                 Spacing = 6,
-                Children = { _voicePackDownload, _voicePackRemove }
+                Children = { voicePackDownload, _voicePackRemove }
             }));
 
         var devices = new List<(string, string)> { (string.Empty, "System default") };
         try { devices.AddRange(_host.Devices.GetInputDevices().Select(d => (d.Id, d.Name + (d.IsDefault ? " (default)" : string.Empty)))); } catch { }
-        _micStatus = UiKit.Text(_host.MicFailure() ?? "Microphone ready.", 11.5, _host.MicFailure() is null ? UiKit.Muted : UiKit.ErrorText, wrap: true);
         stack.Children.Add(UiKit.Section("Microphone",
             UiKit.Row("Input", UiKit.Combo(devices, _state.SelectedAudioInputDeviceId ?? string.Empty, v => _state.SelectedAudioInputDeviceId = v.Length == 0 ? null : v),
                 "The built-in mic is used instead of a Bluetooth headset's when both are there."),
             new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6, Children = { UiKit.Button("Retry microphone", _host.RetryMicrophone) } },
-            _micStatus));
+            MicLine()));
 
         var voices = CoreEnumExtensions.OfferedVoices.Select(v => (v, v.DisplayName())).ToArray();
         stack.Children.Add(UiKit.Section("Spoken replies",
@@ -454,7 +800,7 @@ internal sealed class SettingsWindow : Window
     {
         string note = _state.ParakeetStatusNote;
         if (_state.IsParakeetDownloading && !string.IsNullOrWhiteSpace(note)) return note;
-        if (!_state.IsEarlybirdAvailable) return "The Earlybird files are missing, so Benson cannot hear the wake phrase. Reinstall Benson.";
+        if (!_state.IsEarlybirdAvailable) return $"The Earlybird files are missing, so {AssistantName.Current} cannot hear the wake phrase. Reinstall Benson.";
         var choice = _state.ParakeetModelChoice;
         if (_state.IsParakeetInstalled && _state.IsSileroVadInstalled)
             return $"Ready: Earlybird + {choice.ShortName()} ({(choice == ParakeetModelChoice.EnglishV2 ? "English" : "25 languages")}).";
@@ -465,26 +811,23 @@ internal sealed class SettingsWindow : Window
     private void SyncVoicePackButtons()
     {
         bool missing = AppState.NeedsVoicePack(_state.NeedsParakeet, _state.IsParakeetInstalled, _state.IsSileroVadInstalled);
-        if (_voicePackDownload is not null)
+        foreach (var download in _voicePackDownloads)
         {
-            _voicePackDownload.IsVisible = missing;
-            _voicePackDownload.IsEnabled = !_state.IsParakeetDownloading;
+            download.IsVisible = missing;
+            download.IsEnabled = !_state.IsParakeetDownloading;
         }
         if (_voicePackRemove is not null) _voicePackRemove.IsVisible = _state.IsParakeetInstalled && !_state.IsParakeetDownloading;
     }
 
     public void RefreshVoicePack() => Dispatcher.UIThread.Post(() =>
     {
-        if (_voicePackStatus is not null) _voicePackStatus.Text = VoicePackLine();
+        foreach (var line in _voicePackLines) line.Text = VoicePackLine();
         SyncVoicePackButtons();
     });
 
     public void RefreshMicStatus() => Dispatcher.UIThread.Post(() =>
     {
-        if (_micStatus is null) return;
-        string? f = _host.MicFailure();
-        _micStatus.Text = f ?? "Microphone ready.";
-        _micStatus.Foreground = f is null ? UiKit.Muted : UiKit.ErrorText;
+        foreach (var line in _micLines) ShowMicStatus(line);
     });
 
     // ---------------- Shortcuts ----------------
@@ -493,16 +836,28 @@ internal sealed class SettingsWindow : Window
     {
         var stack = new StackPanel();
         _shortcutStatus = UiKit.Text(_host.RefusedShortcuts(), 11.5, UiKit.Amber, wrap: true);
+        var holdMode = UiKit.Row("When you hold it", UiKit.Combo(Enum.GetValues<PushToTalkMode>().Select(m => (m, m.DisplayName())), _state.PushToTalkMode, m => _state.PushToTalkMode = m),
+            "Give a command, or dictate cleaned-up text.");
+        holdMode.IsVisible = _state.PushToTalkTrigger != PushToTalkTrigger.Off;
         stack.Children.Add(UiKit.Section("Keyboard",
-            UiKit.Row("Talk to Benson", UiKit.Combo(Enum.GetValues<CommandBarHotkey>().Select(h => (h, h.DisplayName())), _state.CommandBarHotkey, v => _state.CommandBarHotkey = v),
+            ShortcutRow(ShortcutUse.OnOff, $"Turn {AssistantName.Current} on or off", "On, it listens at once and until you turn it off. Off, everything stops and the microphone is off, for its name too."),
+            ShortcutRow(ShortcutUse.Mute, "Mute the microphone", $"While {AssistantName.Current} is on. What it is doing goes on, and you can type."),
+            ShortcutRow(ShortcutUse.Talk, $"Talk to {AssistantName.Current}",
                 "Press to talk and again to stop. Press twice quickly to type instead. Alt + Space opens the window menu in GNOME and Xfce, so Ctrl + Shift + Space is the default here. The stop shortcut is under Setup > Advanced."),
-            UiKit.Row("Push to talk", UiKit.Combo(Enum.GetValues<PushToTalkTrigger>().Select(t => (t, t.DisplayName())), _state.PushToTalkTrigger, v => _state.PushToTalkTrigger = v)),
+            UiKit.Row("Push to talk", UiKit.Combo(Enum.GetValues<PushToTalkTrigger>().Select(t => (t, t.DisplayName())), _state.PushToTalkTrigger, v =>
+            {
+                _state.PushToTalkTrigger = v;
+                holdMode.IsVisible = v != PushToTalkTrigger.Off;
+            }), "Hold this key to speak without the wake phrase."),
+            holdMode,
             _shortcutStatus));
 
         var install = UiKit.Text(string.Empty, 11.5, UiKit.Muted, wrap: true);
         stack.Children.Add(UiKit.Section("Desktop shortcuts",
-            UiKit.Text("On Wayland apps cannot watch the keyboard, so the desktop runs these commands for you. GNOME can add them in one click; on other desktops add them in the keyboard settings.", 12, UiKit.Muted, wrap: true),
-            Mono("benson --talk           talk, again to stop, twice to type\nbenson --command-bar    open the command bar\nbenson --stop           stop Benson\nbenson --toggle-listening\nbenson --settings"),
+            UiKit.Text((_host.DesktopHoldsShortcuts
+                ? $"On Wayland your desktop holds the shortcuts, not {AssistantName.Current}: it asks you once for each, and may keep the keys it has. Change them in its keyboard settings then. "
+                : "") + "The desktop can also run these commands with a key. GNOME can add them in one click; on other desktops add them in the keyboard settings.", 12, UiKit.Muted, wrap: true),
+            Mono("benson --talk           talk, again to stop, twice to type\nbenson --command-bar    open the command bar\nbenson --stop           stop Benson\nbenson --on-off         turn Benson on or off\nbenson --mute           mute the microphone, or turn it on again\nbenson --toggle-listening\nbenson --settings"),
             new StackPanel
             {
                 Orientation = Orientation.Horizontal,
@@ -518,6 +873,70 @@ internal sealed class SettingsWindow : Window
             },
             install));
         return stack;
+    }
+
+    private sealed record ShortcutControls(Button Keys, Button Remove, Button Usual, TextBlock Note);
+
+    /// <summary>A shortcut the user can set: click the button, press the keys. The cross removes it, the arrow brings back the usual one.</summary>
+    private Control ShortcutRow(ShortcutUse use, string title, string detail)
+    {
+        var keys = UiKit.Button(string.Empty, () => _recorder.Toggle(use));
+        keys.MinWidth = 130;
+        keys.HorizontalContentAlignment = HorizontalAlignment.Center;
+        var remove = UiKit.Button("\u00D7", () => _recorder.Set(use, null), tip: "No key for this");
+        var usual = UiKit.Button("\u21BA", () =>
+        {
+            if (KeyCombo.Standard(use) is { } standard) _recorder.Choose(use, standard);
+        }, tip: $"Back to {KeyCombo.Standard(use)?.Name}");
+        Avalonia.Automation.AutomationProperties.SetName(remove, $"{title}: remove the shortcut");
+        Avalonia.Automation.AutomationProperties.SetName(usual, $"{title}: back to the usual shortcut");
+        var note = UiKit.Text(string.Empty, 11.5, UiKit.Muted, wrap: true);
+        _shortcutRows[use] = new ShortcutControls(keys, remove, usual, note);
+        SyncShortcut(use);
+        var controls = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 4, Children = { keys, remove, usual } };
+        return new StackPanel { Spacing = 4, Children = { UiKit.Row(title, controls, detail), note } };
+    }
+
+    private void SyncShortcuts()
+    {
+        foreach (var use in _shortcutRows.Keys) SyncShortcut(use);
+        RefreshShortcutStatus();
+    }
+
+    private void SyncShortcut(ShortcutUse use)
+    {
+        var row = _shortcutRows[use];
+        var combo = _state.KeysFor(use);
+        row.Keys.Content = _recorder.ButtonText(use);
+        row.Keys.Foreground = _recorder.Recording == use || combo is null ? UiKit.Muted : UiKit.White;
+        Avalonia.Automation.AutomationProperties.SetName(row.Keys, $"{KeyCombo.Label(use)}: {combo?.Name ?? "none"}. Press, then press the new keys");
+        row.Remove.IsVisible = combo is not null;
+        row.Usual.IsVisible = combo != KeyCombo.Standard(use);
+        var (text, isProblem) = _recorder.NoteFor(use);
+        row.Note.Text = text ?? string.Empty;
+        row.Note.Foreground = isProblem ? UiKit.Amber : UiKit.Muted;
+        row.Note.IsVisible = text is not null;
+    }
+
+    private void OnShortcutKeyDown(object? sender, Avalonia.Input.KeyEventArgs e)
+    {
+        if (_recorder.Recording is null || _recorder.HearsKeysItself)
+        {
+            // The key that was just chosen is still down. It must not press the button.
+            if (_chosenKey == e.Key) e.Handled = true;
+            return;
+        }
+        e.Handled = true;
+        if (PressedKeys.From(e.Key, e.KeyModifiers, e.KeySymbol) is not { } keys) return;
+        _chosenKey = e.Key;
+        _recorder.Pressed(keys);
+    }
+
+    private void OnShortcutKeyUp(object? sender, Avalonia.Input.KeyEventArgs e)
+    {
+        if (_chosenKey != e.Key) return;
+        _chosenKey = null;
+        e.Handled = true;
     }
 
     /// <summary>One line, shown only while Privacy Shield (always on) cannot fully mask secrets here.</summary>
@@ -573,10 +992,12 @@ internal sealed class SettingsWindow : Window
             hidden.Text = string.Join(", ", _state.ExcludedEntries());
         };
         stack.Children.Add(UiKit.Section("Privacy Shield",
-            UiKit.Text("Always on. Benson never looks at or acts in the apps and sites below, password managers and wallets, or bank and password manager sites, and it masks password fields and keys shown on screen.", 12, UiKit.Muted, wrap: true),
+            UiKit.Text($"Always on. {AssistantName.Current} never looks at or acts in the apps and sites below, password managers and wallets, or bank and password manager sites, and it masks password fields and keys shown on screen.", 12, UiKit.Muted, wrap: true),
             MaskingLine(inSection: false),
             UiKit.Text("Hidden apps and sites (comma separated)", 12),
             hidden));
+        stack.Children.Add(UiKit.Section("Conversations",
+            UiKit.Row(ConversationMemory.Title, UiKit.Toggle(_state.RemembersConversation, on => _state.RemembersConversation = on), ConversationMemory.Detail)));
         stack.Children.Add(UiKit.Section("Safety",
             UiKit.Row("Confirm risky actions", UiKit.Toggle(_state.RequireVoiceConfirmation, v => _state.RequireVoiceConfirmation = v),
                 "Ask before deleting, buying, sending or changing settings. Anything after reading web or message content always asks.")));
@@ -611,22 +1032,83 @@ internal sealed class SettingsWindow : Window
         stack.Children.Add(UiKit.Section("Diagnostics",
             UiKit.Text("Contains no keys, and what you said is reduced to word counts.", 11.5, UiKit.Muted, wrap: true),
             new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6, Children = { copyDiag, UiKit.Button("New session", _host.NewSession) } }));
+        stack.Children.Add(BuildLog());
         stack.Children.Add(UiKit.Section("Use Benson from coding agents (MCP)",
-            UiKit.Text("Add this to Claude Code, Cursor or Codex to give them Benson's privacy-shielded eyes and hands:", 12, UiKit.Muted, wrap: true),
+            UiKit.Text("Add this to Claude Code, Codex or Grok Build to give them Benson's privacy-shielded eyes and hands:", 12, UiKit.Muted, wrap: true),
             Mono(mcp),
             new StackPanel { Orientation = Orientation.Horizontal, Children = { UiKit.Button("Copy config", () => _host.CopyToClipboard(mcp)) } }));
-        string version = typeof(SettingsWindow).Assembly.GetName().Version?.ToString(3) ?? BensonInfo.Version;
+        _updateAvailable = new ContentControl();
         _updateLine = UiKit.Text(string.Empty, 12, UiKit.Muted, wrap: true);
         _updateProgress = new ProgressBar { IsIndeterminate = true, Height = 3, MinHeight = 3 };
         _restartToUpdate = UiKit.Button(UpdateText.Restart, _host.RestartToUpdate, primary: true);
         _restartToUpdate.HorizontalAlignment = HorizontalAlignment.Left;
         RefreshUpdateLine();
-        stack.Children.Add(UiKit.Section($"Benson {version} for Linux",
-            _updateLine, _updateProgress, _restartToUpdate,
+        stack.Children.Add(UiKit.Section($"Benson {Version} for Linux",
+            _updateAvailable, _updateLine, _updateProgress, _restartToUpdate,
             UiKit.Row(UpdateText.SwitchTitle, UiKit.Toggle(_state.UpdatesAutomatically, v => _state.UpdatesAutomatically = v), UpdateText.SwitchDetail(_host.UpdatesInstallWhenIdle)),
-            UiKit.Text("MIT License. Earlybird-29M (MIT), sherpa-onnx (Apache 2.0), Avalonia (MIT), SkiaSharp (MIT), Tmds.DBus (MIT), Bouncy Castle (MIT).", 11, UiKit.Faint, wrap: true),
-            new StackPanel { Orientation = Orientation.Horizontal, Children = { UiKit.Button("Quit Benson", _host.Quit, destructive: true) } }));
+            new StackPanel { Orientation = Orientation.Horizontal, Children = { UiKit.Button($"Quit {AssistantName.Current}", _host.Quit, destructive: true) } }));
+        stack.Children.Add(UiKit.Section("Links",
+        [
+            UiKit.Row(AboutBenson.WhatIsNew(Version), UiKit.Button("Show", () => _host.News?.ShowAgain(Version)), AboutBenson.WhatIsNewDetail),
+            .. AboutBenson.Links.Select(LinkRow)
+        ]));
+        var credits = new StackPanel { Spacing = 8, Margin = new Thickness(0, 8, 0, 0) };
+        foreach (var credit in AboutBenson.Credits(isLinux: true)) credits.Children.Add(CreditRow(credit));
+        stack.Children.Add(Folded("Credits", "Credits and licences", credits));
         return stack;
+    }
+
+    private Control LinkRow(AboutBenson.Link link)
+    {
+        var open = UiKit.Button("Open", () => _host.OpenLink?.Invoke(link), tip: link.Url);
+        Avalonia.Automation.AutomationProperties.SetName(open, $"{link.Title}: open");
+        return UiKit.Row(link.Title, open, link.Detail);
+    }
+
+    /// <summary>The licence button opens its text, where one ships with Benson.</summary>
+    private Control CreditRow(AboutBenson.Credit credit)
+    {
+        if (AboutBenson.LicencePath(credit) is not { } text) return UiKit.Row(credit.Name, UiKit.Text(credit.Licence, 12, UiKit.Muted), credit.Detail);
+        var read = UiKit.Button(credit.Licence, () => _host.OpenFile?.Invoke(text), tip: "Read the licence");
+        Avalonia.Automation.AutomationProperties.SetName(read, $"{credit.Name}: read the {credit.Licence} licence");
+        return UiKit.Row(credit.Name, read, credit.Detail);
+    }
+
+    private Border BuildLog()
+    {
+        _logText = new SelectableTextBlock { FontFamily = new FontFamily("monospace"), FontSize = 10.5, Foreground = UiKit.Muted, TextWrapping = TextWrapping.Wrap };
+        var scroll = new ScrollViewer { Name = "ActivityLog", MaxHeight = 220, Content = _logText };
+        // Shown from its end, where the newest line is.
+        scroll.Loaded += (_, _) => scroll.ScrollToEnd();
+        _logScroll = scroll;
+        Avalonia.Automation.AutomationProperties.SetName(_logScroll, "Activity log");
+        _clearLog = UiKit.Button("Clear log", _state.ClearLog, tip: "Clear the activity log (in memory and on disk)");
+        ShowLog();
+        return UiKit.Section("Recent activity",
+            UiKit.Row("Activity log", _clearLog, "The most recent events, newest at the bottom."),
+            new Border { Background = UiKit.FieldBg, CornerRadius = new CornerRadius(6), Padding = new Thickness(10, 8), Child = _logScroll });
+    }
+
+    /// <summary>Benson can write many lines at once; the page catches up once.</summary>
+    private void OnLogChanged()
+    {
+        if (Interlocked.Exchange(ref _logIsWaiting, 1) == 1) return;
+        Dispatcher.UIThread.Post(() =>
+        {
+            Interlocked.Exchange(ref _logIsWaiting, 0);
+            if (IsVisible && !_disposed) ShowLog();
+        }, DispatcherPriority.Background);
+    }
+
+    private void ShowLog()
+    {
+        if (_logText is not { } text || _logScroll is not { } scroll || _clearLog is not { } clear) return;
+        // Someone who has scrolled up to read is left there.
+        bool isAtEnd = scroll.Offset.Y >= scroll.Extent.Height - scroll.Viewport.Height - 4;
+        var lines = _state.GetRecentLog();
+        text.Text = lines.Count == 0 ? "Nothing yet." : string.Join("\n", lines.TakeLast(60));
+        clear.IsVisible = lines.Count > 0;
+        if (isAtEnd) Dispatcher.UIThread.Post(scroll.ScrollToEnd, DispatcherPriority.Background);
     }
 
     /// <summary>The window is in front, or a text box in it has the cursor. An update must not close it then.</summary>
@@ -636,13 +1118,21 @@ internal sealed class SettingsWindow : Window
     {
         if (_updateProgress is { } progress) progress.IsVisible = _state.UpdateStatus.State is UpdateState.Downloading or UpdateState.Installing;
         if (_restartToUpdate is { } restart) restart.IsVisible = _state.UpdateStatus.State == UpdateState.Ready;
-        if (_updateLine is { } line)
-            line.Text = UpdateText.Describe(_state.UpdateStatus, _state.UpdatesAutomatically, _state.AvailableUpdateTag, _host.UpdatesInstallWhenIdle);
+        if (_updateLine is { } line) line.Text = UpdateText.Describe(_state.UpdateStatus, _state.UpdatesAutomatically, _host.UpdatesInstallWhenIdle);
+        if (_updateAvailable is not { } place) return;
+        string? tag = _state.AvailableUpdateTag;
+        place.IsVisible = tag is not null;
+        place.Content = tag is null ? null : UiKit.Row(UpdateText.Available(tag),
+            UiKit.Button(_state.CanUpdateNow ? UpdateText.UpdateNow : $"{UpdateText.Download} \u2197", () => _ = _host.News?.UpdateAsync(tag), primary: true),
+            UpdateText.AvailableDetail(_state.CanUpdateNow));
     }
 
     public void DisposeWindow()
     {
-        _state.PropertyChanged -= OnUpdateStateChanged;
+        _state.PropertyChanged -= OnStateChanged;
+        _state.LogChanged -= OnLogChanged;
+        _signIn.Cancel();
+        _recorder.Stop();
         _disposed = true;
         try { Close(); } catch { }
     }

@@ -3,6 +3,7 @@ using System.Text;
 using System.Text.RegularExpressions;
 using Benson.Core.Models;
 using Benson.Core.Networking;
+using Benson.Core.Watching;
 
 namespace Benson.Core.Audio;
 
@@ -20,19 +21,6 @@ public static class VoiceCommandParsers
     private static readonly char[] EdgePunctChars = ['.', '!', '?', ',', ';', ':', ' ', '\t', '\r', '\n'];
     private static readonly char[] SentencePunctChars = [',', '.', '!', '?', ';', ':'];
 
-    private static readonly HashSet<string> TrailingContinuationWordSet = new(StringComparer.Ordinal)
-    {
-        "about", "and", "or", "to", "for", "with", "the", "a", "an",
-        "in", "on", "of", "that", "which", "saying", "where", "from", "into", "like", "my",
-        "your", "our", "his", "her", "their", "this", "these", "those", "then", "but", "so", "if", "at", "by",
-        "open", "go", "search", "find", "click", "type", "send", "play", "show", "tell", "check",
-        "best", "top", "latest", "newest", "new", "first", "second", "last", "next", "most",
-        "some", "any", "good", "great", "cheapest", "fastest", "nearest",
-        "uh", "um", "umm", "er", "erm", "hmm"
-    };
-
-    public static IReadOnlySet<string> TrailingContinuationWords => TrailingContinuationWordSet;
-
     private static readonly HashSet<string> StopWords = new(StringComparer.Ordinal)
     {
         "stop", "abort", "halt", "freeze"
@@ -49,7 +37,7 @@ public static class VoiceCommandParsers
         "stop listening", "pause listening", "quit listening", "turn off listening",
         "don't listen", "do not listen", "no more listening",
         "go to sleep", "go sleep", "sleep now", "sleep mode",
-        "go dormant", "go on standby", "go standby", "mute yourself"
+        "go dormant", "go on standby", "go standby"
     ];
 
     private static readonly HashSet<string> ExactSleepSet = new(StringComparer.Ordinal)
@@ -58,7 +46,7 @@ public static class VoiceCommandParsers
         "don't listen", "do not listen", "no more listening",
         "sleep", "go to sleep", "go sleep", "sleep mode",
         "dormant", "go dormant", "standby", "go standby", "go on standby",
-        "mute yourself", "be quiet"
+        "be quiet"
     };
 
     private static readonly string[] LiveDictationBoxNounsSorted =
@@ -105,8 +93,10 @@ public static class VoiceCommandParsers
         @"^(?:please\s+|can you\s+|could you\s+|would you\s+|i want you to\s+)?(?:open up|open|go onto|go on|go to|head to|navigate to|take me to|switch to|pull up|bring up|launch|start|visit|get on)\s+(?:the\s+|my\s+)?([a-z0-9 .]{1,24}?)\s+(?:and|then|to|so)\b",
         RegexOptions.Compiled | RegexOptions.CultureInvariant);
 
+    // The name may have two words, and the second may still be on its way ("google doc..."): the group never settles for
+    // the first one until a third word has begun.
     private static readonly Regex SpeculativeDirectRegex = new(
-        @"^(?:please\s+|can you\s+|could you\s+|would you\s+|i want you to\s+)?(?:open up|open|go onto|go on|go to|head to|navigate to|take me to|switch to|pull up|bring up|launch|start|visit|get on)\s+(?:the\s+|my\s+)?([a-z0-9.\-]+(?:\s+[a-z0-9.\-]+)?)\s+\S+",
+        @"^(?:please\s+|can you\s+|could you\s+|would you\s+|i want you to\s+)?(?:open up|open|go onto|go on|go to|head to|navigate to|take me to|switch to|pull up|bring up|launch|start|visit|get on)\s+(?:the\s+|my\s+)?((?>[a-z0-9.\-]+(?:\s+[a-z0-9.\-]+)?))\s+\S+",
         RegexOptions.Compiled | RegexOptions.CultureInvariant);
 
     private static readonly Regex ScratchThatRegex = new(
@@ -203,6 +193,9 @@ public static class VoiceCommandParsers
         ["finder"] = "Finder"
     };
 
+    /// <summary>What the apps are called that open at once.</summary>
+    internal static readonly string[] InstantApps = [.. KnownAppMap.Keys.Order(StringComparer.Ordinal)];
+
     private static readonly HashSet<string> TrivialLocalCommands = new(StringComparer.Ordinal)
     {
         "stop", "abort", "halt", "stop listening", "jarvis stop listening", "benson stop listening", "go to sleep", "sleep",
@@ -222,7 +215,8 @@ public static class VoiceCommandParsers
         "full screen", "fullscreen", "go full screen", "exit full screen", "captions on", "captions off", "toggle captions",
         "scroll down", "scroll up", "page down", "page up", "volume up", "volume down", "mute", "mute audio", "unmute", "unmute audio",
         "brightness up", "brightness down", "toggle dark mode", "dark mode on", "dark mode off", "light mode", "take a screenshot",
-        "voice off", "voice on", "voice system", "voice pico", "voice nano", "voice clear"
+        "voice off", "voice on", "voice system", "voice pico", "voice nano", "voice clear",
+        "show last reply", "repeat that"
     };
 
     private static readonly string[] NavPrefixes =
@@ -276,13 +270,6 @@ public static class VoiceCommandParsers
     {
         "what", "where", "when", "who", "why", "how", "is", "are", "was", "were",
         "do", "does", "did", "can", "could", "would", "will", "should"
-    };
-
-    private static readonly HashSet<string> CancelWatcherPhrases = new(StringComparer.Ordinal)
-    {
-        "cancel watchers", "cancel watcher", "cancel all watchers",
-        "stop watching", "stop watcher", "stop all watchers",
-        "clear watchers", "cancel alert", "cancel screen watcher"
     };
 
     private static readonly HashSet<string> ForgetMemoryPhrases = new(StringComparer.Ordinal)
@@ -396,95 +383,6 @@ public static class VoiceCommandParsers
         }
 
         return new ScreenRecordingCommand(ScreenRecordingAction.Start, 0);
-    }
-
-    public static bool IsCancelWatchersCommand(string raw)
-    {
-        var low = (raw ?? string.Empty).ToLowerInvariant().Trim(EdgePunctChars);
-        return CancelWatcherPhrases.Contains(low);
-    }
-
-    public static LocalWatchSpec? ParseWatchCommand(string raw)
-    {
-        var cleaned = (raw ?? string.Empty).Trim(EdgePunctChars);
-        var low = cleaned.ToLowerInvariant();
-        if (low.Length == 0 || WakeWordMatcher.LooksLikeThirdPersonOrHypothetical(low)) return null;
-
-        string[] alertPrefixes =
-        [
-            "tell me when ", "alert me when ", "notify me when ",
-            "let me know when ", "ping me when ", "watch until "
-        ];
-        foreach (var prefix in alertPrefixes)
-        {
-            if (!low.StartsWith(prefix, StringComparison.Ordinal)) continue;
-            var cond = cleaned[prefix.Length..].Trim(EdgePunctChars);
-            if (cond.Length == 0) continue;
-            var condLow = cond.ToLowerInvariant();
-            if (condLow.Contains("finish", StringComparison.Ordinal) ||
-                condLow.Contains("done", StringComparison.Ordinal) ||
-                condLow.Contains("complete", StringComparison.Ordinal) ||
-                condLow.Contains("build", StringComparison.Ordinal) ||
-                condLow.Contains("download", StringComparison.Ordinal) ||
-                condLow.Contains("export", StringComparison.Ordinal))
-            {
-                return new LocalWatchSpec(cond, WatchTriggerKind.VisuallyFinished);
-            }
-            var quoted = ExtractQuotedOrKeyword(cond);
-            if (quoted is not null)
-            {
-                return new LocalWatchSpec(cond, WatchTriggerKind.OcrKeyword, quoted);
-            }
-            return new LocalWatchSpec(cond, WatchTriggerKind.VisuallyFinished);
-        }
-
-        int whenIdx = low.IndexOf(" when ", StringComparison.Ordinal);
-        if (whenIdx >= 0)
-        {
-            var actionPart = cleaned[..whenIdx].Trim(EdgePunctChars);
-            var condPart = cleaned[(whenIdx + 6)..].Trim(EdgePunctChars);
-            var actionLow = actionPart.ToLowerInvariant();
-            if ((actionLow.StartsWith("click ", StringComparison.Ordinal) ||
-                 actionLow.StartsWith("press ", StringComparison.Ordinal) ||
-                 actionLow.StartsWith("open ", StringComparison.Ordinal)) &&
-                condPart.Length > 0)
-            {
-                var targetWord = actionLow.StartsWith("click ", StringComparison.Ordinal)
-                    ? actionPart[6..].Trim(EdgePunctChars)
-                    : (ExtractQuotedOrKeyword(condPart) ?? condPart);
-                if (targetWord.Length > 0 && targetWord.Split(' ', StringSplitOptions.RemoveEmptyEntries).Length <= 3)
-                {
-                    return new LocalWatchSpec($"{actionPart} when {condPart}", WatchTriggerKind.OcrKeyword, targetWord, actionPart);
-                }
-            }
-        }
-
-        return null;
-    }
-
-    private static string? ExtractQuotedOrKeyword(string cond)
-    {
-        foreach (char quote in new[] { '"', '\'' })
-        {
-            var parts = cond.Split(quote);
-            if (parts.Length >= 3)
-            {
-                var inner = parts[1].Trim();
-                if (inner.Length > 0) return inner;
-            }
-        }
-        var low = cond.ToLowerInvariant();
-        foreach (var cue in new[] { "says ", "shows ", "appears " })
-        {
-            int idx = low.IndexOf(cue, StringComparison.Ordinal);
-            if (idx >= 0)
-            {
-                var tail = cond[(idx + cue.Length)..].Trim();
-                if (tail.Length > 0 && tail.Split(' ', StringSplitOptions.RemoveEmptyEntries).Length <= 4)
-                    return tail;
-            }
-        }
-        return null;
     }
 
     public static MemoryVoiceCommand? ParseMemoryCommand(string raw)
@@ -755,10 +653,10 @@ public static class VoiceCommandParsers
                 continue;
             }
 
-            int? keepScrollingEnd = Match(i, "keep", "scrolling");
-            if (keepScrollingEnd is not null || words[i] is "scroll" or "scrolling")
+            // "Keep scrolling" goes on until told otherwise: SteadyScroll.
+            if (words[i] is "scroll" or "scrolling")
             {
-                int verbEnd = keepScrollingEnd ?? (i + 1);
+                int verbEnd = i + 1;
                 if ((Match(verbEnd, "to", "the", "top") ?? Match(verbEnd, "to", "top")) is { } tt)
                 {
                     currentDir = ScrollDirection.Up;
@@ -837,14 +735,6 @@ public static class VoiceCommandParsers
                     }
                     rawSteps.Add((d.Dir, ScrollMagnitude.Normal));
                     i = d.NextIdx;
-                    continue;
-                }
-
-                if (keepScrollingEnd is not null && (currentDir ?? (inScrollFlow ? ScrollDirection.Down : null)) is { } kd)
-                {
-                    currentDir = kd;
-                    rawSteps.Add((kd, ScrollMagnitude.Normal));
-                    i = verbEnd;
                     continue;
                 }
 
@@ -1240,7 +1130,7 @@ public static class VoiceCommandParsers
             if (resolved is not null) return resolved;
 
             int spaceIdx = candidate.IndexOf(' ');
-            if (spaceIdx >= 2)
+            if (spaceIdx >= 1)
             {
                 var firstWord = candidate[..spaceIdx];
                 var rest = candidate[(spaceIdx + 1)..].TrimStart();
@@ -1558,10 +1448,11 @@ public static class VoiceCommandParsers
         return current.Trim();
     }
 
-    public static string SelectBestRefinedTranscript(string primary, string refined) =>
-        SelectBestRefinedTranscriptDetailed(primary, refined).Text;
+    /// <param name="primaryFits">False when the live words are in another language than the person's: then they are never kept.</param>
+    public static string SelectBestRefinedTranscript(string primary, string refined, bool primaryFits = true) =>
+        SelectBestRefinedTranscriptDetailed(primary, refined, primaryFits).Text;
 
-    internal static (string Text, bool UsedRefined) SelectBestRefinedTranscriptDetailed(string primary, string refined)
+    internal static (string Text, bool UsedRefined) SelectBestRefinedTranscriptDetailed(string primary, string refined, bool primaryFits = true)
     {
         var trimmedRefined = (refined ?? string.Empty).Trim();
         var trimmedPrimary = (primary ?? string.Empty).Trim();
@@ -1570,7 +1461,7 @@ public static class VoiceCommandParsers
 
         int primaryWords = trimmedPrimary.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries).Length;
         int refinedWords = trimmedRefined.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries).Length;
-        if (primaryWords >= 5 && refinedWords < primaryWords * 0.65)
+        if (primaryFits && primaryWords >= 5 && refinedWords < primaryWords * 0.65)
         {
             return (trimmedPrimary, false);
         }
@@ -1582,7 +1473,7 @@ public static class VoiceCommandParsers
         if (string.IsNullOrWhiteSpace(text)) return true;
         if (IsDirectSleepCommand(text)) return true;
         if (ParseScreenRecordingCommand(text) is not null) return true;
-        if (IsCancelWatchersCommand(text)) return true;
+        if (WatchOrder.IsStop(text)) return true;
         if (ParseMemoryCommand(text) is not null) return true;
         if (ParseLiveScroll(text)?.IsPureScroll == true) return true;
 
@@ -1610,20 +1501,6 @@ public static class VoiceCommandParsers
             }
         }
         return false;
-    }
-
-    public static bool ShouldUseSpeculativeDraft(string text)
-    {
-        var trimmed = (text ?? string.Empty).Trim();
-        if (trimmed.Length == 0) return false;
-        if (HasTrailingContinuationWord(trimmed)) return false;
-        int wordCount = trimmed.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries).Length;
-        if (wordCount < 4) return false;
-        if (WakeWordMatcher.LooksLikeThirdPersonOrHypothetical(trimmed)) return false;
-        if (IsDirectSleepCommand(trimmed)) return false;
-        if (ParseLiveScroll(trimmed)?.IsPureScroll == true) return false;
-        if (ParseLiveDictation(trimmed) is not null) return false;
-        return true;
     }
 
     public static bool LooksLikeMultiStepGoal(string text)
@@ -1686,26 +1563,6 @@ public static class VoiceCommandParsers
         }
 
         return !LooksLikeMultiStepGoal(trimmed) || ShouldSkipCloudRefine(trimmed);
-    }
-
-    public static bool HasTrailingContinuationWord(string text)
-    {
-        if (string.IsNullOrWhiteSpace(text)) return false;
-        var low = text.ToLowerInvariant();
-        int end = low.Length - 1;
-        while (end >= 0 && !char.IsLetter(low[end])) end--;
-        if (end < 0) return false;
-        int start = end;
-        while (start >= 0 && char.IsLetter(low[start])) start--;
-        var lastWord = low.Substring(start + 1, end - start);
-        return TrailingContinuationWordSet.Contains(lastWord);
-    }
-
-    public static int RecommendedSilenceMs(string partialCommand)
-    {
-        if (HasTrailingContinuationWord(partialCommand)) return 2500;
-        int wordCount = (partialCommand ?? string.Empty).Split(' ', StringSplitOptions.RemoveEmptyEntries).Length;
-        return wordCount <= 3 ? 1100 : 850;
     }
 
     private static HashSet<string> SplitLettersToSet(string lower)

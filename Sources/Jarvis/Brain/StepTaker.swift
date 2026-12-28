@@ -24,11 +24,14 @@ protocol StepHands: AnyObject {
     func inThisPicture(_ step: ActionStep) -> ActionStep
     /// The step will be taken in a moment, and nothing before it stands in its way: what can begin now begins.
     func getAhead(of step: ActionStep)
+    /// The step puts a window where Benson has put it already, before the first step, because the user said it first.
+    func wasDoneFirst(_ step: ActionStep) async -> Bool
 }
 
 extension StepHands {
     func inThisPicture(_ step: ActionStep) -> ActionStep { step }
     func getAhead(of step: ActionStep) {}
+    func wasDoneFirst(_ step: ActionStep) async -> Bool { false }
 }
 
 /// Takes the steps of one reply, in order, while it is still being written (rule 1). A step waits for what it needs and
@@ -113,6 +116,8 @@ final class StepTaker {
             if arrived.isEmpty, !(await hasMore()) { return }
             let step = arrived.removeFirst()
             if run.isHalted { continue }
+            // As long as nothing of the answer is used, it can still be dropped for what the user says now.
+            if !hasBegun { await hands.waitWhileUserSpeaks() }
             guard !Task.isCancelled, hands.isCurrent, !hands.isInterrupted else {
                 run.isHalted = true
                 continue
@@ -188,6 +193,11 @@ final class StepTaker {
         }
         if EnteredValue.isDone(step, after: run.story.last) {
             run.leaveOut(step, EnteredValue.alreadyDetail, inDoubt: false)
+            return .next
+        }
+        // Only when nothing behind it needs that window in front: words that are typed next would go into another one.
+        if step.op == "arrange_window", await hands.wasDoneFirst(step), await next().map(IncomingAnswer.needsTheScreen) != true {
+            run.leaveOut(step, StepExpectation.doneFirstDetail, inDoubt: false)
             return .next
         }
         let touches = StepExpectation.touchesScreen(step.op)

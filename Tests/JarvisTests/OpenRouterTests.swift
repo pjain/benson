@@ -42,8 +42,31 @@ final class OpenRouterTests: XCTestCase {
                        "https://openrouter.ai/api/v1/chat/completions")
     }
 
+    /// Somebody new picks OpenRouter in the setup and never touches the model. The next start must find the model they saw.
+    @MainActor
+    func testTheModelSeenInTheSetupStaysAfterARestart() {
+        let state = AppState.shared, defaults = UserDefaults.standard, key = "jarvis.openRouter.modelID"
+        let provider = state.providerChoice, model = defaults.string(forKey: key)
+        defer {
+            state.providerChoice = provider
+            if let model { defaults.set(model, forKey: key) } else { defaults.removeObject(forKey: key) }
+        }
+        state.providerChoice = .anthropic
+        defaults.removeObject(forKey: key)
+        state.providerChoice = .openRouter
+        XCTAssertEqual(
+            OpenRouterCatalog.startingModel(saved: defaults.string(forKey: key), workedWithOpenRouter: true),
+            state.openRouterModelID
+        )
+        XCTAssertNotNil(defaults.string(forKey: key))
+    }
+
     func testCatalogConstantsAndAnthropicMessagesRouting() {
-        XCTAssertEqual(OpenRouterCatalog.defaultModel, "anthropic/claude-haiku-5.5")
+        XCTAssertEqual(OpenRouterCatalog.defaultModel, OpenRouterCatalog.quickPicks[0].id)
+        XCTAssertTrue(OpenRouterCatalog.quickPicks[0].title.contains("recommended"))
+        XCTAssertEqual(OpenRouterCatalog.startingModel(saved: nil, workedWithOpenRouter: false), "deepseek/deepseek-v4.1-flash-1214")
+        XCTAssertEqual(OpenRouterCatalog.startingModel(saved: nil, workedWithOpenRouter: true), "anthropic/claude-haiku-5.5", "nobody's model changes by an update")
+        XCTAssertEqual(OpenRouterCatalog.startingModel(saved: "z-ai/glm-5.4", workedWithOpenRouter: true), "z-ai/glm-5.4")
         XCTAssertEqual(OpenRouterCatalog.appTitle, "Benson")
         XCTAssertEqual(OpenRouterCatalog.appReferer, "https://github.com/kenveroworks/benson")
 
@@ -77,7 +100,7 @@ final class OpenRouterTests: XCTestCase {
             systemPrompt: "sys",
             messages: [ConversationMessage(role: .user, text: "open notes")],
             tier: .vision,
-            modelID: OpenRouterCatalog.defaultModel,
+            modelID: OpenRouterCatalog.haikuModel,
             apiKey: "or-test-key",
             customBaseURL: OpenRouterCatalog.baseURL
         )

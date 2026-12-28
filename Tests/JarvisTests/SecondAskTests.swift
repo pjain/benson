@@ -78,4 +78,17 @@ final class SecondAskTests: XCTestCase {
             XCTAssertEqual(quick.feed(reply), heard, reply)
         }
     }
+
+    func testWhatIsSaidHasNoBackslashBeforeAQuotationMark() throws {
+        for (reply, heard) in [
+            (#"{"say":"Is \\\"Lunch\\\" right?"}"#, "Is \"Lunch\" right?"),
+            (#"{"say":"It is in C:\\Notes\\ now"}"#, #"It is in C:\Notes\ now"#),
+            (#"{"say":"It is in C:\\Notes\\"}"#, #"It is in C:\Notes\"#)
+        ] {
+            var slow = StreamingSayScanner(), quick = StreamingSayScanner()
+            XCTAssertEqual(reply.map { slow.feed(String($0)) }.joined(), heard, reply)
+            XCTAssertEqual(quick.feed(reply), heard, reply)
+            XCTAssertEqual(try JarvisPrompts.decodePlan(from: reply).say, heard, reply)
+        }
+    }
 }

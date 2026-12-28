@@ -45,11 +45,9 @@ public sealed class SecurityAuditRegressionTests
         Assert.That(SafetyGate.EvaluateRisk(new ActionStep { Op = "open_app", Target = "settings" }, excludedAppNames: excluded), Is.Null);
         Assert.That(SafetyGate.EvaluateRisk(new ActionStep { Op = "open_app", Target = @"C:\Windows\System32\notepad.exe" }, excludedAppNames: excluded), Is.Null);
 
-        // Terminals stay usable when untainted, and require confirmation when web-tainted.
+        // Terminals stay usable, and what is typed into them is judged by itself.
         Assert.That(SafetyGate.EvaluateRisk(new ActionStep { Op = "open_app", Target = "pwsh" }, excludedAppNames: excluded, webTainted: false), Is.Null);
-        var taintedTerm = SafetyGate.EvaluateRisk(new ActionStep { Op = "open_app", Target = "pwsh" }, excludedAppNames: excluded, webTainted: true);
-        Assert.That(taintedTerm, Is.Not.Null);
-        Assert.That(taintedTerm!.HardBlocked, Is.False);
+        Assert.That(SafetyGate.EvaluateRisk(new ActionStep { Op = "open_app", Target = "pwsh" }, excludedAppNames: excluded, webTainted: true), Is.Null);
     }
 
     [Test]
@@ -161,8 +159,8 @@ public sealed class SecurityAuditRegressionTests
     public void WatchScreen_And_RiskKey_Rules()
     {
         Assert.That(SafetyGate.EvaluateRisk(new ActionStep { Op = "watch_screen", Condition = "button turns green" }, webTainted: false), Is.Null);
-        Assert.That(SafetyGate.EvaluateRisk(new ActionStep { Op = "watch_screen", Condition = "button turns green", ThenCommand = "open notepad" }, webTainted: false), Is.Not.Null);
-        Assert.That(SafetyGate.EvaluateRisk(new ActionStep { Op = "watch_screen", Condition = "button turns green" }, webTainted: true), Is.Not.Null);
+        Assert.That(SafetyGate.EvaluateRisk(new ActionStep { Op = "watch_screen", Condition = "button turns green", ThenCommand = "open notepad" }, webTainted: false), Is.Null);
+        Assert.That(SafetyGate.EvaluateRisk(new ActionStep { Op = "watch_screen", Condition = "button turns green" }, webTainted: true), Is.Null);
 
         var r1 = new SafetyRisk("Delete item", "Delete", "file-a.txt");
         var r2 = new SafetyRisk("Delete item", "Delete", "file-b.txt");
@@ -327,7 +325,6 @@ public sealed class SecurityAuditRegressionTests
         public ToolExecResult SetValue(int id, string value, bool backgroundOnly = false) => new(true, "ok");
         public AXNodeSnapshot? FindBestMatch(string query, AccessibilitySnapshot? snapshot = null) => null;
         public AXNodeSnapshot? FindBestTextField(string query, AccessibilitySnapshot? snapshot = null) => null;
-        public ToolExecResult ArrangeFrontmostWindow(WindowTileLayout layout) => new(true, "ok");
         public bool FillFrontmostWindowIfCompact(int pid) => false;
         public void ActivateWindow(IntPtr hwnd, string? processName = null) { }
     }
@@ -335,7 +332,7 @@ public sealed class SecurityAuditRegressionTests
     private sealed class MinimalInput : IInputInjector
     {
         public event Action? DoubleEscapeAbort { add { } remove { } }
-        public event Action? ManualWakeHotkey { add { } remove { } }
+        public event Action<ShortcutUse>? ShortcutPressed { add { } remove { } }
         public event Action? HumanMouseOverride { add { } remove { } }
         public event Action<PointD>? CursorGlideFrame { add { } remove { } }
         public event Action? PushToTalkDown { add { } remove { } }
@@ -345,7 +342,7 @@ public sealed class SecurityAuditRegressionTests
         public ulong BeginAgentActing() => 1;
         public void EndAgentActing(ulong token) { }
         public void SetAgentActing(bool acting) { }
-        public void UpdateHotkeys(CommandBarHotkey commandBar, AbortHotkey abort, PushToTalkTrigger pushToTalk) { }
+        public void UpdateHotkeys(IReadOnlyDictionary<ShortcutUse, KeyCombo> shortcuts, PushToTalkTrigger pushToTalk) { }
         public void StartHardwareMonitor() { }
         public void StopHardwareMonitor() { }
         public PointD CurrentMouseLocation() => new(0, 0);

@@ -107,7 +107,29 @@ public sealed record ScreenChange(
     public static bool OnlyCameBack(AccessibilitySnapshot before, AccessibilitySnapshot now, IEnumerable<AccessibilitySnapshot> earlier, Func<AXNodeSnapshot, bool>? ignore = null) =>
         !IsSameWindow(before, now) && earlier.LastOrDefault(e => IsSameWindow(e, now)) is { } was && !Between(was, now, ignore).BringsAnything;
 
-    public static bool IsSameWindow(AccessibilitySnapshot a, AccessibilitySnapshot b) => a.Pid == b.Pid && a.WindowTitle == b.WindowTitle;
+    public static bool IsSameWindow(AccessibilitySnapshot a, AccessibilitySnapshot b) => a.Pid == b.Pid && SaysTheSame(a.WindowTitle, b.WindowTitle);
+
+    /// <summary>
+    /// The words are the same, and only the signs around them are not: a title with a mark that turns while something
+    /// works, a dot for what is not saved yet.
+    /// </summary>
+    public static bool SaysTheSame(string a, string b) => a == b || WordsOf(a) == WordsOf(b);
+
+    /// <summary>The letters and numbers of a name. Without any the sign is the name.</summary>
+    public static string WordsOf(string name) => string.Concat(name.Where(char.IsLetterOrDigit)) is { Length: > 0 } words ? words : name;
+
+    /// <summary>Without what stands where it stood and says the same with another sign.</summary>
+    public ScreenChange WithoutOtherSigns()
+    {
+        static bool IsIt(AXNodeSnapshot a, AXNodeSnapshot b) => ScreenWatch.SameSpot(a, b) && SaysTheSame(a.Title, b.Title);
+        return this with
+        {
+            Appeared = [.. Appeared.Where(now => !Gone.Any(was => IsIt(was, now)))],
+            Gone = [.. Gone.Where(was => !Appeared.Any(now => IsIt(was, now)))],
+            NewText = [.. NewText.Where(now => !GoneText.Any(was => SaysTheSame(was, now)))],
+            GoneText = [.. GoneText.Where(was => !NewText.Any(now => SaysTheSame(was, now)))]
+        };
+    }
 
     private static List<AXNodeSnapshot> Inside(AccessibilitySnapshot s, Func<AXNodeSnapshot, bool>? ignore) =>
         [.. s.Nodes.Where(n => ignore?.Invoke(n) != true && (s.PageFrame is not { } page || page.Contains(n.Center)))];

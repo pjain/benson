@@ -1,14 +1,17 @@
 using System.Globalization;
 using Benson.Core.Models;
+using Benson.Core.State;
 
 namespace Benson.Core.Security;
 
 /// <summary>
-/// The words on the confirmation card: a plain question, one plain sentence on why Benson asks, and exactly what
-/// will be sent or run. <see cref="SafetyGate"/> writes its summaries and reasons for the log; this turns them into
-/// words anyone can read, the same ones as on the Mac. A reason it does not know is shown as it is, so a new
-/// warning is never hidden.
+/// The words on the confirmation card: a plain question and what will happen after a yes. <see cref="SafetyGate"/>
+/// writes its summaries and reasons for the log; this turns them into words anyone can read, the same ones as on the
+/// Mac. A command or a script is not shown: the card says what it does (<see cref="PlainWords"/>), and says so when
+/// Benson cannot tell. Only after reading a page it is there to see, because a page can tell the model what to say about
+/// it. A reason it does not know is shown as it is, so a new warning is never hidden.
 /// </summary>
+/// <param name="Detail">The text of a message, or what a dialog says. After reading a page also a command or a script.</param>
 /// <param name="DetailIsCode">Commands and scripts are shown in a fixed-width font, messages in the normal one.</param>
 public sealed record ConfirmCopy(string Title, string Message, string Detail, bool DetailIsCode)
 {
@@ -19,75 +22,108 @@ public sealed record ConfirmCopy(string Title, string Message, string Detail, bo
     public string Spoken { get; private init; } = Title;
     public string Allow { get; private init; } = "Allow";
     public string Deny { get; private init; } = "Deny";
-    /// <summary>A message that is typed and waits: Benson asks in a sentence, and any answer will do.</summary>
+    /// <summary>A message that is typed and waits: any answer will do.</summary>
     public bool IsMessage { get; private init; }
-    /// <summary>
-    /// What opens the box with the command: "Show the command". The question says already what it does, and the command
-    /// itself frightens people who cannot read it. Null when the box is open from the start.
-    /// </summary>
-    public string? ShowDetail { get; private init; }
-    public string? HideDetail => ShowDetail is null ? null : "Hide" + ShowDetail["Show".Length..];
+    /// <summary>An ordinary message: Benson just asks, in its own words, and there is no card with Allow and Deny.</summary>
+    public bool IsLight { get; private init; }
+    /// <summary>Nothing on the card is folded away: a command is there to see, or the card does not have it.</summary>
+    public string? ShowDetail => null;
 
     private const int LongestPurpose = 120;
 
     /// <summary>What the model says with a message it is about to send, when that is one short question about it.</summary>
     public static string? OwnQuestion(string? say)
     {
-        string text = string.Join(' ', (say ?? string.Empty).Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries));
+        string text = OneLine(say);
         return text.EndsWith('?') && text.Length <= LongestPurpose ? text : null;
     }
 
     /// <summary>The model's words for what a command does, on one line, without secrets. Null when they are of no use.</summary>
     public static string? PurposeOf(string? label)
     {
-        string text = PrivacyRedactor.RedactText(string.Join(' ', (label ?? string.Empty).Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries))).TrimEnd('.', '?', '!', ' ');
+        string text = PrivacyRedactor.RedactText(OneLine(label)).TrimEnd('.', '?', '!', ' ');
         // One word is a name and not an explanation, and a long text would be cut.
-        return text.Contains(' ') && text.Length <= LongestPurpose ? char.ToUpper(text[0], CultureInfo.CurrentCulture) + text[1..] : null;
+        return text.Contains(' ') && text.Length <= LongestPurpose && !CommandFacts.LooksLikeCode(text) ? char.ToUpper(text[0], CultureInfo.CurrentCulture) + text[1..] : null;
     }
 
-    /// <summary>What can be said instead of a click. <paramref name="name"/>: a yes only counts after Benson's name.</summary>
+    private static string OneLine(string? text) => string.Join(' ', (text ?? string.Empty).Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries));
+
+    /// <summary>A label that is a piece of the command, or has all of it in it, is the command and no words for it.</summary>
+    private static bool RepeatsTheCommand(string purpose, string command)
+    {
+        string line = OneLine(command);
+        return line.Contains(purpose, StringComparison.OrdinalIgnoreCase) || (line.Contains(' ') && purpose.Contains(line, StringComparison.OrdinalIgnoreCase));
+    }
+
+    /// <summary>
+    /// What can be said instead of a click. <paramref name="name"/>: a yes only counts after Benson's name. Without that,
+    /// an ordinary message needs no such line: it is a question like any other.
+    /// </summary>
     public string SpokenAnswers(string? name = null) =>
-        !IsMessage ? "Or just say \u201Callow\u201D or \u201Cdeny\u201D."
+        IsLight && string.IsNullOrWhiteSpace(name) ? string.Empty
+        : !IsMessage ? "Say \u201Callow\u201D or \u201Cgo ahead\u201D, or ask me about it."
         : string.IsNullOrWhiteSpace(name) ? "Say \u201Cyes\u201D, or tell me what to change."
         : $"Say \u201C{CultureInfo.InvariantCulture.TextInfo.ToTitleCase(name.Trim())}, yes\u201D, or tell me what to change.";
 
     public static ConfirmCopy For(PendingConfirmation pending)
     {
         string preview = (pending.CommandPreview ?? string.Empty).Trim();
-        if (pending.IsMessage) return ForMessage((pending.Summary ?? string.Empty).Trim(), pending.Reason ?? string.Empty, preview, pending.Question);
-        var (title, isCode, names) = Question((pending.Summary ?? string.Empty).Trim(), preview);
+        if (pending.IsMessage) return ForMessage((pending.Summary ?? string.Empty).Trim(), preview, pending);
+        string summary = (pending.Summary ?? string.Empty).Trim();
+        var (title, isCode, names) = Question(summary, preview);
         string message = Explanation(pending.Reason ?? string.Empty);
-        if (isCode && preview.Length > 0 && pending.Purpose is { Length: > 0 } purpose)
+        if (isCode)
         {
-            string kind = title.Contains("script", StringComparison.Ordinal) ? "script" : "command";
-            // After reading a page, the model may be repeating what the page told it. Then its words are only quoted, and
-            // the command is there to see.
-            return IsAfterAPage(pending.Reason)
-                ? new ConfirmCopy(title, $"{message}\nIt should do this: \u201C{purpose}\u201D.", preview, isCode)
-                : new ConfirmCopy(purpose + "?", message, preview, isCode) { ShowDetail = $"Show the {kind}" };
+            string? purpose = pending.Purpose is { Length: > 0 } words ? words : null;
+            // After reading a page, the model may be repeating what the page told it. Then its words are only quoted, after
+            // what Benson reads in the command itself, and the command is there to see.
+            if (IsAfterAPage(pending.Reason))
+            {
+                string?[] lines = [message, pending.Plain?.Explanation(), purpose is null ? null : $"It should do this: \u201C{purpose}\u201D."];
+                return new ConfirmCopy(title, string.Join('\n', lines.Where(line => !string.IsNullOrEmpty(line))), preview, isCode);
+            }
+            if (purpose is not null && RepeatsTheCommand(purpose, preview)) purpose = null;
+            // The command is not on the card. When nothing says what it does, the card says that.
+            var plain = pending.Plain is { } read && (read.Effects.Count > 0 || purpose is not null) ? read : PlainWords.Unknown;
+            // The first thing it does is only the question when there is nothing unknown behind it.
+            string? first = plain.IsClear ? plain.Effects.FirstOrDefault() : null;
+            string does = plain.Explanation(leavingOut: purpose is null ? first : null);
+            // What it does says more than why Benson asks, except when Benson knows nothing of it or the command hides it.
+            bool keepsReason = plain.Effects.Count == 0 || pending.Reason?.Contains("encoded", StringComparison.OrdinalIgnoreCase) == true;
+            if (does.Length > 0) message = keepsReason ? $"{message} {does}".Trim() : does;
+            if ((purpose ?? first) is { } asked) title = char.ToUpper(asked[0], CultureInfo.CurrentCulture) + asked[1..] + "?";
+            return new ConfirmCopy(title, message, string.Empty, DetailIsCode: false);
         }
+        // What Benson does later is in plain words. When it is a command after all, it is not shown either.
+        bool isForLater = summary.StartsWith("schedule", StringComparison.OrdinalIgnoreCase) || summary.Equals("watch screen", StringComparison.OrdinalIgnoreCase);
+        if (isForLater && !IsAfterAPage(pending.Reason) && CommandFacts.LooksLikeCode(preview))
+            return new ConfirmCopy(title, $"{message} {PlainWords.Unknown.Explanation()}".Trim(), string.Empty, DetailIsCode: false);
         // The title already says it: no box repeating the same word.
-        return new ConfirmCopy(title, message, names ? string.Empty : preview, isCode);
+        return new ConfirmCopy(title, message, names ? string.Empty : preview, DetailIsCode: false);
     }
 
-    private static ConfirmCopy ForMessage(string summary, string reason, string text, string? question)
+    private static ConfirmCopy ForMessage(string summary, string text, PendingConfirmation pending)
     {
         bool isPost = summary.StartsWith("post", StringComparison.OrdinalIgnoreCase);
-        // Where it goes. The usual reason says nothing the question does not; the warning after reading a page stays.
+        // Where it goes. The usual reason says nothing the question does not.
         int at = summary.IndexOf(" in ", StringComparison.Ordinal);
         string place = at < 0 ? string.Empty : summary[(at + 4)..].Trim();
-        string warning = reason.Contains("web or message content", StringComparison.OrdinalIgnoreCase) ? Explanation(reason) : string.Empty;
-        return new ConfirmCopy(
-            // What everyone can read is always asked about in the same words.
-            isPost ? "Shall I post this?" : question ?? "Shall I send this?",
-            string.Join('\n', new[] { place, warning }.Where(line => line.Length > 0)),
-            text,
-            DetailIsCode: false)
+        if (pending.IsSensitive)
+        {
+            string[] lines = [place, Explanation(pending.Reason ?? string.Empty)];
+            return new ConfirmCopy(isPost ? "Post this?" : "Send this?", string.Join('\n', lines.Where(line => line.Length > 0)), text, DetailIsCode: false)
+            {
+                Spoken = MessageQuestion,
+                IsMessage = true
+            };
+        }
+        return new ConfirmCopy(pending.Question ?? MessageQuestion, place, text, DetailIsCode: false)
         {
             Spoken = MessageQuestion,
             Allow = isPost ? "Post" : "Send",
             Deny = "Not now",
-            IsMessage = true
+            IsMessage = true,
+            IsLight = true
         };
     }
 
@@ -105,6 +141,9 @@ public sealed record ConfirmCopy(string Title, string Message, string Detail, bo
             case "watch screen": return ("Keep watching your screen?", false, false);
             case "schedule a reminder": return ("Set this reminder?", false, false);
         }
+        // Code for a language, not a command: "Type into python3: total = 1 + 2".
+        if (hasPreview && Rest("type into ") is { } typed && typed.Contains(':')) return ($"Let {AssistantName.Current} type into {typed.Split(':')[0]}?", true, false);
+        if (hasPreview && Rest("run in ") is { } sent && sent.Contains(':')) return ($"Run what {AssistantName.Current} types in {sent.Split(':')[0]}?", true, false);
         if (hasPreview && Rest("run ") is { } run && run.Contains(':'))
             return (low.StartsWith("run script:", StringComparison.Ordinal) ? "Run this script?" : "Run this command?", true, false);
         if (hasPreview && Rest("schedule:") is not null) return ("Do this later, by itself?", false, false);
@@ -137,26 +176,28 @@ public sealed record ConfirmCopy(string Title, string Message, string Detail, bo
 
     private static bool IsAfterAPage(string? reason) => AfterAPage.Any(m => reason?.Contains(m, StringComparison.OrdinalIgnoreCase) == true);
 
-    private static readonly (string[] Match, string Text)[] Explanations =
+    private static (string[] Match, string Text)[] Explanations =>
     [
         (["submits a form"], "This sends the form. You may not be able to take it back."),
         (["agrees to a dialog"], "That is what the window says. You may not be able to take it back."),
         (["url data exfiltration"], "This link may carry your information to another site."),
         (["encoded-looking subdomain"], "This link looks suspicious, and you didn\u2019t ask for it."),
         (["encoded shell command"], "This command is written in a code that hides what it does."),
-        (["unrequested", "did not ask for"], "You didn\u2019t ask for this site. It came up while Benson was reading a page."),
+        (["unrequested", "did not ask for"], $"You didn\u2019t ask for this site. It came up while {AssistantName.Current} was reading a page."),
         (["cookies/storage"], "It can read or send information from this page."),
-        (["private-network"], "This address may be on your own network. It came up while Benson was reading a page."),
+        (["private-network"], $"This address may be on your own network. It came up while {AssistantName.Current} was reading a page."),
         (AfterAPage,
-            "Benson was just reading a page or message, so it\u2019s checking that this is really what you want."),
+            $"{AssistantName.Current} was just reading a page or message, so it\u2019s checking that this is really what you want."),
         (["irreversible delete"], "This can\u2019t be undone."),
         (["deleting file in explorer"], "You can usually get it back from the Recycle Bin."),
-        (["run later by itself"], "Benson will run it later without asking again."),
-        (["follow-up command"], "When it sees what you described, Benson will act on it."),
+        (["run later by itself"], $"{AssistantName.Current} will run it later without asking again."),
+        (["follow-up command"], $"When it sees what you described, {AssistantName.Current} will act on it."),
         (["watcher condition"], "What it would look for may be private."),
         (["ui action", "menu item"], "This might send, delete or pay for something."),
         (["data-exfiltrating"], "This can delete or change things on your computer, and it may not be possible to undo it."),
         (["outbound script"], "This can delete or change things on your computer, and it may not be possible to undo it."),
+        (["destructive or privileged"], "This could delete or change something on your computer."),
+        (["runs what is typed there"], $"This runs what is typed there. {PlainWords.Unknown.Explanation()}"),
         (["metacharacters", "non-read-only"], "This may change something on your computer.")
     ];
 

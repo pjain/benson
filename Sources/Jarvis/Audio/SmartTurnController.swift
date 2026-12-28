@@ -291,11 +291,9 @@ public final class SmartTurnController: @unchecked Sendable {
     public static let minimumWordsToJudge = 5
 
     /// Whether Smart Turn's verdict counts for this partial transcript: at least `minimumWordsToJudge`
-    /// words, and not ending in a connector word ("to", "the", "and", ...), where the speaker is
-    /// mid-thought and the text timing's long hold always stands.
+    /// words, and not where people pause and go on.
     public static func judges(partial: String) -> Bool {
         partial.split(whereSeparator: { $0.isWhitespace }).count >= minimumWordsToJudge
-            && !WakeAndSTTManager.hasTrailingContinuationWord(partial)
             // A comma or a correction opener: the speaker usually goes on, whatever the prosody says.
             && !VoiceEndpointPolicy.endsOnMidThoughtPause(partial)
     }

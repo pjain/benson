@@ -32,8 +32,13 @@ public final class SoundCuePlayer {
     /// Until when (uptime) the last chime plays, so the microphone's voice detection does not take it for the user.
     public private(set) var playingUntilUptime: Double = 0
 
-    public func play(_ cue: Cue) {
-        guard AppState.shared.enableChimes else { return }
+    /// Chimes are off until someone turns them on.
+    nonisolated static let areOnByDefault = false
+
+    /// `isAwaited`: the user asked to be told later (a reminder, something to watch for) and may not be looking. It sounds
+    /// with the chimes off too.
+    public func play(_ cue: Cue, isAwaited: Bool = false) {
+        guard isAwaited || AppState.shared.enableChimes else { return }
         setupIfNeeded()
         guard let buf = buffers[cue] else { return }
         playingUntilUptime = ProcessInfo.processInfo.systemUptime + Double(buf.frameLength) / format.sampleRate

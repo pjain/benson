@@ -27,6 +27,11 @@ import XCTest
 /// - scroll:     "scroll down" said once, several times, and with another command after it: when the page starts to
 ///               move, and how often it moves in all
 /// - quiet:      a silent room, on standby and with the mic open: what staying on costs
+/// - room:       the owner's command, with other people in the room talking right before and right after it
+/// - roomtask:   other people talking while a task runs
+/// - roomnote:   the same, and the owner adds something to the task in between
+///               (all three with BENSON_RIG_VOICE_ID=1 for Voice ID, set up with three sentences of that voice)
+/// - mute:       a command, muted 50 to 800 ms after its last word, and then other people talking
 ///
 ///     BENSON_EVAL_DIR=TestData/stt-eval BENSON_RIG_OUT=<file.jsonl> BENSON_RIG_GROUPS=video,late,...
 ///     BENSON_RIG_LIMIT=<per group>
@@ -68,6 +73,10 @@ final class OpenMicRigTests: XCTestCase {
         var live: [Heard] = []
         /// How often the page should move in all, for the scroll group.
         var expectedScrolls: Int?
+        /// How long the running task stood still for what was said, in ms.
+        var heldMs: Int?
+        /// When the microphone was closed for good after it was muted.
+        var closedAt: Double?
         var cpuMs = 0
         var seconds = 0.0
         var log: [String] = []
@@ -87,6 +96,10 @@ final class OpenMicRigTests: XCTestCase {
         var headphones = false
         var cloud = false
         var expectedScrolls: Int?
+        /// A command is being carried out meanwhile.
+        var hasTask = false
+        /// When the microphone is muted, in seconds of this trial.
+        var muteAt: Double?
     }
 
     // MARK: - Building the audio
@@ -298,6 +311,44 @@ final class OpenMicRigTests: XCTestCase {
                              speechStart: 0, speechEnd: 0)
             }
         }
+        // Four seconds of one conversation, the owner, four seconds of another, with no pause between them.
+        func room(_ group: String, _ i: Int, _ clip: EvalClip?) -> Trial? {
+            func others(_ i: Int, like level: Float) -> [Float] {
+                let clips = (0..<4).compactMap { audio(conversation[(i * 5 + $0) % conversation.count]).map(at48k) }
+                let x = Array(clips.flatMap { $0[AppCapture.speechBounds($0, rate: 48_000).0..<AppCapture.speechBounds($0, rate: 48_000).1] }.prefix(48_000 * 4))
+                let gain = level * [0.5, 0.8, 1][i % 3] / max(Self.level(x), 1e-6)
+                return x.map { max(-1, min(1, $0 * gain)) }
+            }
+            var said: [Float] = []
+            if let clip {
+                guard let a = audio(clip).map(at48k) else { return nil }
+                let bounds = AppCapture.speechBounds(a, rate: 48_000)
+                said = Array(a[bounds.0..<bounds.1])
+            }
+            let level = said.isEmpty ? 0.05 : Self.level(said), before = others(i * 2, like: level)
+            var made = trial(group: group, clip: clip?.id ?? "others \(i)", ref: clip?.ref ?? "", near: before + said + others(i * 2 + 1, like: level),
+                             rate: 48_000, awake: true, mediaFrom: nil)
+            made.speechStart = Self.lead + Double(before.count) / 48_000
+            made.speechEnd = made.speechStart + Double(said.count) / 48_000
+            made.hasTask = group != "room"
+            return made
+        }
+        let roomClips = ownerFollowUps.filter { $0.ref.split(separator: " ").count >= 5 && !Self.voiceIDClips.contains($0.id) }
+        add("room") { roomClips.enumerated().compactMap { room("room", $0, $1) } }
+        add("roomtask") { (0..<6).compactMap { room("roomtask", $0 + 20, nil) } }
+        add("roomnote") { roomClips.enumerated().compactMap { room("roomnote", $0 + 7, $1) } }
+        add("mute") {
+            roomClips.enumerated().compactMap { i, clip in
+                guard let a = audio(clip).map(at48k), let other = audio(conversation[i % conversation.count]).map(at48k) else { return nil }
+                let bounds = AppCapture.speechBounds(a, rate: 48_000), said = Array(a[bounds.0..<bounds.1]), wait = [0.05, 0.3, 0.8][i % 3]
+                var made = trial(group: "mute", clip: clip.id, ref: clip.ref, near: said + [Float](repeating: 0, count: Int((wait + 0.05) * 48_000)) + other,
+                                 rate: 48_000, awake: true, mediaFrom: nil)
+                made.speechStart = Self.lead
+                made.speechEnd = Self.lead + Double(said.count) / 48_000
+                made.muteAt = made.speechEnd + wait
+                return made
+            }
+        }
         add("wake") {
             let more = (1...32).filter { ![2, 30].contains($0) }.map { String(format: "o%02d", $0) }
                 .enumerated().compactMap { voiceClip($1, $0) }
@@ -308,6 +359,27 @@ final class OpenMicRigTests: XCTestCase {
             }
         }
         return trials
+    }
+
+    private static func level(_ x: [Float]) -> Float {
+        (x.reduce(0) { $0 + $1 * $1 } / Float(max(1, x.count))).squareRoot()
+    }
+
+    /// The clips that Voice ID is set up with.
+    private static var voiceIDClips: Set<String> = []
+
+    private func setUpVoiceID(dir: URL, scratch: URL) async throws {
+        let manifest = try JSONDecoder().decode(EvalManifest.self, from: Data(contentsOf: dir.appendingPathComponent("manifest.json")))
+        let clips = manifest.clips.filter { $0.source == "owner" && $0.ref.lowercased().hasPrefix("benson") && $0.ref.split(separator: " ").count >= 7 }.prefix(3)
+        Self.voiceIDClips = Set(clips.map(\.id))
+        let recordings = clips.compactMap { clip in
+            VoicePipelineDiagnosisTests.nativeAudio(for: clip, wake: false, dir: dir, scratch: scratch)
+                .map { EvalAudio.toPCM16(AppCapture.resample($0.samples, from: $0.rate, to: 16_000)) }
+        }
+        let voiceID = SpeakerVerifierController.shared
+        voiceID.setEnabled(true)
+        let isSaved = await voiceID.enroll(samplesPCM16k: recordings, deviceID: SpeakerVerifierController.currentDefaultInputDeviceUID())
+        XCTAssertTrue(isSaved && voiceID.isReadyForVerification, "Link speaker-diarization into the scratch home")
     }
 
     // MARK: - Running
@@ -345,6 +417,7 @@ final class OpenMicRigTests: XCTestCase {
         let groups = Set((env["BENSON_RIG_GROUPS"] ?? "video,late,reopen,followup,headphones,held,wakemusic,wakevideo,local,wake")
             .split(separator: ",").map(String.init))
         let limit = env["BENSON_RIG_LIMIT"].flatMap { Int($0) } ?? .max
+        if env["BENSON_RIG_VOICE_ID"] == "1" { try await setUpVoiceID(dir: URL(fileURLWithPath: dirPath, isDirectory: true), scratch: scratch) }
         let trials = try buildTrials(dir: URL(fileURLWithPath: dirPath, isDirectory: true), groups: groups, limit: limit, scratch: scratch)
 
         let manager = WakeAndSTTManager.shared
@@ -373,7 +446,7 @@ final class OpenMicRigTests: XCTestCase {
         manager.resetBetweenFiles()
         state.phase = .sleeping
         state.dismissReply()
-        state.transcriptionMode = trial.cloud ? .cloud : .local
+        state.transcriptionMode = trial.cloud ? .hybrid : .local
         state.hasOpenRouterKey = trial.cloud
         state.isSessionAwake = trial.awake
         LiveCaptionState.shared.clear()
@@ -393,7 +466,7 @@ final class OpenMicRigTests: XCTestCase {
             record.commands.append(Heard(at: now(), text: text, openMic: openMic,
                                          sentence: manager.consumeLatestAddress()?.sentence(command: text)))
         }
-        manager.onSteeringNote = { record.steering.append(Heard(at: now(), text: $0, openMic: $1)) }
+        manager.onSteeringNote = { note, openMic, _ in record.steering.append(Heard(at: now(), text: note, openMic: openMic)) }
         manager.onSpeculativeDraftReady = { text, openMic in
             record.drafts.append(Heard(at: now(), text: text, openMic: openMic,
                                        sentence: manager.currentAddress?.sentence(command: text)))
@@ -410,11 +483,33 @@ final class OpenMicRigTests: XCTestCase {
                 if heard != last { record.live.append(Heard(at: now(), text: heard, openMic: true)); last = heard }
             }
         }
+        var held = 0
+        let holds = Task { @MainActor in
+            while !Task.isCancelled {
+                let from = now()
+                try? await Task.sleep(nanoseconds: 20_000_000)
+                if state.isHoldingForVoice { held += Int((now() - from) * 1000) }
+            }
+        }
+        let work = trial.hasTask ? Task<Void, Never> { try? await Task.sleep(for: .seconds(120)) } : nil
+        if let work {
+            JarvisOrchestrator.shared.setRunningTaskInTests(work)
+            state.phase = .acting
+        }
         let caption = LiveCaptionState.shared
         let watcher = caption.$confirmedText.combineLatest(caption.$uncertainText)
             .removeDuplicates { $0 == $1 }
             .sink { record.captions.append(Caption(at: now(), confirmed: $0, uncertain: $1)) }
 
+        let muting = trial.muteAt.map { at in
+            Task { @MainActor in
+                try? await Task.sleep(for: .seconds(at - now()))
+                state.isMuted = true
+                manager.stopListeningAfterCommand()
+                while manager.isRunning, !Task.isCancelled { try? await Task.sleep(for: .milliseconds(10)) }
+                record.closedAt = now()
+            }
+        }
         let cpu0 = MemoryProbe.cpuMs()
         let feeder = Self.feed(trial.audio, rate: trial.rate, to: sink)
         if let from = trial.mediaFrom, from > 0 {
@@ -427,6 +522,19 @@ final class OpenMicRigTests: XCTestCase {
         record.seconds = now()
         watcher.cancel()
         liveWords.cancel()
+        holds.cancel()
+        if let work {
+            record.heldMs = held
+            JarvisOrchestrator.shared.voiceHoldHeardNothingForBenson()
+            JarvisOrchestrator.shared.setRunningTaskInTests(nil)
+            work.cancel()
+        }
+        if let muting {
+            muting.cancel()
+            await muting.value
+            state.isMuted = false
+            _ = await manager.startWithoutMicrophone(format: AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 48_000, channels: 1, interleaved: false)!)
+        }
         record.cloudCalls = RefusingProtocol.calls.withLock { $0 }
         if let start = state.recentLog.lastIndex(where: { $0.contains(marker) }) {
             record.log = Array(state.recentLog[(start + 1)...])

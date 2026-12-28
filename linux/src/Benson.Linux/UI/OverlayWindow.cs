@@ -6,6 +6,7 @@ using Avalonia.Media;
 using Avalonia.Platform;
 using Avalonia.Threading;
 using Benson.Core.Brain;
+using Benson.Core.Ink;
 using Benson.Core.Models;
 using Benson.Core.State;
 using Path = Avalonia.Controls.Shapes.Path;
@@ -20,13 +21,17 @@ namespace Benson.Linux.UI;
 internal sealed class OverlayWindow : Window
 {
     private readonly Screen _screen;
+    private readonly AppState _state;
+    private readonly InkView _ink = new();
+    private readonly InkPageStore _pages = new();
     private readonly Canvas _canvas = new() { IsHitTestVisible = false };
     private readonly Path _cursor;
     private readonly Ellipse _ring = new() { Stroke = UiKit.Hex("#FF2A8CFA"), StrokeThickness = 2 };
 
-    public OverlayWindow(Screen screen)
+    public OverlayWindow(Screen screen, AppState state)
     {
         _screen = screen;
+        _state = state;
         Title = "Benson Overlay";
         SystemDecorations = SystemDecorations.None;
         CanResize = false;
@@ -50,8 +55,9 @@ internal sealed class OverlayWindow : Window
             StrokeThickness = 1.4,
             IsVisible = false
         };
-        Content = new Panel { Children = { _canvas }, IsHitTestVisible = false };
+        Content = new Panel { Children = { _ink, _canvas }, IsHitTestVisible = false };
         WindowHints.SetWindowType(this, "NOTIFICATION");
+        WindowHints.KeepOnEveryDesktop(this);
         Opened += (_, _) => WindowHints.SetClickThrough(this, true);
     }
 
@@ -60,87 +66,33 @@ internal sealed class OverlayWindow : Window
     private Point Local(double gx, double gy) =>
         new((gx - _screen.Bounds.X) / _screen.Scaling, (gy - _screen.Bounds.Y) / _screen.Scaling);
 
-    private static Color ParseColor(string? hex, HUDDrawingKind kind)
+    /// <summary>The ink of the drawings on this monitor. It goes on by itself, whatever else is on the layer.</summary>
+    private bool RenderInk(IReadOnlyList<HUDDrawing> drawings)
     {
-        string h = (hex ?? string.Empty).Trim().ToLowerInvariant();
-        return h switch
+        double scale = _screen.Scaling;
+        var bounds = Bounds_;
+        var area = bounds.InsetBy(-80, -80);
+        var here = drawings.Where(d => area.Contains(d.X, d.Y)).Select(d => d with
         {
-            "red" => Color.Parse("#FFFF4D4F"),
-            "blue" => Color.Parse("#FF3B82F6"),
-            "green" => Color.Parse("#FF22C55E"),
-            "yellow" => Color.Parse("#FFFACC15"),
-            "orange" => Color.Parse("#FFFB923C"),
-            "purple" => Color.Parse("#FFA855F7"),
-            _ when h.StartsWith('#') && Color.TryParse(h, out var c) => c,
-            _ => kind == HUDDrawingKind.Highlight ? Color.Parse("#FFFACC15") : Color.Parse("#FFFF4D4F")
-        };
+            X = (d.X - bounds.X) / scale,
+            Y = (d.Y - bounds.Y) / scale,
+            EndX = (d.EndX - bounds.X) / scale,
+            EndY = (d.EndY - bounds.Y) / scale,
+            Width = d.Width / scale,
+            Height = d.Height / scale
+        }).ToList();
+        double? Luminance(RectD r) =>
+            _state.RegionLuminanceSampler?.Invoke(new RectD(bounds.X + r.X * scale, bounds.Y + r.Y * scale, r.Width * scale, r.Height * scale));
+        if (_pages.Update(here, new SizeD(bounds.Width / scale, bounds.Height / scale), InkView.TextSize, Luminance))
+            _ink.Show(_pages.Page, _pages.CameFrom, _state.KeepsStill);
+        return here.Count > 0;
     }
 
     public bool Render(IReadOnlyList<HUDDrawing> drawings, PointD? cursor, GuideStepItem? guideStep, string guideLabel, PendingConfirmation? pending, double? pressed = null)
     {
         _canvas.Children.Clear();
         var area = Bounds_.InsetBy(-80, -80);
-        bool any = false;
-        foreach (var d in drawings)
-        {
-            if (!area.Contains(d.X, d.Y)) continue;
-            any = true;
-            var color = ParseColor(d.ColorHex, d.Kind);
-            var brush = new SolidColorBrush(color);
-            var p = Local(d.X, d.Y);
-            double w = Math.Max(24, d.Width / _screen.Scaling), h = Math.Max(24, d.Height / _screen.Scaling);
-            switch (d.Kind)
-            {
-                case HUDDrawingKind.Circle:
-                case HUDDrawingKind.Ripple:
-                {
-                    var e = new Ellipse { Width = w, Height = h, Stroke = brush, StrokeThickness = 2.4 };
-                    Canvas.SetLeft(e, p.X - w / 2);
-                    Canvas.SetTop(e, p.Y - h / 2);
-                    _canvas.Children.Add(e);
-                    if (!string.IsNullOrWhiteSpace(d.Label)) AddChip(d.Label!, color, p.X, Math.Max(20, p.Y - h / 2 - 24));
-                    break;
-                }
-                case HUDDrawingKind.Box:
-                case HUDDrawingKind.Highlight:
-                {
-                    var r = new Rectangle
-                    {
-                        Width = w,
-                        Height = h,
-                        RadiusX = 8,
-                        RadiusY = 8,
-                        Stroke = d.Kind == HUDDrawingKind.Box ? brush : null,
-                        StrokeThickness = 2.4,
-                        Fill = new SolidColorBrush(color, d.Kind == HUDDrawingKind.Highlight ? 0.28 : 0.06)
-                    };
-                    Canvas.SetLeft(r, p.X);
-                    Canvas.SetTop(r, p.Y);
-                    _canvas.Children.Add(r);
-                    if (!string.IsNullOrWhiteSpace(d.Label)) AddChip(d.Label!, color, p.X + w / 2, Math.Max(20, p.Y - 24));
-                    break;
-                }
-                case HUDDrawingKind.Arrow:
-                case HUDDrawingKind.Line:
-                {
-                    var end = Local(d.EndX ?? d.X + 80, d.EndY ?? d.Y);
-                    var line = new Line { StartPoint = p, EndPoint = end, Stroke = brush, StrokeThickness = 2.6, StrokeLineCap = PenLineCap.Round };
-                    _canvas.Children.Add(line);
-                    if (d.Kind == HUDDrawingKind.Arrow)
-                    {
-                        double ang = Math.Atan2(end.Y - p.Y, end.X - p.X);
-                        var a1 = new Point(end.X - 14 * Math.Cos(ang - 0.45), end.Y - 14 * Math.Sin(ang - 0.45));
-                        var a2 = new Point(end.X - 14 * Math.Cos(ang + 0.45), end.Y - 14 * Math.Sin(ang + 0.45));
-                        _canvas.Children.Add(new Polyline { Points = [a1, end, a2], Stroke = brush, StrokeThickness = 2.6, StrokeLineCap = PenLineCap.Round, StrokeJoin = PenLineJoin.Round });
-                    }
-                    if (!string.IsNullOrWhiteSpace(d.Label)) AddChip(d.Label!, color, p.X, Math.Max(20, p.Y - 26));
-                    break;
-                }
-                case HUDDrawingKind.Label:
-                    AddChip(d.Label ?? string.Empty, color, p.X, p.Y);
-                    break;
-            }
-        }
+        bool any = RenderInk(drawings);
 
         if (guideStep is { } step && area.Contains(step.Rect.Center))
         {
@@ -286,7 +238,7 @@ internal sealed class OverlayManager : IDisposable
         Dispatcher.UIThread.Post(() =>
         {
             if (_disposed) return;
-            var drawings = _state.Drawings;
+            var drawings = _state.DrawingsInSight;
             var cursor = _state.CursorOverlay.AgentCursorPoint;
             var step = _guide.IsActive ? _guide.CurrentStep : null;
             var pending = _state.PendingConfirmation;
@@ -299,7 +251,7 @@ internal sealed class OverlayManager : IDisposable
             if (_overlays.Count == 0)
             {
                 foreach (var s in _anyWindow().Screens.All)
-                    _overlays.Add(new OverlayWindow(s));
+                    _overlays.Add(new OverlayWindow(s, _state));
             }
             foreach (var o in _overlays)
             {

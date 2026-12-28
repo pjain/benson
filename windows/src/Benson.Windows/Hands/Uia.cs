@@ -16,7 +16,7 @@ internal static partial class Uia
 
     private const int RuntimeId = 30000, ProcessId = 30002, ControlType = 30003, TypeWord = 30004, Name = 30005, HasFocus = 30008, CanFocus = 30009, IsEnabled = 30010,
         AutomationId = 30011, ClassName = 30012, HelpText = 30013, IsPassword = 30019, WindowHandle = 30020, IsOffscreen = 30022, FrameworkId = 30024, AriaProperties = 30102, ProviderDescription = 30107,
-        Box = 30001, CanInvoke = 30031, HasText = 30040, Value = 30045, ValueIsReadOnly = 30046, Number = 30047, ExpandState = 30070, IsWindowModal = 30077,
+        Box = 30001, CanInvoke = 30031, HasText = 30040, Value = 30045, ValueIsReadOnly = 30046, Number = 30047, Smallest = 30049, Largest = 30050, ExpandState = 30070, IsWindowModal = 30077,
         IsSelected = 30079, ToggleState = 30086, OlderState = 30096, ControllerFor = 30104, IsDialog = 30174;
 
     /// <summary>STATE_SYSTEM_BUSY and STATE_SYSTEM_DEFAULT</summary>
@@ -39,7 +39,7 @@ internal static partial class Uia
     /// <summary>How long an app may take for one answer. A page of thousands of parts needs 0.4 s, and one that is busy may never answer.</summary>
     private const uint AnswerMs = 2500;
 
-    private sealed record Session(IUIAutomation2 Client, IUIAutomationCacheRequest One, IUIAutomationCacheRequest Seen, IUIAutomationCacheRequest SeenWithToolkit, IUIAutomationCacheRequest All, IUIAutomationCacheRequest State, IUIAutomationTreeWalker Walker);
+    private sealed record Session(IUIAutomation2 Client, IUIAutomationCacheRequest One, IUIAutomationCacheRequest Seen, IUIAutomationCacheRequest SeenWithToolkit, IUIAutomationCacheRequest All, IUIAutomationCacheRequest Raw, IUIAutomationCacheRequest State, IUIAutomationTreeWalker Walker);
 
     // Made on a thread of the pool. On the thread of a window every answer would have to wait for that window's messages.
     private static readonly Lazy<Session> Open = new(() => Task.Run(Connect).GetAwaiter().GetResult());
@@ -55,7 +55,7 @@ internal static partial class Uia
         var state = client.CreateCacheRequest();
         state.AddProperty(OlderState);
         state.AddProperty(AriaProperties);
-        return new Session(client, Request(ThisOne, client.ControlViewCondition), Request(Whole, seen), Request(Whole, seen, FrameworkId), Request(Whole, client.ControlViewCondition), state, client.ControlViewWalker);
+        return new Session(client, Request(ThisOne, client.ControlViewCondition), Request(Whole, seen), Request(Whole, seen, FrameworkId), Request(Whole, client.ControlViewCondition), Request(Whole, client.RawViewCondition), state, client.ControlViewWalker);
 
         IUIAutomationCacheRequest Request(int scope, IUIAutomationCondition filter, params int[] more)
         {
@@ -79,6 +79,14 @@ internal static partial class Uia
         var root = Tree(top, KeyOf(top) ?? window.ToString(), leaveOut);
         onChromium?.Invoke(IsChromium(top, 3));
         return root;
+    }
+
+    /// <summary>Everything in a window, also what is off screen, with the boxes that hold a paragraph or a post together.</summary>
+    public static ControlNode ReadWhole(IntPtr window)
+    {
+        var s = Open.Value;
+        var top = s.Client.ElementFromHandle(window).BuildUpdatedCache(s.Raw);
+        return Tree(top, KeyOf(top) ?? window.ToString(), null);
     }
 
     private static bool IsChromium(IUIAutomationElement e, int levels) =>
@@ -141,12 +149,19 @@ internal static partial class Uia
             IsSelected = Get(e, IsSelected) as bool?,
             IsExpanded = Get(e, ExpandState) is int state and >= 0 and <= 2 ? state != 0 : null,
             Number = Get(e, Number) as double?,
+            AskRange = type == UiaType.Spinner ? () => RangeOf(e) : null,
             CanInvoke = Get(e, CanInvoke) is true,
             HasText = Get(e, HasText) is true,
             Window = e.CachedNativeWindowHandle,
             Key = key ?? KeyOf(e) ?? string.Empty,
             Handle = e
         };
+    }
+
+    private static (double Min, double Max)? RangeOf(IUIAutomationElement e)
+    {
+        try { return e.GetCurrentPropertyValue(Smallest) is double min && e.GetCurrentPropertyValue(Largest) is double max && double.IsFinite(min) && double.IsFinite(max) ? (min, max) : null; }
+        catch { return null; } // the window is read without it
     }
 
     /// <summary>Null when the control does not say. Without asking like this, one that cannot be switched would read as neither on nor off.</summary>
@@ -208,29 +223,40 @@ internal static partial class Uia
     }
 
     /// <summary>
-    /// The controls of a page that are below what can be seen of it. Goes through the page from top to bottom and stops
-    /// when there are enough, because a long page has thousands.
+    /// The controls of a page that are outside what can be seen of it. Goes down through the page and stops when there are
+    /// enough, because a long page has thousands. Then it goes up from where the visible part begins.
     /// </summary>
-    public static List<ControlNode> Below(ControlNode page, double bottom, int atMost, int atMostMs)
+    public static List<ControlNode> OutsideView(ControlNode page, RectD view, int atMostBelow, int atMostAbove, int atMostMs)
     {
-        var found = new List<ControlNode>();
+        List<ControlNode> below = [], above = [];
+        var passed = new Stack<(ControlNode Node, int Depth)>();
         long end = Environment.TickCount64 + atMostMs;
-        double top = page.Box?.Top ?? 0;
-        Walk(page, 0);
-        return found;
+        Down(page, 0);
+        while (passed.TryPop(out var last) && above.Count < atMostAbove && Environment.TickCount64 <= end) Up(last.Node, last.Depth);
+        return [.. below, .. above];
 
-        void Walk(ControlNode around, int depth)
+        void Down(ControlNode around, int depth)
         {
             if (depth > 60) return;
             foreach (var child in ChildrenOf(around))
             {
-                if (found.Count >= atMost || Environment.TickCount64 > end) return;
+                if (below.Count >= atMostBelow || Environment.TickCount64 > end) return;
                 // Above what can be seen, and so is all that is in it.
-                if (child.Box is { } box && box.Bottom <= top) continue;
-                if (child.IsOffscreen && child.Box?.Top >= bottom - 6 && ControlTree.IsControl(child)) found.Add(child);
-                else if (child.Type is not (UiaType.Text or UiaType.Image or UiaType.Button or UiaType.Edit)) Walk(child, depth + 1);
+                if (child.Box is { } box && box.Bottom <= view.Y) passed.Push((child, depth + 1));
+                else if (child is { IsOffscreen: true, Box: { } at } && ControlTree.IsBelow(at, view) && ControlTree.IsControl(child)) below.Add(child);
+                else if (HasParts(child)) Down(child, depth + 1);
             }
         }
+
+        void Up(ControlNode node, int depth)
+        {
+            if (above.Count >= atMostAbove || Environment.TickCount64 > end) return;
+            if (ControlTree.IsControl(node)) above.Add(node);
+            else if (HasParts(node) && depth <= 60)
+                foreach (var child in Enumerable.Reverse(ChildrenOf(node))) Up(child, depth + 1);
+        }
+
+        static bool HasParts(ControlNode n) => n.Type is not (UiaType.Text or UiaType.Image or UiaType.Button or UiaType.Edit);
     }
 
     /// <summary>

@@ -3,8 +3,8 @@ import Foundation
 import XCTest
 @testable import JarvisCore
 
-/// Waiting for pages after a navigation, going straight to search results, toggles that already show the
-/// requested state, and the local click model's speed and experiment rules.
+/// Waiting for pages after a navigation, going straight to search results, and toggles that already show the
+/// requested state.
 final class PageLoadAndToggleTests: XCTestCase {
 
     // MARK: - Page load
@@ -104,52 +104,4 @@ final class PageLoadAndToggleTests: XCTestCase {
         XCTAssertNotNil(ToggleStatePolicy.alreadyDone(intent: mute, title: "Unmute (m)", value: nil, role: "AXButton"))
         XCTAssertNil(ToggleStatePolicy.alreadyDone(intent: mute, title: "Mute (m)", value: nil, role: "AXButton"))
     }
-
-    // MARK: - Local click model speed and experiment
-
-    func testListIsSkippedWhenNothingRelates() {
-        let youtube = ["Search", "Home", "Shorts", "Subscriptions", "You", "Sign in", "Settings"]
-        XCTAssertFalse(LocalClickPolicy.listMightContain(target: "Pause (k)", labels: youtube))
-        XCTAssertTrue(LocalClickPolicy.listMightContain(target: "Pause (k)", labels: youtube + ["Play (k)"]))
-        XCTAssertTrue(LocalClickPolicy.listMightContain(target: "the gear icon", labels: ["Settings"]))
-        XCTAssertTrue(LocalClickPolicy.listMightContain(target: "Subscription", labels: youtube))
-        XCTAssertTrue(LocalClickPolicy.listMightContain(target: "the button", labels: youtube))
-    }
-
-    func testExperimentAgreement() {
-        let save = CGRect(x: 500, y: 300, width: 100, height: 30)
-        XCTAssertEqual(LocalClickPolicy.agree(normalID: 4, normalPoint: save.center, localID: 4, localPoint: CGPoint(x: 0, y: 0)), true)
-        XCTAssertEqual(LocalClickPolicy.agree(normalRect: save, normalPoint: save.center, localPoint: CGPoint(x: 510, y: 310)), true)
-        XCTAssertEqual(LocalClickPolicy.agree(normalPoint: CGPoint(x: 100, y: 100), localPoint: CGPoint(x: 105, y: 104)), true)
-        XCTAssertEqual(LocalClickPolicy.agree(normalRect: save, normalPoint: save.center, localPoint: CGPoint(x: 300, y: 310)), false)
-        XCTAssertNil(LocalClickPolicy.agree(normalPoint: nil, localPoint: CGPoint(x: 1, y: 1)))
-    }
-
-    func testExperimentLogLine() {
-        var r = ClickPathRecord(op: "press", path: .localList, ms: 420, localConfidence: 0.97, target: "Save")
-        r.experiment = true
-        r.normalPath = .accessibility
-        r.normalMs = 1
-        r.localPath = .localList
-        r.localMs = 410
-        r.agree = true
-        r.phases = "list 400 ms"
-        XCTAssertEqual(
-            ClickPathLog.line(r),
-            "press local-list 420 ms, conf 0.97, list 400 ms, normal accessibility 1 ms vs local local-list 410 ms, agree \"Save\""
-        )
-        let data = try? JSONEncoder().encode(r)
-        let back = data.flatMap { try? JSONDecoder().decode(ClickPathRecord.self, from: $0) }
-        XCTAssertEqual(back, r)
-    }
-
-    func testImageSizesAndListCap() {
-        XCTAssertEqual(LocalClickPolicy.firstLookMaxPixels, 600_000)
-        XCTAssertEqual(LocalClickPolicy.closeUpMaxPixels, 200_000)
-        XCTAssertEqual(LocalClickList.maxItems, 60)
-    }
-}
-
-private extension CGRect {
-    var center: CGPoint { CGPoint(x: midX, y: midY) }
 }

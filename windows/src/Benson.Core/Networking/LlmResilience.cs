@@ -5,6 +5,7 @@ using System.Text;
 using System.Text.Json;
 using Benson.Core.Models;
 using Benson.Core.Security;
+using Benson.Core.State;
 
 namespace Benson.Core.Networking;
 
@@ -427,14 +428,15 @@ public static class LlmRetryPolicy
             switch (llm.Kind)
             {
                 case LLMClientErrorKind.HttpError:
-                    if (BodySaysDoNotRetry(llm.Detail))
+                    // Nobody fits what OpenRouter was asked for: waiting changes nothing.
+                    if (BodySaysDoNotRetry(llm.Detail) || OpenRouterRouting.IsNoMatchingProviderError(llm.Detail))
                         return false;
                     if (hint?.ShouldRetry is { } should)
                         return should;
                     return IsRetryableStatus(llm.StatusCode ?? 0);
 
                 case LLMClientErrorKind.ServerStreamError:
-                    if (BodySaysDoNotRetry(llm.Detail))
+                    if (BodySaysDoNotRetry(llm.Detail) || OpenRouterRouting.IsNoMatchingProviderError(llm.Detail))
                         return false;
                     string errType = (llm.ErrorType ?? string.Empty).Trim().ToLowerInvariant();
                     return errType is "overloaded_error"
@@ -635,6 +637,7 @@ public enum LlmErrorKind
     Billing,
     Permission,
     ModelNotFound,
+    NoMatchingProvider,
     RateLimited,
     Overloaded,
     ServerError,
@@ -736,6 +739,8 @@ public static class LlmErrorClassifier
                     string msg = llm.Detail ?? llm.Message;
                     if (LlmRetryPolicy.BodySaysDoNotRetry(msg))
                         return LlmErrorKind.Billing;
+                    if (OpenRouterRouting.IsNoMatchingProviderError(msg))
+                        return LlmErrorKind.NoMatchingProvider;
                     return (llm.ErrorType ?? string.Empty).Trim().ToLowerInvariant() switch
                     {
                         "overloaded_error" => LlmErrorKind.Overloaded,
@@ -757,6 +762,8 @@ public static class LlmErrorClassifier
 
                     if (LlmRetryPolicy.BodySaysDoNotRetry(body) || status == 402)
                         return LlmErrorKind.Billing;
+                    if (status is 404 or 503 && OpenRouterRouting.IsNoMatchingProviderError(body))
+                        return LlmErrorKind.NoMatchingProvider;
 
                     return status switch
                     {
@@ -812,7 +819,8 @@ public static class LlmErrorClassifier
     public static LlmErrorPresentation Present(
         Exception error,
         string? provider,
-        bool actionsAlreadyRan = false)
+        bool actionsAlreadyRan = false,
+        OpenRouterRouting routing = default)
     {
         var kind = KindOf(error);
         string name = string.IsNullOrWhiteSpace(provider) ? "The model provider" : provider.Trim();
@@ -823,7 +831,7 @@ public static class LlmErrorClassifier
             case LlmErrorKind.MissingKey:
                 return new LlmErrorPresentation(
                     kind,
-                    "No API key saved. Add one in Benson's settings.",
+                    $"No API key saved. Add one in {AssistantName.Current}'s settings.",
                     "Add Key",
                     LlmErrorAction.OpenSettings);
 
@@ -855,24 +863,27 @@ public static class LlmErrorClassifier
                     "Open Settings",
                     LlmErrorAction.OpenSettings);
 
+            case LlmErrorKind.NoMatchingProvider:
+                return new LlmErrorPresentation(kind, routing.NoMatchingProviderMessage, "Open Settings", LlmErrorAction.OpenSettings);
+
             case LlmErrorKind.RateLimited:
                 return new LlmErrorPresentation(
                     kind,
-                    $"{name} is rate limiting your key. Benson already retried, so wait a few seconds and try again.",
+                    $"{name} is rate limiting your key. {AssistantName.Current} already retried, so wait a few seconds and try again.",
                     retryLabel,
                     LlmErrorAction.Retry);
 
             case LlmErrorKind.Overloaded:
                 return new LlmErrorPresentation(
                     kind,
-                    $"{name} is overloaded right now. Benson already retried, so try again in a moment.",
+                    $"{name} is overloaded right now. {AssistantName.Current} already retried, so try again in a moment.",
                     retryLabel,
                     LlmErrorAction.Retry);
 
             case LlmErrorKind.ServerError:
                 return new LlmErrorPresentation(
                     kind,
-                    $"{name} had a server error. Benson already retried, so try again in a moment.",
+                    $"{name} had a server error. {AssistantName.Current} already retried, so try again in a moment.",
                     retryLabel,
                     LlmErrorAction.Retry);
 
@@ -893,7 +904,7 @@ public static class LlmErrorClassifier
             case LlmErrorKind.Network:
                 return new LlmErrorPresentation(
                     kind,
-                    $"Benson could not reach {name}. Check your connection and try again.",
+                    $"{AssistantName.Current} could not reach {name}. Check your connection and try again.",
                     retryLabel,
                     LlmErrorAction.Retry);
 
@@ -947,7 +958,7 @@ public static class LlmErrorClassifier
             case LlmErrorKind.InvalidOutput:
                 return new LlmErrorPresentation(
                     kind,
-                    "The model sent a reply Benson could not read. Try again.",
+                    $"The model sent a reply {AssistantName.Current} could not read. Try again.",
                     retryLabel,
                     LlmErrorAction.Retry);
 
@@ -1039,7 +1050,8 @@ public sealed record LlmFallbackTarget(
             OnIgnoreKnown: payload.OnIgnoreKnown,
             HoldsHowTo: payload.HoldsHowTo,
             MoreRoom: payload.MoreRoom,
-            ActsAtOnce: payload.ActsAtOnce);
+            ActsAtOnce: payload.ActsAtOnce,
+            SwitchedOff: payload.SwitchedOff);
     }
 }
 

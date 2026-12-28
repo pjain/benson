@@ -110,7 +110,7 @@ struct VoiceSettingsPage: View {
             } label: {
                 SettingLabel(
                     title: "Keep listening for",
-                    detail: "Counted from the last time you used Benson. After that, say its name again. \u{201C}Sleep\u{201D} ends it at once."
+                    detail: "Counted from the last time you used \(AssistantName.current). After that, say its name again. \u{201C}Sleep\u{201D} ends it at once."
                 )
             }
             .accessibilityLabel("Keep listening for")
@@ -144,7 +144,7 @@ struct VoiceSettingsPage: View {
                 } else {
                     ProgressView().controlSize(.small)
                 }
-                Text("Benson already works with the lighter built-in engine and switches over when this finishes.")
+                Text("\(AssistantName.current) already works with the lighter built-in engine and switches over when this finishes.")
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -174,7 +174,7 @@ struct VoiceSettingsPage: View {
             title: "Speech recognition",
             detail: allowed
                 ? "Commands in \(plan.languageName) are recognized on this Mac by Apple's speech recognition. Earlybird hears the wake phrase."
-                : "Commands in \(plan.languageName) need Apple's speech recognition. Allow it so Benson understands them.",
+                : "Commands in \(plan.languageName) need Apple's speech recognition. Allow it so \(AssistantName.current) understands them.",
             detailTint: allowed ? nil : .orange,
             entry: SettingsIndex.voicePack
         ) {
@@ -226,7 +226,7 @@ struct VoiceSettingsPage: View {
         } header: {
             Text("Speech recognition")
         } footer: {
-            Text("Benson ignores talk meant for someone else, needs the wake phrase while media plays, and stops listening while the Mac is locked.")
+            Text("\(AssistantName.current) ignores talk meant for someone else, needs the wake phrase while media plays, and stops listening while the Mac is locked.")
                 .foregroundStyle(.secondary)
         }
     }
@@ -252,20 +252,20 @@ struct VoiceSettingsPage: View {
         if appState.voiceReplyChoice.isParadee {
             switch paradee.state {
             case .downloading:
-                return "Downloading this voice. It is needed once; until then Benson speaks with the macOS system voice."
+                return "Downloading this voice. It is needed once; until then \(AssistantName.current) speaks with the macOS system voice."
             case .failed:
-                return "This voice could not be loaded, so Benson speaks with the macOS system voice. It tries again with the next reply."
+                return "This voice could not be loaded, so \(AssistantName.current) speaks with the macOS system voice. It tries again with the next reply."
             case .idle, .ready:
                 return "Runs on this Mac. Text shows only when there is something to read, such as a link or a list."
             }
         }
         if appState.voiceReplyChoice != .off && DarianTTSPlayer.helperURL(for: appState.voiceReplyChoice) == nil {
-            return "The \(appState.voiceReplyChoice.displayName) voice is not bundled in this build, so Benson speaks with the macOS system voice."
+            return "The \(appState.voiceReplyChoice.displayName) voice is not bundled in this build, so \(AssistantName.current) speaks with the macOS system voice."
         }
         if appState.voiceReplyChoice == .off {
-            return "Benson answers in text. Pick a voice to hear its replies."
+            return "\(AssistantName.current) answers in text. Pick a voice to hear its replies."
         }
-        return "Benson speaks its replies. Text shows only when there is something to read, such as a link or a list."
+        return "\(AssistantName.current) speaks its replies. Text shows only when there is something to read, such as a link or a list."
     }
 
     /// True when this build has no voice besides the system one, so spoken replies are a plain switch.
@@ -303,8 +303,8 @@ struct VoiceSettingsPage: View {
                 SettingsToggleWithAccessory(
                     title: "Speak replies",
                     detail: appState.voiceReplyChoice == .off
-                        ? "Benson answers in a card only."
-                        : "Benson reads its replies aloud with the macOS system voice. Add an Enhanced or Premium voice in Accessibility > Spoken Content for a more natural sound.",
+                        ? "\(AssistantName.current) answers in a card only."
+                        : "\(AssistantName.current) reads its replies aloud with the macOS system voice. Add an Enhanced or Premium voice in Accessibility > Spoken Content for a more natural sound.",
                     isOn: Binding(
                         get: { appState.voiceReplyChoice != .off },
                         set: { appState.voiceReplyChoice = $0 ? .system : .off }
@@ -353,7 +353,7 @@ struct VoiceSettingsPage: View {
 
             SettingsToggle(
                 title: "Sound chimes",
-                detail: "Subtle sounds when Benson wakes, finishes a task or needs you to confirm.",
+                detail: "Subtle sounds when \(AssistantName.current) wakes, finishes a task or needs you to confirm. Reminders always make one.",
                 isOn: $appState.enableChimes,
                 entry: SettingsIndex.soundChimes
             )
@@ -391,7 +391,7 @@ struct VoiceSettingsPage: View {
             } label: {
                 SettingLabel(
                     title: "Microphone",
-                    detail: "The input Benson listens on. On System Default, Benson uses the Mac's own mic while AirPods or other Bluetooth headphones are connected, so they keep full-quality sound."
+                    detail: "The input \(AssistantName.current) listens on. On System Default, \(AssistantName.current) uses the Mac's own mic while AirPods or other Bluetooth headphones are connected, so they keep full-quality sound."
                 )
             }
             .settingAnchor(SettingsIndex.microphone)
@@ -413,11 +413,11 @@ struct VoiceSettingsPage: View {
         if !appState.speakerStatusNote.isEmpty {
             return appState.speakerStatusNote
         }
-        let kept = "Benson only acts on your voice. It keeps a tiny fingerprint of it on this Mac, never the audio."
+        let kept = "\(AssistantName.current) only acts on your voice. It keeps a tiny fingerprint of it on this Mac, never the audio."
         if appState.voiceIDRecordings > 0 {
             return "Set up with \(appState.voiceIDRecordings) recordings. \(kept)"
         }
-        return appState.isSpeakerEnrolled ? "Not set up for this microphone yet. \(kept)" : kept
+        return appState.isSpeakerEnrolled ? "Set up with another microphone. It works best when you set it up with this one too. \(kept)" : kept
     }
 
     private var enhancerStatusIsWarning: Bool {
@@ -450,7 +450,10 @@ struct VoiceSettingsPage: View {
                 }
             }
         } header: {
-            Text("Voice ID (Beta)")
+            Text("Voice ID (Experimental)")
+        } footer: {
+            Text("It can miss you, or let someone else through, most of all in a noisy room. Don\u{2019}t rely on it to keep others out.")
+                .foregroundStyle(.secondary)
         }
     }
 

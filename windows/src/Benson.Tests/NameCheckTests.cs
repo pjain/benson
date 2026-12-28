@@ -409,6 +409,37 @@ public sealed class NameCheckTests
         Assert.That(rig.State.IsSessionAwake, Is.True);
     }
 
+    /// <summary>"What should the message say?" "Say it's from you, Benson, as a test": an answer is never judged as talk about Benson.</summary>
+    [Test]
+    [CancelAfter(60_000)]
+    public async Task WhatIsSaidAfterBensonsOwnQuestionIsTheAnswer()
+    {
+        using var rig = new Rig(turn => turn == 1 ? """{"say":"What should the message say?","actions":[],"more_steps":false}""" : Finished, _ => Task.FromResult(About));
+        rig.Brain.HandleUserCommand("write a message to Anna");
+        await rig.Resting();
+        Assert.That(rig.Replies.Last(), Is.EqualTo("What should the message say?"));
+
+        rig.Say("Benson basically clicks things for you");
+        await Until(() => rig.Tasks.Count == 2, "the answer is taken");
+        await rig.Resting();
+        Assert.That(rig.Jev.Requests, Is.Empty);
+        Assert.That(rig.Replies.Last(), Does.Contain("as you asked"));
+
+        // That was no question, so what comes next is judged as ever.
+        rig.Say("Benson basically clicks things for you");
+        await Until(() => !rig.Jev.Requests.IsEmpty, "the sentence is judged");
+        await rig.Resting();
+    }
+
+    [Test]
+    public void OnlyForAMomentIsItTheAnswer()
+    {
+        var asked = DateTimeOffset.UtcNow;
+        Assert.That(JarvisOrchestrator.IsAnswer(asked, asked.AddSeconds(7)), Is.True);
+        Assert.That(JarvisOrchestrator.IsAnswer(asked, asked.AddSeconds(60)), Is.False, "too long ago");
+        Assert.That(JarvisOrchestrator.IsAnswer(null, asked), Is.False, "nothing was asked");
+    }
+
     [Test]
     [CancelAfter(60_000)]
     public async Task ASlowAnswerCountsAsSaidToBenson()
@@ -450,6 +481,7 @@ public sealed class NameCheckTests
         await rig.Resting();
         Assert.That(rig.Replies, Has.Count.GreaterThan(0), "typed");
 
+        rig.State.HideReply();
         rig.Replies.Clear();
         rig.Voice.BeginPushToTalkCapture();
         rig.Say("Benson, open the budget file");
@@ -457,8 +489,9 @@ public sealed class NameCheckTests
         await Until(() => !rig.Replies.IsEmpty, "push-to-talk is answered");
         await rig.Resting();
 
+        rig.State.HideReply();
         rig.Replies.Clear();
-        rig.Brain.HandleWatcherTriggeredCommand("Benson, open the budget file", fromUntrustedPlan: true);
+        rig.Brain.HandleLaterCommand("Benson, open the budget file", fromUntrustedPlan: true);
         await rig.Resting();
         Assert.That(rig.Replies, Has.Count.GreaterThan(0), "untrusted");
 
@@ -553,7 +586,8 @@ public sealed class NameCheckTests
         Assert.That(rig.State.IsSessionAwake, Is.EqualTo(wasAwake));
         Assert.That(rig.Replies, Is.Empty);
         Assert.That(rig.Sounds.Played, Is.Empty);
-        Assert.That(rig.Tasks, Has.Count.EqualTo(1));
+        // Said at once, it is heard and judged together with the sentence, and all of it is dropped.
+        Assert.That(rig.Tasks.Select(t => (t.Actions, t.Outcome)), Has.All.Matches<(int Actions, TaskRunOutcome Outcome)>(t => t.Actions == 0 && t.Outcome is TaskRunOutcome.Stopped or TaskRunOutcome.Cancelled));
     }
 
     [Test]
@@ -563,6 +597,7 @@ public sealed class NameCheckTests
         var first = Later();
         var second = Later();
         using var rig = new Rig(_ => Finished, sentence => sentence.StartsWith("Benson") ? first.Task : second.Task);
+        rig.Voice.Joining = null; // Two sentences that are not heard as one.
         rig.Say("Benson basically clicks things for you");
         rig.Say("click the second link");
         await Until(() => rig.Jev.Requests.Count == 2, "both are judged");
@@ -581,6 +616,7 @@ public sealed class NameCheckTests
     {
         var verdict = Later();
         using var rig = new Rig(_ => Finished, sentence => sentence.Contains("clicks things") ? verdict.Task : Task.FromResult(Said));
+        rig.Voice.Joining = null; // Two sentences that are not heard as one.
         rig.Say("Benson basically clicks things for you");
         rig.Partial("Benson, open the");
         verdict.SetResult(About);
@@ -647,10 +683,11 @@ public sealed class NameCheckTests
         Assert.That(rig.State.IsSessionAwake, Is.True);
     }
 
+    /// <summary>The answer to the older words waits until it is known who the newer ones are for.</summary>
     [TestCase(Said, 2)]
     [TestCase(About, 1)]
     [CancelAfter(60_000)]
-    public async Task ANamedNoteWhoseTaskEndsWhileItIsJudgedIsTheNextCommand(double answer, int tasks)
+    public async Task ATaskDoesNotEndWhileANamedNoteIsJudged(double answer, int turns)
     {
         var verdict = Later();
         using var firstTurn = new ManualResetEventSlim();
@@ -663,14 +700,41 @@ public sealed class NameCheckTests
         await Until(() => rig.Model.Bodies.Count == 1, "the model is asked");
         rig.Say("Benson, open the budget file");
         firstTurn.Set();
+        await Task.Delay(400);
+        Assert.That(rig.Tasks, Is.Empty);
+        Assert.That(rig.Replies, Is.Empty);
+
+        verdict.SetResult(answer);
         await rig.Resting();
         Assert.That(rig.Tasks, Has.Count.EqualTo(1));
+        Assert.That(rig.Jev.Requests, Has.Count.EqualTo(1), "judged once");
+        Assert.That(rig.Model.Bodies, Has.Count.EqualTo(turns));
+        Assert.That(rig.Model.Bodies.Last().Contains("open the budget file"), Is.EqualTo(answer == Said));
+    }
 
+    /// <summary>A task that fails does not take the note with it.</summary>
+    [TestCase(Said, 2)]
+    [TestCase(About, 1)]
+    [CancelAfter(60_000)]
+    public async Task ANamedNoteWhoseTaskFailsWhileItIsJudgedIsTheNextCommand(double answer, int tasks)
+    {
+        var verdict = Later();
+        using var firstTurn = new ManualResetEventSlim();
+        using var rig = new Rig(turn =>
+        {
+            if (turn > 1) return Finished;
+            firstTurn.Wait(20_000);
+            throw new HttpRequestException(null, null, HttpStatusCode.Unauthorized);
+        }, _ => verdict.Task);
+        rig.Brain.HandleUserCommand("sort the notes on this page by date");
+        await Until(() => rig.Model.Bodies.Count == 1, "the model is asked");
+        rig.Say("Benson, open the budget file");
+        firstTurn.Set();
+        await Until(() => !rig.Brain.HasRunningTask, "it failed");
         verdict.SetResult(answer);
         await Task.Delay(300);
         await rig.Resting();
         Assert.That(rig.Tasks, Has.Count.EqualTo(tasks));
-        Assert.That(rig.Jev.Requests, Has.Count.EqualTo(1), "judged once");
         Assert.That(rig.Model.Bodies.Last().Contains("open the budget file"), Is.EqualTo(answer == Said));
     }
 
@@ -756,7 +820,12 @@ public sealed class NameCheckTests
     internal sealed class SoundLog : ISoundCuePlayer
     {
         public ConcurrentQueue<SoundCue> Played { get; } = new();
-        public void Play(SoundCue cue) => Played.Enqueue(cue);
+        public ConcurrentQueue<SoundCue> Awaited { get; } = new();
+        public void Play(SoundCue cue, bool isAwaited = false)
+        {
+            Played.Enqueue(cue);
+            if (isAwaited) Awaited.Enqueue(cue);
+        }
         public void Dispose() { }
     }
 
@@ -765,8 +834,12 @@ public sealed class NameCheckTests
     {
         public TaskCompletionSource<string> Answer { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public bool IsBusy { get; private set; }
-        /// <summary>Set, it hears this at once.</summary>
+        /// <summary>Set, it hears this at once, or after <see cref="TakesMs"/>.</summary>
         public string? Hears { get; set; }
+        public int TakesMs { get; set; }
+        public int Passes;
+        /// <summary>How much audio each pass was given.</summary>
+        public List<int> Samples { get; } = [];
         public bool IsModelDownloaded => isInstalled;
         public bool IsLoadedInRam => isInstalled;
         public Task<bool> WarmLoadIfInstalledAsync(CancellationToken ct = default) => Task.FromResult(isInstalled);
@@ -775,11 +848,23 @@ public sealed class NameCheckTests
         public void RemoveDownloadedModel() { }
         public Task<string> TranscribePcm16Async(short[] pcm16k, string wakeWord = "benson", CancellationToken ct = default)
         {
-            if (Hears is { } heard) return Task.FromResult(heard);
+            lock (Samples) Samples.Add(pcm16k.Length);
+            if (Hears is { } heard)
+            {
+                Interlocked.Increment(ref Passes);
+                return TakesMs == 0 ? Task.FromResult(heard) : Task.Delay(TakesMs, ct).ContinueWith(_ => heard, TaskScheduler.Default);
+            }
             IsBusy = true;
             return Answer.Task;
         }
         public void Dispose() { }
+    }
+
+    /// <summary>A second of sound, so there is something to write down.</summary>
+    private static void HumTo(WakeAndSttController voice)
+    {
+        var frame = Enumerable.Range(0, 1_600).Select(i => (short)(8_000 * Math.Sin(i * 0.17))).ToArray();
+        for (int i = 0; i < 10; i++) voice.HandleAudioFrame16k([], frame);
     }
 
     /// <summary>The listening part alone.</summary>
@@ -823,12 +908,7 @@ public sealed class NameCheckTests
         public void Partial(string text) => Voice.HandleTranscriptForTest(text, isFinal: false);
         public void Say(string text) => Voice.HandleTranscriptForTest(text, isFinal: true);
 
-        /// <summary>A second of sound, so there is something to write down.</summary>
-        public void Hum()
-        {
-            var frame = Enumerable.Range(0, 1_600).Select(i => (short)(8_000 * Math.Sin(i * 0.17))).ToArray();
-            for (int i = 0; i < 10; i++) Voice.HandleAudioFrame16k([], frame);
-        }
+        public void Hum() => HumTo(Voice);
 
         public void Dispose()
         {
@@ -843,12 +923,12 @@ public sealed class NameCheckTests
     {
         private readonly TempFolder _folder = new();
         private readonly EarlybirdLocalStt _earlybird;
-        private readonly LocalWatcherManager _watcher;
         private readonly GuideModeController _guide;
 
         public Rig(Func<int, string> plan, Func<string, Task<double>>? judge, bool streams = true, HeadlessRunTests.StubAx? ax = null,
-            HelperModelChoice helper = HelperModelChoice.Jev)
+            HelperModelChoice helper = HelperModelChoice.Jev, HeadlessRunTests.StubTools? tools = null)
         {
+            Tools = tools ?? new();
             Model = new HeadlessRunTests.FakeModelServer(plan) { Streams = streams };
             Jev = new StubJev(judge ?? (_ => Task.FromResult(About)));
             var secrets = new InMemorySecretStore();
@@ -863,14 +943,13 @@ public sealed class NameCheckTests
             var overlay = new HeadlessOverlayHost();
             var pack = new SlowVoicePack(isInstalled: false);
             _earlybird = new EarlybirdLocalStt { OverrideModelDirectory = _folder.Path };
-            _watcher = new LocalWatcherManager(State, vision, Sounds);
             _guide = new GuideModeController(State, vision, Sounds, overlay);
             JarvisOrchestrator? brain = null;
             Voice = new WakeAndSttController(
-                State, new VoiceTurnPolicyTests.FakeAudioCaptureService(), _earlybird, pack, new VoiceTurnPolicyTests.FakeSileroVad(),
+                State, Microphone, _earlybird, pack, new VoiceTurnPolicyTests.FakeSileroVad(),
                 new VoiceTurnPolicyTests.FakeWindowsSpeechEngine(), Sounds, hasRunningTask: () => brain?.HasRunningTask ?? false);
             Brain = brain = new JarvisOrchestrator(
-                State, secrets, Safety, new ActionJournal(), new JarvisMemoryStore(Path.Combine(_folder.Path, "memory.md")), _watcher, _guide,
+                State, secrets, Safety, new ActionJournal(), new JarvisMemoryStore(Path.Combine(_folder.Path, "memory.md")), _guide,
                 ax ?? new HeadlessRunTests.StubAx(), Input, vision, new UnavailableScreenRecorder(), Tools, pack, _earlybird,
                 new SilentTtsPlayer(), Sounds, overlay,
                 Voice.ConsumeLatestCommandWav, Voice.ResetForConfirmation, Voice.MarkEmergencyStop, Voice.OpenMicStillInUse, Voice.ForceSleep,
@@ -884,12 +963,15 @@ public sealed class NameCheckTests
                 Gemini = new GeminiDecisionClient(new HttpClient(Jev)),
                 LooksAtTheEnd = false
             };
+            Voice.Joining = Brain.CommandJoining;
+            Brain.SecondsSinceLastWord = Voice.SecondsSinceLastWord;
             Voice.CommandCommitted += (text, open) => Brain.HandleUserCommand(text, open);
             Voice.SteeringNoteReceived += (text, open) => Brain.InjectSteeringNote(text, open);
-            Voice.SessionSlept += Brain.ClearSessionOnSleep;
+            Voice.SessionSlept += Brain.ForgetOnSleep;
             Voice.ConfirmationResolved += Resolve;
             Voice.EmergencyStopRequested += Brain.EmergencyStop;
             Voice.MessageAnswered += Brain.TakeMessageAnswer;
+            Voice.CardWordsHeard += Brain.TakeCardWords;
             Brain.TaskFinished += Tasks.Enqueue;
             State.PropertyChanged += (_, e) =>
             {
@@ -900,10 +982,11 @@ public sealed class NameCheckTests
         }
 
         public AppState State { get; }
+        public VoiceTurnPolicyTests.FakeAudioCaptureService Microphone { get; } = new();
         public WakeAndSttController Voice { get; }
         public JarvisOrchestrator Brain { get; }
         public SafetyGate Safety { get; } = new();
-        public HeadlessRunTests.StubTools Tools { get; } = new();
+        public HeadlessRunTests.StubTools Tools { get; }
         public HeadlessRunTests.FakeModelServer Model { get; }
         public StubJev Jev { get; }
         public HeadlessRunTests.StubInput Input { get; } = new();
@@ -914,6 +997,7 @@ public sealed class NameCheckTests
 
         public void Partial(string text) => Voice.HandleTranscriptForTest(text, isFinal: false);
         public void Say(string text) => Voice.HandleTranscriptForTest(text, isFinal: true);
+        public void Hum() => HumTo(Voice);
         public void Resolve(bool approved) => Safety.ResolveConfirmation(approved, p => State.PendingConfirmation = p);
 
         public string LogPath()
@@ -934,7 +1018,6 @@ public sealed class NameCheckTests
             Brain.EmergencyStop();
             Brain.Dispose();
             Voice.Dispose();
-            _watcher.Dispose();
             _guide.Dispose();
             _earlybird.Dispose();
             Model.Dispose();

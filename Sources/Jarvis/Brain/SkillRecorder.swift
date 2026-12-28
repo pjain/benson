@@ -134,7 +134,7 @@ public final class SkillRecorder {
         let words = Set(SkillText.words(low))
         if WakeAndSTTManager.isDirectSleepCommand(low, wakeWord: "benson") || VoiceLexicon.active.sleepExact.contains(low) { return true }
         if ScreenRecorderEngine.parseCommand(low) != nil || ElementHintSession.parseOverlayTrigger(low) != nil { return true }
-        if LocalWatcherManager.isCancelWatchersCommand(low) || LocalWatcherManager.parseWatchCommand(low) != nil { return true }
+        if WatchOrder.isStop(low) { return true }
         if JarvisMemoryStore.parseVoiceCommand(low) != nil || JarvisShortcutStore.parseVoiceCommand(low) != nil { return true }
         if PausePolicy.isResumeCommand(low, wakeWord: "benson") { return true }
         return !words.isDisjoint(with: ["session", "listening", "listen", "drawings", "drawing", "background", "effort", "numbers", "benson", "rewind"])

@@ -1,11 +1,10 @@
 import SwiftUI
 
 /// The models Benson downloads to this Mac, with their size on disk and a download or delete button: the voice
-/// pack (speech recognition and speech detection, one row), Voice ID and echo cancellation. The local click
-/// model is under Show advanced. Earlybird and smart turn detection are built in.
+/// pack (speech recognition and speech detection, one row), Voice ID and echo cancellation. Earlybird and smart
+/// turn detection are built in.
 struct LocalModelsSettingsPage: View {
     @ObservedObject var appState: AppState
-    @EnvironmentObject private var navigator: SettingsNavigator
 
     @State private var sizes: [LocalModelKind: Int64] = [:]
     @State private var pendingDelete: PendingDelete?
@@ -44,15 +43,6 @@ struct LocalModelsSettingsPage: View {
             } footer: {
                 Text("Downloaded models use \(LocalModelDisk.formatted(totalDownloaded)). They run offline and cost nothing to use.")
                     .foregroundStyle(.secondary)
-            }
-
-            if LocalClickModelSlot.isAvailable {
-                SettingsAdvancedToggle(page: .localModels)
-                if navigator.isAdvancedExpanded(.localModels) {
-                    Section("Experimental") {
-                        LocalClickModelSection(appState: appState)
-                    }
-                }
             }
         }
         .task(id: sizeKey) {

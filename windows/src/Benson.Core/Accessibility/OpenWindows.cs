@@ -1,4 +1,5 @@
 using System.Globalization;
+using Benson.Core.Abstractions;
 using Benson.Core.Models;
 using Benson.Core.Security;
 
@@ -23,7 +24,7 @@ public sealed record AppToOpen(IReadOnlyCollection<string> Names, string Program
 /// <summary>Which of the open windows is meant when an app is to be opened, so that it comes forward instead of being started again.</summary>
 public static class OpenWindows
 {
-    private const int MostTitles = 8;
+    private const int MostTitles = 8, MostListed = 24;
 
     /// <summary>
     /// The windows of an app. The id of a window says best whose it is: the parts of an office suite all run in one
@@ -61,6 +62,25 @@ public static class OpenWindows
         return rest.Length == 0 || char.IsWhiteSpace(title[name.Length]) && char.GetUnicodeCategory(rest[0]) == UnicodeCategory.DashPunctuation;
     }
 
+    /// <summary>The window that <paramref name="name"/> means: by its title or its app, whole, then in part, then by the words alone. Null when there is none.</summary>
+    public static OpenWindow? Named(string name, IReadOnlyList<OpenWindow> windows)
+    {
+        name = name.Trim();
+        if (name.Length == 0) return null;
+        bool Has(string text) => text.Contains(name, StringComparison.OrdinalIgnoreCase);
+        if ((windows.FirstOrDefault(w => w.Title.Trim().Equals(name, StringComparison.OrdinalIgnoreCase) || w.App.AppName.Equals(name, StringComparison.OrdinalIgnoreCase))
+            ?? windows.FirstOrDefault(w => Has(w.Title))
+            ?? windows.FirstOrDefault(w => Has(w.App.AppName))
+            ?? windows.FirstOrDefault(w => Has($"{w.App.AppName} {w.Title}"))) is { } window) return window;
+
+        // A title can hold a sign that moves (that of a terminal shows a program at work), and a model may put the app behind the title.
+        var wanted = Words(name);
+        return wanted.Length == 0 ? null : windows.FirstOrDefault(w => wanted.All(Words($"{w.App.AppName} {w.Title}").Contains));
+
+        static string[] Words(string text) =>
+            string.Concat(text.ToLowerInvariant().Select(static c => char.IsLetterOrDigit(c) ? c : ' ')).Split(' ', StringSplitOptions.RemoveEmptyEntries);
+    }
+
     public static bool IsPrivate(string title, RunningAppInfo app, IReadOnlySet<string> excluded) =>
         PrivacyAppPolicy.IsSystemSecurityOrSelf(app.ProcessName, app.Pid) ||
         PrivacyAppPolicy.IsPrivacyBlocked(app.AppName, app.ProcessName, excluded) ||
@@ -72,6 +92,25 @@ public static class OpenWindows
     /// </summary>
     public static List<string> TitlesToTell(IEnumerable<OpenWindow> others, IReadOnlySet<string> excluded) =>
         [.. others.Where(w => w.Title.Length > 0 && !SensitiveSiteGuard.IsBrowser(w.App) && !IsPrivate(w.Title, w.App, excluded)).Select(static w => w.Title).Take(MostTitles)];
+
+    /// <summary>
+    /// The windows for the model, a line each. Of a browser only the one in front says which page it shows, as with
+    /// <see cref="TitlesToTell"/>.
+    /// </summary>
+    /// <param name="placementOf">Where a window is; null when the system does not say.</param>
+    public static string Listed(IReadOnlyList<OpenWindow> windows, IntPtr front, Func<IntPtr, WindowPlacement?> placementOf)
+    {
+        if (windows.Count == 0) return "No visible application windows found.";
+        var lines = windows.Take(MostListed).Select((w, i) =>
+        {
+            string title = w.App.MainWindowHandle != front && SensitiveSiteGuard.IsBrowser(w.App) ? "(a page)"
+                : w.Title.Trim() is { Length: > 0 } named ? $"\"{(named.Length > 80 ? named[..80] : named)}\"" : "\"(untitled)\"";
+            string size = placementOf(w.App.MainWindowHandle) is not { } at ? string.Empty
+                : at.IsMinimized ? " (minimized)" : $" ({(int)at.Frame.Width}x{(int)at.Frame.Height})";
+            return $"{i + 1}. {w.App.AppName}: {title}{size}{(w.App.MainWindowHandle == front ? " *in front" : "")}";
+        });
+        return $"OPEN WINDOWS ({windows.Count}), `focus_window` brings one forward:\n{string.Join('\n', lines)}";
+    }
 
     /// <summary>What is said once a window has come forward.</summary>
     public static ToolExecResult CameForward(string name, bool wasInFront, IReadOnlyList<string>? otherTitles = null)

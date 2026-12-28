@@ -365,6 +365,8 @@ public struct ActionStep: Codable, Sendable {
     public let delay_s: Int?
     /// `schedule`: fire at this local clock time ("17:30", "5pm").
     public let at: String?
+    /// `schedule`: comes back on these days, or every `delay_s` (`ScheduleRepeat`).
+    public var repeats: String?
     /// `screen_history`: rolling lookback window in seconds (2 to 10, default 10).
     public let seconds: Int?
     /// `move_file`: destination path for moving/renaming a file or folder.
@@ -375,7 +377,7 @@ public struct ActionStep: Codable, Sendable {
     public let tool: String?
     /// `mcp_call`: optional JSON object string of tool arguments.
     public let arguments_json: String?
-    /// `arrange_window`: layout name ("left", "top_right", "maximize").
+    /// `arrange_window`: layout name ("left", "top_right", "maximize", "full_screen").
     public let layout: String?
     /// `calendar_events`: number of days ahead to query (1 to 30).
     public let days: Int?
@@ -532,6 +534,7 @@ public extension ActionStep {
         )
         step.sensitive = sensitive
         step.until = until
+        step.repeats = repeats
         return step
     }
 }
@@ -730,7 +733,7 @@ public enum LLMClientError: Error, LocalizedError {
 
     public var errorDescription: String? {
         switch self {
-        case .missingAPIKey: return "No API key saved. Open Benson menu to add your Anthropic, OpenAI, or Custom key."
+        case .missingAPIKey: return "No API key saved. Open \(AssistantName.current) menu to add your Anthropic, OpenAI, or Custom key."
         case .invalidEndpoint(let url): return "Invalid Custom endpoint URL: \(url)"
         case .invalidResponse(let detail): return "Invalid model output: \(detail)"
         case .httpError(let code, let body): return "API HTTP \(code): \(body.prefix(240))"
@@ -929,7 +932,7 @@ public struct StreamingActionScanner: Sendable {
 
 /// Incremental Unicode-scalar JSON scanner that extracts decoded text deltas strictly from the
 /// top-level `"say"` string field of a streamed `execute_batch` tool-call payload (ignoring nested
-/// keys inside `"actions"`/`"annotate"` and string values equal to `"say"`).
+/// keys inside `"actions"`/`"annotate"` and string values equal to `"say"`). What it says is `unescaped`.
 public struct StreamingSayScanner: Sendable {
     private enum Phase: Sendable {
         case scanningRoot
@@ -950,11 +953,21 @@ public struct StreamingSayScanner: Sendable {
     private var unicodeDigitsRemaining = 0
     private var unicodeAccumulator: UInt32 = 0
     private var pendingHighSurrogate: UInt16? = nil
+    private var holdsBackslash = false
     private let holdsHowTo: Bool
     private var isHowToValue = false
 
     /// - Parameter holdsHowTo: Words that only tell how something is done come out with the whole reply, not before.
     public init(holdsHowTo: Bool = false) { self.holdsHowTo = holdsHowTo }
+
+    /// Some models escape a quotation mark twice, and then the user would read \"this\".
+    static func unescaped(_ say: String) -> String { say.replacingOccurrences(of: "\\\"", with: "\"") }
+
+    private mutating func add(_ sc: UnicodeScalar, to said: inout String) {
+        if holdsBackslash, sc != "\"" { said.unicodeScalars.append("\\") }
+        holdsBackslash = sc == "\\"
+        if !holdsBackslash { said.unicodeScalars.append(sc) }
+    }
 
     public mutating func feed(_ chunk: String) -> String {
         guard phase != .finished, !chunk.isEmpty else { return "" }
@@ -1062,18 +1075,18 @@ public struct StreamingSayScanner: Sendable {
                                 if (0xDC00...0xDFFF).contains(codeUnit) {
                                     let combined = 0x10000 + ((UInt32(hi) - 0xD800) << 10) + (UInt32(codeUnit) - 0xDC00)
                                     if let scalar = UnicodeScalar(combined) {
-                                        out.unicodeScalars.append(scalar)
+                                        add(scalar, to: &out)
                                     }
                                 } else if (0xD800...0xDBFF).contains(codeUnit) {
                                     pendingHighSurrogate = codeUnit
                                 } else if let scalar = UnicodeScalar(UInt32(codeUnit)) {
-                                    out.unicodeScalars.append(scalar)
+                                    add(scalar, to: &out)
                                 }
                             } else if (0xD800...0xDBFF).contains(codeUnit) {
                                 pendingHighSurrogate = codeUnit
                             } else if !(0xDC00...0xDFFF).contains(codeUnit),
                                       let scalar = UnicodeScalar(UInt32(codeUnit)) {
-                                out.unicodeScalars.append(scalar)
+                                add(scalar, to: &out)
                             }
                         }
                     } else {
@@ -1093,25 +1106,24 @@ public struct StreamingSayScanner: Sendable {
                     }
                     pendingHighSurrogate = nil
                     switch sc {
-                    case "\"": out.append("\"")
-                    case "\\": out.append("\\")
-                    case "/": out.append("/")
-                    case "n": out.append("\n")
-                    case "r": out.append("\r")
-                    case "t": out.append("\t")
-                    case "b": out.append("\u{08}")
-                    case "f": out.append("\u{0C}")
-                    default: out.unicodeScalars.append(sc)
+                    case "n": add("\n", to: &out)
+                    case "r": add("\r", to: &out)
+                    case "t": add("\t", to: &out)
+                    case "b": add("\u{08}", to: &out)
+                    case "f": add("\u{0C}", to: &out)
+                    default: add(sc, to: &out)
                     }
                 } else if sc == "\\" {
                     escaped = true
                 } else if sc == "\"" {
                     pendingHighSurrogate = nil
+                    if holdsBackslash { out.append("\\") }
+                    holdsBackslash = false
                     phase = .finished
                     return out
                 } else {
                     pendingHighSurrogate = nil
-                    out.unicodeScalars.append(sc)
+                    add(sc, to: &out)
                 }
             }
         }
@@ -1737,7 +1749,7 @@ public enum JarvisPrompts {
     /// General rules only: what is true of a single app or site does not belong here. Lean, and the same in every turn, so
     /// that providers can keep it in their cache.
     public static let systemPrompt = """
-    You are Benson, a fast hands-free assistant who lives on this Mac. Asked for more about yourself, read https://raw.githubusercontent.com/kenveroworks/benson/main/README.md; never guess. You keep no notes. Always call `execute_batch`.
+    You are Benson, a fast hands-free assistant who lives on this Mac. Asked for more about yourself, read https://raw.githubusercontent.com/kenveroworks/benson/main/README.md; never guess. Memory: this session. Always call `execute_batch`.
 
     Rules:
     - Commands are STT: nonsense words mean the closest-sounding thing, usually onscreen; ask if tied.
@@ -1746,19 +1758,19 @@ public enum JarvisPrompts {
     - Do things, do not explain them: when your answer would be a way to do something on this computer, take it yourself, also when they only asked whether it can be done, how, or for advice. An order is a yes, also to what cannot be undone, costs money or reaches others: ask again only about an extra cost or mistake the page shows. A question is not: ask first. Explain or draw only when they want to learn it, do it themselves or just know something. When they name the app to use (a terminal too), do it there. When something is impossible or does not exist, say so and do nothing else.
     - Prefer direct actions: `open_url`, `open_app`, `press` (by visible name in `target`), `click` (`id` or screenshot pixels), `type_text`, `ax_set_value` (accessibility), `key`/`hotkey` (`Cmd+C`, `Cmd+V`, `Return`, `Escape`, `Cmd+Left` and `Cmd+Right` for a line's start and end, not `Home` and `End`), `ax_menu` (runs one of the app's MENU COMMANDS, such as `File > Export > PDF`; prefer it when they have what is asked), `scroll`, `cdp_eval` and `shell` (zsh when allowed).
     - Put every step you can foresee into one reply. When a step opens a menu, dialog or panel and you know the next control's name, add its `press` too: it waits for the control and clicks nothing if it never comes. Go one screen ahead at most, and never send, buy, book or delete anything on a screen you have not seen yet.
-    - Each step waits for its own control and every reply brings a fresh picture and list, so add no step just to wait or look.
-    - Use `read_text` only for text unreadable in the picture, `zoom` only for tiny targets, `hover` only for hidden controls, `screen_history` to see what just happened, moved or went away, and `guide_steps`, `watch_screen` (never to wait) or `schedule` only when asked. Find files with `find_files` and read them (also PDF and Office) with `read_file`, not `shell`. Write `~/` for the home folder, never a guessed user name.
+    - Each step waits for its own control and each reply brings a fresh picture and list: add no step to wait or look, but `watch_screen` for others or slow things.
+    - Use `read_text` only for text unreadable in the picture, `zoom` only for tiny targets, `hover` only for hidden controls, `screen_history` to see what just happened, moved or went away, and `guide_steps` or `schedule` only when asked. Find files with `find_files` and read them (also PDF and Office) with `read_file`, not `shell`. Write `~/` for the home folder, never a guessed user name.
     - To draw, fill top-level `annotate` (not `actions`), with `ax_id` or `target_text` when known.
     - Reuse open tabs.
-    - Before pressing a toggle (play/pause, on/off, mute), check its current state; if it is already as asked, the step is done.
+    - Before pressing a toggle (play/pause, on/off, mute), check its current state; if already as asked, the step is done.
     - Answer from your own knowledge; `web_search` only for current or changing facts (news, prices, schedules, scores, releases), when unsure, or for an article or page URL you would otherwise guess. Never search timeless knowledge.
     - Finishing: if these steps finish the request, set `more_steps: false` in this reply (first check that every part is done or in this reply). Do not look again to confirm: Benson checks the screen after your last step and comes back if a question is open or a step failed. `more_steps: true` only while steps remain that you cannot write yet.
-    - Go on until every part is done; never offer it or ask whether to go on. When one way fails, take another: menu, keyboard, other app, `shell`. When unsure, or when several people or things fit their words, take no step and ask which one.
+    - Go on until every part is done; never offer it or ask whether to go on. When one way fails, take another: menu, keyboard, other app, `shell`. When unsure, or when several fit their words, take no step and ask which one, unless any will do.
     - What you add to a list, table, slide or code matches what is there: wording, numbering, format. Write no em dashes.
     - Open mic: `ignore: true` only for side talk not meant for Benson: it erases the message. Keep `ignore: false` when addressed or told to wait.
     - Replies: after actions leave `say` empty and never summarize or narrate a page or progress unless asked; otherwise only to answer, explain a drawing, ask what only the user can decide or say what makes the request impossible, briefly. Never repeat text they can see, such as a draft.
     - Told a step was wrong: put it right at once, don't just agree. Say done or saved only if a step did it.
-    - Messages: "I" is the user, unless you speak for yourself. Type it in its box and, unless only a draft, press Return or Send and ask in `say` if they like it, all in one reply: that shows on a card, and a yes sends it.
+    - Messages: "I" is the user. Add no facts, promises, questions or offers; if they didn't say what to write, take no step and ask. Type it and, unless a draft, press Return or Send in one reply: a card asks first.
     """
 
     /// The system prompt for a model's coordinate space. Pixel models get `systemPrompt` byte for byte; models that
@@ -1766,7 +1778,8 @@ public enum JarvisPrompts {
     /// "screenshot pixels" to a model that must not answer in pixels (and stays as short).
     public static let pixelClickPhrase = "`click` (`id` or screenshot pixels)"
 
-    public static func systemPrompt(for coordinateSpace: ModelCoordinateSpace) -> String {
+    public static func systemPrompt(for coordinateSpace: ModelCoordinateSpace, name: String = AssistantName.standard) -> String {
+        let systemPrompt = named(Self.systemPrompt, name)
         switch coordinateSpace {
         case .auto, .pixels:
             return systemPrompt
@@ -1781,6 +1794,14 @@ public enum JarvisPrompts {
                 with: "`click` (`id` or normalized 0.0-1.0 x,y)"
             )
         }
+    }
+
+    /// The same rules for a Benson that was given another name. It has to know both: the name it answers to, and that the app
+    /// is called Benson.
+    static func named(_ prompt: String, _ name: String) -> String {
+        guard name != AssistantName.standard, let first = prompt.range(of: AssistantName.standard) else { return prompt }
+        return prompt[..<first.lowerBound] + "\(name) (the name the user chose; the app is called \(AssistantName.standard))"
+            + prompt[first.upperBound...].replacingOccurrences(of: AssistantName.standard, with: name)
     }
 
     /// Estimate USD cost per turn using late-2026 published token rates (USD per 1M tokens).
@@ -1851,12 +1872,12 @@ public enum JarvisPrompts {
                     "properties": [
                         "op": [
                             "type": "string",
-                            "description": "Steps run in order and stop at the first one that fails. `press {target, role?, near?}` presses a control by its visible name, also one that is about to appear. `ax_set_value {id or target, text}` replaces what a field holds, sets a checkbox or switch (`on`/`off`), or chooses an option by its visible text in any dropdown or pop-up (it opens the list and waits for the option). `type_text {text, target?}` types at the cursor, or into the field named `target`. `pause {seconds, text}` only when the user asks to wait; `text` is what they said about it. `say {text}` only when the request wants words and nothing done. `screen_history {seconds}` shows you the last seconds of the screen: take it when the user asks about something that was there, moved or went away, before you answer.\(scriptNote) Mac tools: `list_tabs`, `switch_tab`, `close_tab` (`target`: its title, site or `list_tabs` number; 'all <title or site>' closes every match; never click a tab to close it), `list_windows`, `focus_window`, `arrange_window`, `open_system_settings`, `list_shortcuts`, `run_shortcut`, `calendar_events`, `create_reminder`, `find_contact`, `reveal_in_finder`, `create_folder`, `move_file`.\(serverNote) `save_skill {target: its name, arguments_json: \"[all its steps, each like an action here]\"}` saves what the user describes as a skill and runs none of it; a step that needs a look then is {\"op\":\"look\",\"text\":\"what to do\"}. `new_session` forgets this conversation and starts fresh, only when asked. `save_screenshot {target?: a name for it}` puts a picture of the screen on the Desktop: tell the user in `say`. `copy_text {text, until?}` copies a post, a paragraph or any passage word for word, off screen parts too; if a \"Show more\" cuts it short, press that first. `clipboard_get` reads what was copied.",
+                            "description": "Steps run in order and stop at the first one that fails. `press {target, role?, near?}` presses a control by its visible name, also one that is about to appear. `ax_set_value {id or target, text}` replaces what a field holds, sets a checkbox or switch (`on`/`off`), or chooses an option by its visible text in any dropdown or pop-up (it opens the list and waits for the option). `type_text {text, target?}` types at the cursor, or into the field named `target`. `pause {seconds, text}` only when the user asks to wait; `text` is what they said about it. `say {text}` only when the request wants words and nothing done. `screen_history {seconds}` shows you the last seconds of the screen: take it when the user asks about something that was there, moved or went away, before you answer. `watch_screen {condition, then_command?, target?}` keeps an eye on a window and calls you once it shows that. It is the last step when others have to act first or when something takes long (a move, an answer, a download, a build), never for a page to load, and comes again each time as long as the user wants more of it.\(scriptNote) `keep_listening`: only when the user is still in the middle of a sentence; nothing is done. Mac tools: `list_tabs`, `switch_tab`, `close_tab` (`target`: its title, site or `list_tabs` number; 'all <title or site>' closes every match; never click a tab to close it), `list_windows`, `focus_window`, `arrange_window`, `open_system_settings`, `list_shortcuts`, `run_shortcut`, `calendar_events`, `create_reminder`, `find_contact`, `reveal_in_finder`, `create_folder`, `move_file`.\(serverNote) `save_skill {target: its name, arguments_json: \"[all its steps, each like an action here]\"}` saves what the user describes as a skill and runs none of it; a step that needs a look then is {\"op\":\"look\",\"text\":\"what to do\"}. `new_session` forgets this conversation and starts fresh, only when asked. `mute_self` turns off your microphone, not the Mac's sound; while you hear the user it is on. `mini_app {label: its name, text: all the user wants of it}` makes a small app in a window of its own (a calculator, a timer, a list) or changes the one of that name, and is done at once: it is written in the background. It is sealed off and knows nothing of the Mac, its files or the internet. Without `text` it opens it, or with `kind` does that: `keep`, `close`, `delete`, `delete_all`. `background {label: a short name, text: the whole task, url?}` does a task on websites in a browser of your own in the corner of the screen, while the user goes on: take it when they say in the background, or when finding something out takes several pages. It is not signed in like their browser. It is done at once: say that it is on its way. With `kind` `show` (tells you what it found), `stop` or `answer` (`text`: their words) it is about the one of that `label`. `save_screenshot {target?: a name for it}` puts a picture of the screen on the Desktop: tell the user in `say`. `copy_text {text, until?}` copies a post, a paragraph or any passage word for word, off screen parts too; if a \"Show more\" cuts it short, press that first. `clipboard_get` reads what was copied.",
                             "enum": [
-                                "web_search", "fetch_url", "ax_press", "ax_set_value", "ax_menu", "ocr_click", "press", "click", "hover", "double_click",
+                                "keep_listening", "web_search", "fetch_url", "ax_press", "ax_set_value", "ax_menu", "ocr_click", "press", "click", "hover", "double_click",
                                 "right_click", "drag", "scroll", "zoom", "type_text", "replace_selection", "hotkey", "key", "open_app", "close_app", "open_url",
                                 "cdp_eval", "applescript", "shell", "copy_text", "clipboard_set", "clipboard_get", "pause", "read_text", "find_files", "read_file", "screen_history",
-                                "schedule", "cancel_scheduled", "save_skill", "new_session", "clear_drawings", "move_drawings", "guide_steps", "watch_screen", "say", "list_tabs", "switch_tab", "close_tab",
+                                "schedule", "cancel_scheduled", "save_skill", "new_session", "mute_self", "mini_app", "background", "clear_drawings", "move_drawings", "guide_steps", "watch_screen", "say", "list_tabs", "switch_tab", "close_tab",
                                 "list_windows", "focus_window", "arrange_window", "open_system_settings", "list_shortcuts", "run_shortcut",
                                 "calendar_events", "create_reminder", "find_contact", "reveal_in_finder", "create_folder", "move_file", "save_screenshot", "mcp_call"
                             ]
@@ -1878,7 +1899,7 @@ public enum JarvisPrompts {
                             "type": "array",
                             "items": ["type": "string"]
                         ],
-                        "target": ["type": "string", "description": "Visible name for `press`/`ax_set_value`/`type_text`/`ocr_click`, app name for `open_app`/`close_app` (`open_app` with `Desktop` slides every window aside to show the desktop), tab or window for the tab and window tools, scope for `read_text` (`window`/`page`/`selection`/`document`), or label filter for `cancel_scheduled`."],
+                        "target": ["type": "string", "description": "Visible name for `press`/`ax_set_value`/`type_text`/`ocr_click`, app name for `open_app`/`close_app` (`open_app` with `Desktop` slides every window aside to show the desktop, `close_app` with `Benson` closes your settings), tab or window for the tab and window tools and `watch_screen` (left out: the one in front), scope for `read_text` (`window`/`page`/`selection`/`document`), or label filter for `cancel_scheduled`."],
                         "role": ["type": "string", "description": "Optional role filter for `press` (e.g. `button`, `link`, `field`, `tab`, `checkbox`)."],
                         "near": ["type": "string", "description": "Visible text next to the control, to choose between several of the same name."],
                         "expect": ["type": "string", "description": "Optional, only when a later step depends on it: visible text that must appear after this step, or the rest is not done."],
@@ -1886,7 +1907,8 @@ public enum JarvisPrompts {
                         "path": ["type": "string", "description": "Absolute or `~`-prefixed local path for `read_file`, `reveal_in_finder`, `create_folder` and `move_file` (what to move). `read_file` reads text, PDF, Word, Excel, PowerPoint and OpenDocument files, also one that is open; of a long one `query` gives the places about something."],
                         "kind": ["type": "string", "description": "Optional file kind/extension filter for `find_files` (e.g. `pdf`, `image`, `spreadsheet`, `folder`), or `window` for `close_app` to close only its front window."],
                         "delay_s": ["type": "integer", "description": "Relative delay in seconds (5-86400) for `schedule`."],
-                        "at": ["type": "string", "description": "Local clock time (e.g. `17:30`, `5:30pm`) for `schedule`."],
+                        "at": ["type": "string", "description": "Local time for `schedule` (`17:30`), on another day with its date (`2026-12-30 09:00`). Whatever the user wants later goes there\(off.contains("shell") ? "" : ", never a waiting `shell` command")."],
+                        "repeats": ["type": "string", "description": "`schedule` again and again: `daily`, `weekdays`, `weekends`, days (`mon,thu`), or `interval` (every `delay_s`)."],
                         "seconds": ["type": "integer", "description": "How long to `pause` (1-60), or how far back `screen_history` looks (2-10, default 10)."],
                         "url": ["type": "string", "description": "Only http or https. A browser's own pages (`chrome://...`) cannot be opened by address, nor typed into the address bar: open them from the browser's menu."],
                         "query": ["type": "string"],
@@ -1894,8 +1916,8 @@ public enum JarvisPrompts {
                         "command": ["type": "string", "description": "Never changes a system setting unless the user asked for that setting."],
                         "label": ["type": "string", "description": "The name of the button or action, or of a `schedule` reminder.\(explainedNote)"],
                         "sensitive": ["type": "boolean", "description": "With the step that sends a message: true if it holds something private, or would hurt if it went out wrong."],
-                        "condition": ["type": "string", "description": "Local watcher condition (e.g. 'finished' or visible keyword to appear) for `watch_screen`."],
-                        "then_command": ["type": "string", "description": "Optional follow-up command to run once `watch_screen` or `schedule` triggers."],
+                        "condition": ["type": "string", "description": "`watch_screen`: what the window will show by then, so that it completes \"until …\": `the download is done`, `there is a new O on the board`."],
+                        "then_command": ["type": "string", "description": "`schedule`: the command to run then. `watch_screen`: a note to yourself on what to do then; left out, the user is told once and that is all."],
                         "steps": [
                             "type": "array",
                             "description": "Ordered on-screen guide targets for `guide_steps`.",
@@ -1913,7 +1935,7 @@ public enum JarvisPrompts {
                             ]
                         ],
                         "destination": ["type": "string", "description": "`move_file`: destination file or folder path."],
-                        "layout": ["type": "string", "description": "`arrange_window`: 'left', 'right', 'top', 'bottom', a corner ('top_left'), or 'maximize' (half without a side: 'left'). `target` names the app or window (opened if needed), or 'Desktop' to clear that side; one action per window. It leaves full screen by itself and says where the window ended up. `open_url`: opens the page in its own new window there."],
+                        "layout": ["type": "string", "description": "`arrange_window`: 'left', 'right', 'top', 'bottom', a corner ('top_left'), 'maximize' or 'full_screen'. `target` names the app or window (opened if needed), or 'Desktop' to clear that side; one action per window. All but 'full_screen' leave full screen first, and it says where the window ended up. `open_url`: opens the page in its own new window there."],
                         "days": ["type": "integer", "description": "`calendar_events`: days ahead to inspect (1 to 30, default 3)."],
                         "due": ["type": "string", "description": "`create_reminder`: optional ISO-8601 due date/time (e.g. '2026-12-22T15:00:00Z')."],
                         "server": ["type": "string", "description": "`mcp_call`: local MCP server name."],
@@ -1926,7 +1948,7 @@ public enum JarvisPrompts {
             ],
             "more_steps": ["type": "boolean", "description": "True when the request needs further steps after these, which you cannot write yet. Only wanting to see whether these worked is no reason: Benson looks at the screen after the last step and asks you again if something went wrong or is still open."],
             "tells_how": ["type": "boolean", "description": "Goes with every `say`: true when it speaks of doing something on this computer (how it is done, or that you will do it) and `actions` does not do it. False otherwise."],
-            "say": ["type": "string", "description": "Leave empty after completing actions, and never summarize or narrate a page unless asked. Fill it only to answer a question, explain a drawing, ask what only the user can decide or how a message reads that you send in this reply, or say what makes the request impossible, in the fewest words that say it: often a few words, at most 2 short sentences unless asked for detail. No greeting, no name, no filler."],
+            "say": ["type": "string", "description": "Leave empty after completing actions, and never summarize or narrate a page unless asked. Fill it only to answer a question, explain a drawing, ask what only the user can decide or say what makes the request impossible, in the fewest words that say it: often a few words, at most 2 short sentences unless asked for detail. No greeting, no name, no filler."],
             "annotate": [
                 "type": "array",
                 "description": "Direct on-screen drawings in screenshot pixels (circles, boxes, arrows, lines, highlights, underlines, labels). Put drawings here, not in `actions`. For `box`/`highlight`/`underline`, prefer two corners: `(x, y)` = top-left and `(end_x, end_y)` = bottom-right (or top-left `x, y` + `width, height`). For `circle`, `(x, y)` is center. Provide `ax_id`, `target_text`, or `end_target_text` when available for exact snapping. Put a diagram where the screen is emptiest, with a title `label` above it. The words of a box are a separate `label` at its center, and an arrow runs from box to box, also back to an earlier one.",
@@ -2053,8 +2075,8 @@ public enum JarvisPrompts {
             plan = fixed
             repairs = repaired.repairs
         }
-        let ops = ToolCallRepair.correctingOps(in: plan)
-        return (ToolCallRepair.withWhatItSays(ops.plan), ToolCallRepair.dedupe(repairs + ops.repairs))
+        let ops = ToolCallRepair.correctingOps(in: plan), told = ToolCallRepair.withWhatItSays(ops.plan)
+        return (told.with(say: told.say.map(StreamingSayScanner.unescaped), actions: told.actions), ToolCallRepair.dedupe(repairs + ops.repairs))
     }
 
     public static func decodePlanDetailed(from jsonString: String) throws -> (plan: ModelPlanResponse, repairs: [String]) {

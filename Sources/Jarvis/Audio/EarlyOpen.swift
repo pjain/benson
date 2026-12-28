@@ -91,7 +91,11 @@ final class EarlyOpener {
         guard let app = NSWorkspace.shared.frontmostApplication else { return false }
         return app.localizedName == name || app.bundleURL?.deletingPathExtension().lastPathComponent == name
     }
+    /// Its window is being put in its place, which opens it too.
+    var isMoved: @MainActor (String) -> Bool = { EarlyArranger.shared.hasMoved($0) }
     var start: @MainActor (String) -> Void = { EarlyOpener.startInBackground($0) }
+    /// Whose words they are may only be known by the time the answer is there.
+    var isForSomebodyElse: @MainActor () -> Bool = { false }
     /// The words so far and how many apps they name: a window may have to move.
     var named: @MainActor (String, Int) -> Void = { _, _ in }
 
@@ -103,34 +107,47 @@ final class EarlyOpener {
 
     private var sentence = 0
     private var asked: [SpeculativeTarget] = []
+    /// What was in front when it was named. It does not come back over what opens after it.
+    private var wasInFront: [SpeculativeTarget] = []
 
     func newSentence() {
         sentence += 1
-        asked = []
+        (asked, wasInFront) = ([], [])
     }
 
     /// `hasOpened`: something was opened for this sentence already, so the rest is only got ready. `open` checks for itself
     /// whether the user is still talking: once the sentence is over, the command opens what it needs.
+    /// - Parameter window: an open window the sentence begins with. Then only that one is asked about.
     @discardableResult
-    func heard(_ words: String, hasOpened: @escaping @MainActor () -> Bool, open: @escaping @MainActor (SpeculativeTarget) -> Void) -> Task<Void, Never> {
+    func heard(_ words: String, window: EarlyOpen.Mention? = nil, hasOpened: @escaping @MainActor () -> Bool, open: @escaping @MainActor (SpeculativeTarget) -> Void) -> Task<Void, Never> {
         let during = sentence, find = find, state = AppState.shared
         let privacy = state.enablePrivacyShield, hidden = privacy ? state.excludedAppNameSet() : []
+        // A mini app is no reason to open an app with a name like it.
+        let places = MiniAppWindows.shared.leavingOutNames(words)
         return Task {
-            let mentions = await Task.detached(priority: .userInitiated) { await find(words, hidden, privacy) }.value
-            guard during == self.sentence else { return }
-            self.named(words, mentions.filter { if case .app = $0.target { return true } else { return false } }.count)
+            var mentions = [window].compactMap { $0 }
+            if window == nil {
+                mentions = await Task.detached(priority: .userInitiated) { await find(places, hidden, privacy) }.value
+                guard during == self.sentence else { return }
+                self.named(words, mentions.filter { if case .app = $0.target { return true } else { return false } }.count)
+            }
             var questions: [Task<Void, Never>] = []
             for (place, mention) in mentions.enumerated() {
                 guard during == self.sentence, self.asked.count < Self.mostQuestions else { break }
                 let isFirst = place == 0 && !hasOpened()
-                guard !self.asked.contains(mention.target), self.hasSomethingToGetReady(mention.target, isFirst: isFirst) else { continue }
+                guard !self.asked.contains(mention.target), !self.wasInFront.contains(mention.target) else { continue }
+                guard self.hasSomethingToGetReady(mention.target, isFirst: isFirst) else {
+                    if isFirst { self.wasInFront.append(mention.target) }
+                    continue
+                }
                 self.asked.append(mention.target)
                 questions.append(Task {
                     guard await self.ask(isFirst ? .isFirstStep : .isNeeded, mention, words) else {
                         AppState.shared.appendLog("Early: \(mention.name) was named, not opened yet")
                         return
                     }
-                    guard during == self.sentence else { return }
+                    guard during == self.sentence, !self.isForSomebodyElse() else { return }
+                    if isFirst, case .app(let name) = mention.target, self.isMoved(name) { return }
                     if isFirst { open(mention.target) } else if case .app(let name) = mention.target, !self.isRunning(name) { self.start(name) }
                 })
             }
@@ -142,7 +159,7 @@ final class EarlyOpener {
     private func hasSomethingToGetReady(_ target: SpeculativeTarget, isFirst: Bool) -> Bool {
         switch target {
         case .app(let name): return isFirst ? !isInFront(name) : !isRunning(name)
-        case .url: return isFirst
+        case .url, .window: return isFirst
         }
     }
 }

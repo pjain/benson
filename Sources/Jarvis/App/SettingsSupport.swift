@@ -71,6 +71,15 @@ public enum WakePhraseChoice: Hashable, Sendable {
     public static func displayName(forPreset preset: String) -> String {
         preset.split(separator: " ").map { $0.prefix(1).uppercased() + $0.dropFirst() }.joined(separator: " ")
     }
+
+    /// What the assistant is called in "Ask Benson…": the wake phrase as a name, without the "hey" in front of it.
+    public static func assistantName(wakeWord: String) -> String {
+        let words = displayName(forPreset: wakeWord).split(separator: " ")
+        return (words.count > 1 && words[0] == "Hey" ? words.dropFirst() : words[...]).joined(separator: " ")
+    }
+
+    /// What the user calls it: by the wake phrase, or by the name in it. Woken by "hey Athena", it is also just Athena.
+    static func names(wakeWord: String) -> Set<String> { [wakeWord, assistantName(wakeWord: wakeWord).lowercased()] }
 }
 
 /// The process's own memory use as the kernel accounts it. `footprint` is the number Activity
@@ -153,11 +162,9 @@ public enum DiagnosticsReport {
 
     /// Log prefixes whose remainder is something the user said, typed, or was told.
     private static let spokenPrefixes: [String] = [
-        "User:", "Jarvis:", "Jarvis (hidden):", "Steer:", "STT", "Live dictated", "Live scrolled",
-        "Mid-task triage", "Speculative", "Ignored side conversation:", "Completion check:",
-        "Reminder:", "Scheduled in ", "Scheduled command due:", "Skipped scheduled command ",
-        "Deferred scheduled command ", "Local click model: pressed ",
-        "Local watcher armed ", "Watcher triggered:"
+        "User:", "Jarvis:", "Jarvis (hidden):", "Steer:", "STT", "Live dictated", "Live scrolled", "Scrolled while",
+        "Jarvis (while working):", "Mid-task triage", "Speculative", "Ignored", "Completion check:",
+        "Reminder:", "Scheduled ", "Timed command", "Watching"
     ]
 
     /// Replaces the spoken or replied part of a log line with a word count.
@@ -168,11 +175,6 @@ public enum DiagnosticsReport {
         if line.hasPrefix("["), let close = line.firstIndex(of: "]") {
             stamp = String(line[...close]) + " "
             body = String(line[line.index(after: close)...]).trimmingCharacters(in: .whitespaces)
-        }
-        // These watcher messages embed private text without a ": " separator.
-        for label in ["Watcher triggered -> running", "Watcher expired after 30 minutes"] where body.hasPrefix(label) {
-            let words = body.dropFirst(label.count).split(whereSeparator: { $0.isWhitespace }).count
-            return "\(stamp)\(label): [\(words) words]"
         }
         for prefix in spokenPrefixes where body.hasPrefix(prefix) {
             guard let colon = body.range(of: ": ") else { break }
@@ -185,7 +187,10 @@ public enum DiagnosticsReport {
             let words = text.split(whereSeparator: { $0.isWhitespace }).count
             return "\(stamp)\(head): [\(words) words]"
         }
-        return stamp + body
+        // The sounds around the user are nobody else's business either.
+        if let sounds = body.range(of: ", also heard: ") { return stamp + body[..<sounds.lowerBound] }
+        // Every other line has their words, a name or a title in quotation marks.
+        return stamp + body.replacing(/["\u{201C}]([^"\u{201D}]+)["\u{201D}]/) { "[\($0.1.split(whereSeparator: \.isWhitespace).count) words]" }
     }
 
     public struct Snapshot: Sendable {
@@ -285,6 +290,7 @@ public enum DiagnosticsReport {
         hasAnthropicKey: Bool,
         hasOpenAIKey: Bool,
         hasOpenRouterKey: Bool,
+        hasChatGPTSignIn: Bool = false,
         hasCustomKey: Bool,
         openRouterModelID: String,
         customBaseURL: String,
@@ -299,6 +305,8 @@ public enum DiagnosticsReport {
             if !hasOpenRouterKey { return "missing key" }
             let model = openRouterModelID.trimmingCharacters(in: .whitespacesAndNewlines)
             return model.isEmpty ? "missing model" : "ready (\(model))"
+        case .chatGPT:
+            return hasChatGPTSignIn ? "ready" : "not signed in"
         case .custom:
             let model = customModelID.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !model.isEmpty else { return "missing model" }
@@ -324,6 +332,7 @@ public enum DiagnosticsReport {
             hasAnthropicKey: state.hasAnthropicKey,
             hasOpenAIKey: state.hasOpenAIKey,
             hasOpenRouterKey: state.hasOpenRouterKey,
+            hasChatGPTSignIn: state.hasChatGPTSignIn,
             hasCustomKey: state.hasCustomKey,
             openRouterModelID: state.openRouterModelID,
             customBaseURL: state.customBaseURL,
@@ -358,7 +367,6 @@ public enum DiagnosticsReport {
                 : "connected" + (BrowserPageAgent.shared.lastReadSummary.map { ", last page \($0)" } ?? "")),
             ("chimes", onOff(state.enableChimes)),
             ("keep listening for", OpenMicWindow.label(minutes: state.openMicMinutes)),
-            ("local click model", onOff(state.useLocalClickModel)),
             ("locale packs", lexicon.activeLanguages.isEmpty ? "none" : lexicon.activeLanguages.joined(separator: ",")),
             ("transcription", state.transcriptionMode.rawValue
                 + (state.transcriptionMode.sendsAudio ? " via \(state.cloudTranscriptionProvider?.label ?? "no key, on this Mac")" : "")),
@@ -371,7 +379,6 @@ public enum DiagnosticsReport {
             ("smart turn", SmartTurnController.isModelAvailable() ? "bundled" : "missing from this build"),
             ("voice id", "\(state.isSpeakerModelInstalled ? "installed" : "not installed")\(state.isSpeakerEnrolled ? ", enrolled" : "")"),
             ("echo cancellation", state.isEnhancerModelInstalled ? "installed" : "not installed"),
-            ("local click model", LocalClickModelFiles.installedPaths() != nil ? "installed" : "not installed"),
             ("voice lexicon schema", "\(lexicon.lexicon.schemaVersion)")
         ]
         let permissions: [(String, String)] = [
@@ -391,9 +398,6 @@ public enum DiagnosticsReport {
         memory.append(("reply card", onOff(!(state.replyText?.isEmpty ?? true))))
         memory.append(("drawings", "\(state.drawings.count)"))
         memory.append(("background preview", onOff(state.backgroundPiPThumbnail != nil)))
-        if let serverBytes = LocalClickServer.serverFootprintBytes() {
-            memory.append(("local click server footprint", ProcessMemorySnapshot.megabytes(serverBytes)))
-        }
         return Snapshot(
             appVersion: version,
             build: build,

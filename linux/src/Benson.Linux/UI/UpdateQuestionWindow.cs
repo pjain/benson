@@ -1,6 +1,5 @@
 using Avalonia;
 using Avalonia.Controls;
-using Avalonia.Layout;
 using Avalonia.Media;
 using Benson.Core.State;
 using Benson.Core.Updates;
@@ -9,11 +8,11 @@ namespace Benson.Linux.UI;
 
 /// <summary>
 /// Asks someone who already finished setup, once, whether Benson may update itself. It never takes the keyboard from
-/// the app in front, and closing it is a no. New users find the same question in the Setup page.
+/// the app in front, and closing it is a no. New users find the same switch in the Setup page.
 /// </summary>
 internal sealed class UpdateQuestionWindow : Window
 {
-    public UpdateQuestionWindow(AppState state)
+    public UpdateQuestionWindow(AppState state, bool installsWhenIdle)
     {
         Title = "Benson Updates";
         Width = 400;
@@ -24,6 +23,14 @@ internal sealed class UpdateQuestionWindow : Window
         WindowStartupLocation = WindowStartupLocation.CenterScreen;
         Background = UiKit.PanelBg;
         RequestedThemeVariant = Avalonia.Styling.ThemeVariant.Dark;
+        bool isOn = true;
+        var goOn = UiKit.Button(UpdateText.GoOn, () =>
+        {
+            state.UpdatesAutomatically = isOn;
+            Close();
+        }, primary: true);
+        goOn.Name = "UpdatesContinue";
+        goOn.Margin = new Thickness(0, 4, 0, 0);
         Content = new StackPanel
         {
             Margin = new Thickness(18, 16),
@@ -31,29 +38,24 @@ internal sealed class UpdateQuestionWindow : Window
             Children =
             {
                 UiKit.Text(UpdateText.Question, 15, UiKit.White, FontWeight.SemiBold, wrap: true),
-                Answers(yes =>
-                {
-                    state.UpdatesAutomatically = yes;
-                    Close();
-                })
+                Switch(isOn, on => isOn = on, installsWhenIdle),
+                goOn
             }
         };
     }
 
-    /// <summary>The detail line and the two buttons.</summary>
-    public static Control Answers(Action<bool> onAnswer)
+    /// <summary>The detail line and the switch. It starts on, and counts only once they go on with it.</summary>
+    public static Control Switch(bool isOn, Action<bool> onChange, bool installsWhenIdle)
     {
-        var yes = UiKit.Button(UpdateText.Yes, () => onAnswer(true), primary: true);
-        yes.Name = "UpdatesYes";
-        var no = UiKit.Button(UpdateText.No, () => onAnswer(false));
-        no.Name = "UpdatesNo";
+        var toggle = UiKit.Toggle(isOn, onChange);
+        toggle.Name = "UpdatesSwitch";
         return new StackPanel
         {
             Spacing = 12,
             Children =
             {
-                UiKit.Text(UpdateText.QuestionDetail, 12, UiKit.Muted, wrap: true),
-                new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, Children = { yes, no } }
+                UiKit.Text(UpdateText.QuestionDetail(installsWhenIdle), 12, UiKit.Muted, wrap: true),
+                UiKit.Row(UpdateText.SwitchTitle, toggle)
             }
         };
     }

@@ -1,6 +1,7 @@
 using Benson.Core.Audio;
 using Benson.Core.Headless;
 using Benson.Core.MCP;
+using Benson.Core.Networking;
 using Benson.Core.State;
 using Benson.Core.Updates;
 using Benson.Windows.Hands;
@@ -104,8 +105,9 @@ public static class Program
         using var input = new WindowsInputInjector();
         using var vision = new WindowsScreenVisionEngine();
         using var tools = new WindowsSystemToolsEngine(ax, input);
-        // Sensitive sites: the front browser tab is checked before each tool call (see JarvisMcpServer).
-        Benson.Core.Security.SensitiveSiteGuard.Shared.Configure(() => ax.GetFrontmostApp(), WindowsBrowserAddressReader.Read);
+        // Sensitive sites: every browser that shows is checked before each tool call (see JarvisMcpServer).
+        Benson.Core.Security.SensitiveSiteGuard.Shared.Configure(() => ax.GetFrontmostApp(), WindowsBrowserAddressReader.Read,
+            readWindow: WindowsBrowserAddressReader.Read, windowsFromTop: ax.WindowsFromTop);
         var server = new JarvisMcpServer(ax, input, vision, tools, secrets);
 
         try
@@ -166,6 +168,7 @@ public static class Program
             using var tools = new WindowsSystemToolsEngine(ax, input);
             using var recorder = new WindowsScreenRecorderEngine();
             var reader = new WindowsWindowTextReader(ax, tools, () => false, () => 9222);
+            OpenRouterPrivacyStore.Begin();
             var report = HeadlessTaskRunner.RunAsync(
                 options,
                 provider,

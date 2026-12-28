@@ -16,14 +16,14 @@
 | Session | Status | What works |
 |---|---|---|
 | **X11** (GNOME on Xorg, KDE Plasma X11, Xfce, Cinnamon, MATE, LXQt, i3 and other window managers) | **Supported.** Checked in CI under Xvfb with a GTK 3 app. | Everything below. |
-| **Wayland** (GNOME 46 and later, KDE Plasma 6) | **Experimental.** Built on xdg-desktop-portal; CI cannot run a real Wayland desktop, so it is not verified yet. | Seeing the screen and clicking and typing after you allow it once. No Esc twice and no pause when you move the mouse (Wayland does not let apps watch other input). The command-bar shortcut needs the GlobalShortcuts portal (GNOME 48 and later, KDE) or a desktop shortcut. Element positions from the accessibility tree may be missing, so Benson relies more on the screenshot. |
+| **Wayland** (GNOME 46 and later, KDE Plasma 6) | **Experimental.** Built on xdg-desktop-portal; CI cannot run a real Wayland desktop, so it is not verified yet. | Seeing the screen and clicking and typing after you allow it once. No Esc twice and no pause when you move the mouse (Wayland does not let apps watch other input). The command-bar shortcut needs the GlobalShortcuts portal (GNOME 48 and later, KDE) or a desktop shortcut. Element positions from the accessibility tree may be missing, so Benson relies more on the screenshot. While a hidden app has a window open, or a browser shows a bank page, Benson takes no screenshots at all, because Wayland does not say where windows are. |
 | **Wayland on wlroots** (Sway, Hyprland) | Not supported. | Their portal has no RemoteDesktop interface. Run an X11 session instead. |
 
 Needs a 64-bit x86 or ARM PC with a glibc distribution such as Ubuntu 22.04 or later, Debian 12, or Fedora 40 or later. Run `benson --self-test` to see what works in your session. Logs, including `crash.log`, are in `~/.local/share/Benson/Logs`.
 
 ## Install
 
-Benson asks during setup whether it may update itself after this. On Wayland it does so only when you quit or press **Restart to update**, because a restart could make your desktop ask for screen access again.
+Benson asks during setup whether it may update itself after this. On Wayland it tells you when an update is ready and installs it when you quit or press **Restart to update**, because a restart could make your desktop ask for screen access again.
 
 1. Download `Benson-…-linux-x64.tar.gz` from [Releases](https://github.com/kenveroworks/benson/releases/latest) (`linux-arm64` on an ARM PC).
 2. Unpack it and install for your user (no root needed):
@@ -37,7 +37,7 @@ Benson asks during setup whether it may update itself after this. On Wayland it 
 
 **What you need to allow**
 - **X11:** nothing. Benson uses the standard X11 input and capture interfaces.
-- **Wayland:** the first start shows your desktop's screen-sharing dialog with "Allow remote interaction". Allow it and choose to remember the choice; Benson keeps the grant for later starts.
+- **Wayland:** on the first start Benson says what comes next, and then your desktop shows its screen-sharing dialog with "Allow remote interaction". Allow it and choose to remember the choice; Benson keeps the grant for later starts.
 - **API key:** stored in your desktop keyring (GNOME Keyring or KWallet). If your desktop has no keyring, install `gnome-keyring`, or start Benson with `BENSON_API_KEY` set (it is read, never written).
 - **Tray icon on GNOME:** needs the AppIndicator extension, which Ubuntu enables by default.
 
@@ -58,8 +58,8 @@ Benson asks during setup whether it may update itself after this. On Wayland it 
 - **Reading and pressing app controls:** through AT-SPI, the accessibility interface GTK, Qt, LibreOffice, Firefox, Chromium and Electron apps publish. Benson turns on the desktop's accessibility flag and asks each window for its details, which makes browsers and Electron apps publish their pages without starting a screen reader. In a spreadsheet it reads the visible cells, and a cell can be pressed by its address.
 - **Clicking and typing:** XTest on X11, with every character typed through your keyboard layout (and characters it lacks typed anyway). In chat apps newlines become Shift + Enter. Typing is blocked in password fields.
 - **The floating top bar:** "Ask Benson", inline typing and steering, the working status with Stop, Pause and Resume, the Undo chip, guide steps and the confirmation card, with reply cards below it. On-screen drawings and the agent cursor need a compositor (every major desktop has one).
-- **Instant local commands:** opening and closing apps (from your installed `.desktop` files, including Flatpak and Snap), websites, tabs, window tiling (X11), dark mode (GNOME, KDE), media keys, screen recording and undo. Reminders run on this computer too, but the AI model sets them up.
-- **Private by default:** password managers and keyring apps are left out of the accessibility tree and, on X11, of screenshots. Password fields are masked, and so are keys and card numbers once `tesseract-ocr` is installed. Apps or commands Benson starts never inherit its keys, and shell commands run in a clean environment. **On Wayland**, Benson cannot tell where windows are: a password manager, a hidden app or a bank page can be in a screenshot while it is visible, and password fields can be missed. Close or minimize them first, or use an X11 session.
+- **Instant local commands:** opening and closing apps (from your installed `.desktop` files, including Flatpak and Snap), websites, tabs, switching and arranging windows (X11), dark mode (GNOME, KDE), media keys, reminders and commands for later that can repeat (listed under **Schedule** in Settings), screen recording and undo.
+- **Private by default:** password managers and keyring apps are left out of the accessibility tree and, on X11, of screenshots. Password fields are masked, and so are keys and card numbers once `tesseract-ocr` is installed. Apps or commands Benson starts never inherit its keys, and shell commands run in a clean environment. **On Wayland**, Benson cannot tell where windows are, so it takes no pictures of the screen while a password manager or a hidden app has a window open or a browser shows a bank page, and password fields can be missed.
 - **Listening pauses** while the screen is locked or the computer sleeps.
 - **MCP server:** `benson --mcp` gives Claude Code, Codex or Grok Build (formerly Cursor) Benson's privacy-shielded eyes and hands over stdio (`benson-linux`, `benson_*` tools).
 
@@ -67,18 +67,24 @@ Benson asks during setup whether it may update itself after this. On Wayland it 
 
 | Action | Default | Configurable in Settings |
 |---|---|---|
-| Talk to Benson (again to stop, twice to type) | `Ctrl + Shift + Space` | `Ctrl + Shift + Space`, `Alt + Space`, `Ctrl + Space`, `Alt + J` |
-| Stop | `Esc` twice or `Ctrl + Esc` (X11) | `Ctrl + Esc`, `Alt + Esc`, `Esc` twice only |
+| Talk to Benson (again to stop, twice to type) | `Ctrl + Shift + Space` | Any keys: click the shortcut and press them |
+| Stop | `Esc` twice or `Ctrl + Esc` (X11) | Any keys, or none |
+| Turn Benson on or off | `Ctrl + Alt + B` | Any keys, or none |
+| Mute the microphone while Benson is on | `Ctrl + Alt + M` | Any keys, or none |
 | Push to talk | Off | `Right Alt`, `Right Ctrl + Alt`, `F13` |
 
-`Alt + Space` opens the window menu in GNOME, Xfce and Cinnamon, which is why Linux uses `Ctrl + Shift + Space`. If another app already owns a shortcut, Settings says so.
+`Alt + Space` opens the window menu in GNOME, Xfce and Cinnamon, which is why Linux uses `Ctrl + Shift + Space`. If another app already owns a shortcut, Settings says so. On Wayland the desktop holds the shortcuts: it asks you once for each, and may keep the keys it has until you change them in its keyboard settings.
 
 The running app also takes commands, which you can bind to keys in your desktop's keyboard settings (Settings can add them to GNOME for you):
 
 ```bash
+benson --on-off             # turn Benson on or off
+benson --mute               # mute the microphone, and again to listen
 benson --talk               # talk; again to stop, twice quickly to type
 benson --command-bar        # open the command bar
 benson --stop               # stop the current task
+benson --on-off             # turn Benson on or off
+benson --mute               # mute the microphone while Benson is on, or turn it on again
 benson --toggle-listening   # wake word on or off
 benson --settings
 benson --quit

@@ -40,6 +40,12 @@ public enum UnifiedBarDisplayMode
 public static class StatusPillPolicy
 {
     /// <summary>
+    /// Width of the bar while it rests, works or offers Undo. It is one width, so the bar does not jump with every word in it.
+    /// Only typing makes it wider.
+    /// </summary>
+    public const double BarWidth = 276;
+
+    /// <summary>
     /// Fixed, transcription-free set of action labels permitted in the floating status pill during <see cref="JarvisPhase.Acting"/>.
     /// </summary>
     public static readonly HashSet<string> AllowedActingLabels = new(StringComparer.Ordinal)
@@ -187,6 +193,12 @@ public static class StatusPillPolicy
         _ => "Top Center"
     };
 
+    private static bool WaitsForWords(JarvisPhase phase, bool isHoldingForVoice) => isHoldingForVoice && phase is (JarvisPhase.Thinking or JarvisPhase.Acting);
+
+    /// <summary>While the user is speaking, the working bar shows their words in place of its status.</summary>
+    public static bool ShowsHeardWords(AppState state) =>
+        state is { IsScreenRecording: false, ErrorPillLabel: null } && (state.Phase == JarvisPhase.Listening || WaitsForWords(state.Phase, state.IsHoldingForVoice));
+
     /// <summary>
     /// Resolves the floating status pill title strictly within the fixed vocabulary.
     /// </summary>
@@ -199,7 +211,8 @@ public static class StatusPillPolicy
         string? guideProgressLabel,
         string? liveStatusTarget = "",
         string? errorLabel = null,
-        bool pausedByUserTakeover = false)
+        bool pausedByUserTakeover = false,
+        bool isHoldingForVoice = false)
     {
         if (recordingCountdown is > 0)
             return $"Recording in {recordingCountdown.Value}\u2026";
@@ -217,6 +230,9 @@ public static class StatusPillPolicy
             if (clean.Length == 0) return "Error";
             return clean.Length <= 24 ? clean : clean[..24];
         }
+
+        // The user is speaking during a task: Benson waits for them.
+        if (WaitsForWords(phase, isHoldingForVoice)) return "Listening";
 
         switch (phase)
         {
@@ -399,6 +415,10 @@ public static class StatusPillPolicy
         && !isPausedForLock
         && !hasOtherPillContent;
 
+    /// <summary>A crossed-out microphone, as lines in a square of 24.</summary>
+    public const string MutedMicIcon =
+        "M12,3 A3,3 0 0 0 9,6 L9,11 A3,3 0 0 0 15,11 L15,6 A3,3 0 0 0 12,3 Z M6,11 A6,6 0 0 0 18,11 M12,17 L12,21 M9,21 L15,21 M4,3 L20,21";
+
     /// <summary>
     /// Resolves the single authoritative visual mode for the unified morphing top bar:
     /// 1. Pending confirmation (SafetyGate) always wins so approval UI is never occluded. Only the question about a
@@ -407,7 +427,8 @@ public static class StatusPillPolicy
     /// 3. Compact Undo chip (only when sleeping and no error/pause/confirm/recording/guide)
     /// 4. Working bar (active phases, error, pause, recording, or guide)
     /// 5. Ready bar with active open-mic indicator (always visible while awake for follow-ups)
-    /// 6. Resting Ready bar when <paramref name="alwaysShowCommandBar"/> is true, else Hidden
+    /// 6. Muted, or while it has a <paramref name="note"/> to show, the Ready bar stays
+    /// 7. Resting Ready bar when <paramref name="alwaysShowCommandBar"/> is true and Benson listens, else Hidden: off is off
     /// </summary>
     public static UnifiedBarDisplayMode ResolveUnifiedBarMode(
         JarvisPhase phase,
@@ -424,7 +445,9 @@ public static class StatusPillPolicy
         string? errorPillLabel,
         bool pausedByUserTakeover,
         bool isGuideActive,
-        bool isMessageQuestion = false)
+        bool isMessageQuestion = false,
+        bool isMuted = false,
+        string? note = null)
     {
         if (hasPendingConfirmation && !(isMessageQuestion && isTypingMode))
             return UnifiedBarDisplayMode.Working;
@@ -460,20 +483,35 @@ public static class StatusPillPolicy
             return UnifiedBarDisplayMode.Working;
         }
 
+        if (isMuted || note is not null) return UnifiedBarDisplayMode.Ready;
+
         if (ShowsOpenMicIndicator(
                 phase,
                 isSessionAwake,
                 isListeningEnabled,
                 isPausedForLock,
-                hasOtherPillContent: false))
+                hasOtherPillContent: isMuted))
         {
             return UnifiedBarDisplayMode.ReadyOpenMic;
         }
 
-        return alwaysShowCommandBar
+        if (note is not null || isMuted) return UnifiedBarDisplayMode.Ready;
+
+        return alwaysShowCommandBar && isListeningEnabled
             ? UnifiedBarDisplayMode.Ready
             : UnifiedBarDisplayMode.Hidden;
     }
+
+    /// <summary>What the bar says while it has nothing to do.</summary>
+    public static string ReadyText(string assistantName, bool isMuted, string? note) =>
+        note ?? (isMuted ? "Muted. Click to type\u2026" : $"Ask {assistantName}\u2026");
+
+    /// <summary>What Benson's mark on the bar does when it is clicked.</summary>
+    public static string MicrophoneHint(bool isOpenMic, bool isMuted, bool isListeningEnabled, bool isPausedForLock) =>
+        isOpenMic ? "Listening for follow-ups. Click to stop"
+        : isMuted ? "The microphone is muted. Click to turn it on."
+        : isPausedForLock ? "Listening paused while locked. Click to listen"
+        : isListeningEnabled ? $"Click to speak to {AssistantName.Current}" : "Voice listening is off. Click to listen";
 
     /// <summary>
     /// Left edge of the pill window for a placement slot on the given monitor bounds.

@@ -81,8 +81,20 @@ final class SettingsSnapshotTests: XCTestCase {
             restore(saved)
         }
 
+        let scheduler = LocalScheduler.shared, soon = Date().addingTimeInterval(3 * 3600)
+        scheduler.schedule(label: "Run morning setup", command: "run morning setup", fireAt: soon, repeats: .days([2, 3, 4, 5, 6], hour: 9, minute: 0))
+        scheduler.schedule(label: "Open X on the left", command: "open X on the left", fireAt: soon)
+        if case .success(let paused) = scheduler.schedule(label: "Stretch", command: "", fireAt: soon, repeats: .every(seconds: 3600)) {
+            scheduler.setPaused(true, id: paused.id)
+        }
+        defer { scheduler.cancel() }
+
         for appearance in [NSAppearance.Name.aqua, .darkAqua] {
             let mode = appearance == .aqua ? "light" : "dark"
+            for (name, item) in [("new", nil), ("edit", scheduler.items.last)] {
+                let editor = NSHostingView(rootView: ScheduleEditorView(item.map { ScheduleDraft($0) } ?? ScheduleDraft()) {})
+                try render(editor, size: editor.fittingSize, appearance: appearance, to: folder.appendingPathComponent("schedule-\(name)-\(mode).png"))
+            }
 
             applySetupDone()
             try renderPanel(to: folder.appendingPathComponent("popover-setup-done-\(mode).png"), appearance: appearance)
@@ -93,7 +105,7 @@ final class SettingsSnapshotTests: XCTestCase {
             for page in SettingsPage.allCases {
                 try renderSettings(page: page, advanced: false, appearance: appearance,
                                    to: folder.appendingPathComponent("settings-\(page.rawValue)-\(mode).png"))
-                if [.general, .voice, .modelAndKeys, .privacy, .localModels].contains(page) {
+                if [.general, .voice, .modelAndKeys, .privacy].contains(page) {
                     try renderSettings(page: page, advanced: true, appearance: appearance,
                                        to: folder.appendingPathComponent("settings-\(page.rawValue)-advanced-\(mode).png"))
                 }
@@ -112,6 +124,7 @@ final class SettingsSnapshotTests: XCTestCase {
             try renderSettings(page: .modelAndKeys, advanced: false, appearance: appearance,
                                to: folder.appendingPathComponent("settings-modelAndKeys-openrouter-sign-in-\(mode).png"))
             AppState.shared.hasOpenRouterKey = hadRouterKey
+            try renderChatGPTPlan(to: folder, mode: mode, appearance: appearance)
             AppState.shared.providerChoice = .anthropic
 
             applySetupNeeded()
@@ -119,6 +132,36 @@ final class SettingsSnapshotTests: XCTestCase {
                                to: folder.appendingPathComponent("settings-permissions-setup-needed-\(mode).png"))
             try renderSettings(page: .general, advanced: false, appearance: appearance, search: "mic",
                                to: folder.appendingPathComponent("settings-search-\(mode).png"))
+        }
+    }
+
+    /// The ChatGPT plan before and after signing in: Settings, the menu bar panel and the setup step.
+    private func renderChatGPTPlan(to folder: URL, mode: String, appearance: NSAppearance.Name) throws {
+        let state = AppState.shared
+        let (signedIn, models, model, fast) = (state.hasChatGPTSignIn, state.chatGPTModels, state.chatGPTModelID, state.chatGPTFastMode)
+        defer {
+            state.takeChatGPTModels(models)
+            state.chatGPTModelID = model
+            state.chatGPTFastMode = fast
+            state.hasChatGPTSignIn = signedIn
+        }
+        state.providerChoice = .chatGPT
+        state.takeChatGPTModels([
+            ChatGPTPlanModel(id: "gpt-6-luna", name: "GPT-6 Luna", efforts: ["none", "low", "medium", "high"]),
+            ChatGPTPlanModel(id: "gpt-6.2-sol", name: "GPT-6.2 Sol", efforts: ["low", "medium", "high", "xhigh"], offersFastMode: true)
+        ])
+        state.chatGPTModelID = "gpt-6.2-sol"
+        for (name, isIn) in [("signed-out", false), ("signed-in", true)] {
+            state.hasChatGPTSignIn = isIn
+            try renderSettings(page: .modelAndKeys, advanced: isIn, appearance: appearance,
+                               to: folder.appendingPathComponent("settings-modelAndKeys-chatgpt-\(name)-\(mode).png"))
+            try renderPanel(to: folder.appendingPathComponent("popover-chatgpt-\(name)-\(mode).png"), appearance: appearance)
+            let setup = NSHostingView(rootView: OnboardingRootView(
+                appState: state, initialStep: 0, openingStep: 1, asksAboutUpdates: false, onClose: {}
+            ))
+            setup.sizingOptions = []
+            try render(setup, size: NSSize(width: 460, height: 536), appearance: appearance,
+                       to: folder.appendingPathComponent("setup-chatgpt-\(name)-\(mode).png"))
         }
     }
 

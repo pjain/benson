@@ -3,6 +3,7 @@ using System.Text;
 using System.Text.Json.Serialization;
 using System.Text.RegularExpressions;
 using Benson.Core.Abstractions;
+using Benson.Core.Security;
 
 namespace Benson.Core.Audio;
 
@@ -603,6 +604,23 @@ public static class VoiceTurnPolicy
         return MatchesAnyPhrase(low, lexicon.ConfirmWords) ? true : null;
     }
 
+    /// <summary>"Allow", "yes, go ahead": words that say yes, and nothing else. "What happens if I allow this?" has one of them too.</summary>
+    public static bool IsClearGoAhead(string? raw, string wakeWord, VoiceLexicon.Resolved lexicon) =>
+        ConfirmationAnswer(raw, lexicon) == true && MessageAnswer.Read(raw, wakeWord, lexicon).Kind == MessageAnswerKind.Yes;
+
+    /// <summary>"No", "don't do that", "stop", with nothing else in it: it needs no thought.</summary>
+    public static bool IsPlainNo(string? raw, string wakeWord, VoiceLexicon.Resolved lexicon) =>
+        IsExplicitStopIntent(raw ?? string.Empty, wakeWord, lexicon) || MessageAnswer.Read(raw, wakeWord, lexicon).Kind == MessageAnswerKind.No;
+
+    /// <summary>A video says "go ahead" too. While something plays it takes Benson's name, or "allow" and nothing else.</summary>
+    internal static bool ApprovesWhileMediaPlays(string? raw, string wakeWord, VoiceLexicon.Resolved lexicon)
+    {
+        if (ExtractAfterWakeWord(raw ?? string.Empty, wakeWord, requireDirectAddress: true, lexicon: lexicon) is { } addressed)
+            return ConfirmationAnswer(addressed, lexicon) == true;
+        string said = TrimWhitespaceAndPunctuation((raw ?? string.Empty).ToLowerInvariant());
+        return lexicon.ConfirmWords.Contains(said) && said is not ("go ahead" or "approved");
+    }
+
     /// <summary>For the activity log: a word or two near a question was meant as its answer, a sentence may be to someone else.</summary>
     internal static string AnswerForLog(string heard)
     {
@@ -808,6 +826,14 @@ public static class VoiceTurnPolicy
     }
 
     /// <summary>
+    /// The same for a running task, where "no", "yes" and "wait" are no noise but an answer or a correction. The name alone
+    /// says nothing yet.
+    /// </summary>
+    public static bool IsNoiseMidTask(string said, string wakeWord) =>
+        IsTrivialOpenSessionNoise(said, wakeWord) &&
+        (MatchesWakeToken(TrimWhitespaceAndPunctuation(said).ToLowerInvariant(), wakeWord) || !VoiceHoldPolicy.IsShortCorrection(said, wakeWord));
+
+    /// <summary>
     /// Pure decision for the open-mic command filter (answers to Benson's own question always pass).
     /// </summary>
     public static bool ShouldDropOpenMicCommand(
@@ -918,20 +944,6 @@ public static class VoiceEndpointPolicy
 
     private static readonly char[] EdgeTrimChars = [' ', '\t', '\r', '\n', '.', '!', '?', ',', ';', ':'];
 
-    public static bool HasTrailingContinuationWord(string? partial, VoiceLexicon.Resolved? lexicon = null)
-    {
-        if (string.IsNullOrWhiteSpace(partial)) return false;
-        var lex = lexicon ?? VoiceLexicon.Active;
-        var low = partial.ToLowerInvariant();
-        int end = low.Length - 1;
-        while (end >= 0 && !char.IsLetter(low[end])) end--;
-        if (end < 0) return false;
-        int start = end;
-        while (start >= 0 && char.IsLetter(low[start])) start--;
-        var lastWord = low.Substring(start + 1, end - start);
-        return lex.ContinuationWords.Contains(lastWord) || UnfinishedSentence.EndsOpen(partial);
-    }
-
     /// <summary>
     /// True when <paramref name="partial"/> is a complete command safe to commit early: a listed
     /// instant command, or a navigation lead followed by a known app or site ("open YouTube").
@@ -1021,23 +1033,36 @@ public static class VoiceEndpointPolicy
         var lex = lexicon ?? VoiceLexicon.Active;
         var endpoint = lex.Endpoint;
         var engine = context.UsingEarlybird ? endpoint.Earlybird : endpoint.Apple;
-        bool isTrailing = HasTrailingContinuationWord(partial, lex);
         int wordCount = (partial ?? string.Empty).Split(' ', StringSplitOptions.RemoveEmptyEntries).Length;
 
         if (context.IsPureLiveScroll) return endpoint.PureScrollMs;
         if (context.IsSteering)
         {
-            if (isTrailing) return endpoint.SteeringTrailingMs;
             int steering = wordCount <= 2 ? endpoint.SteeringShortMs : endpoint.SteeringMs;
             return EndsOnMidThoughtPause(partial) ? Math.Max(steering, MidThoughtPauseMs) : steering;
         }
         if (context.IsLiveDictating) return engine.LiveDictationMs;
-        if (isTrailing) return endpoint.TrailingContinuationMs;
         if (EndsOnMidThoughtPause(partial)) return Math.Max(MidThoughtPauseMs, wordCount <= 2 ? engine.ShortMs : engine.FourPlusWordsMs);
         if (IsCompleteInstantCommand(partial, lex)) return engine.InstantCommandMs;
         if (wordCount <= 2) return engine.ShortMs;
         if (wordCount == 3) return engine.ThreeWordsMs;
         return engine.FourPlusWordsMs;
+    }
+
+    /// <summary>
+    /// How much longer the fallback timer waits when it runs out: null ends the turn now. It is there for rooms too loud
+    /// to hear a pause in. While pauses are heard, <see cref="TargetSilenceMs"/> decides and the timer stands back: a
+    /// pause that is still too short is left to run on, and speech that went on without new words yet is not cut
+    /// ("translate the selected text, [pause] into Spanish").
+    /// In a room where sounds come and go it still ends the turn, about two seconds after the last new word.
+    /// </summary>
+    public static int? FallbackExtensionMs(
+        int pauseMs, int msSincePauseHeard, int targetMs, int? msSinceResumed, int msSinceText, int fallbackMs)
+    {
+        if (msSinceText >= fallbackMs + Math.Max(targetMs, 1_000)) return null;
+        if (pauseMs > 0 && msSincePauseHeard < 250 && pauseMs < targetMs) return targetMs - pauseMs + 100;
+        if (msSinceResumed is { } resumed && resumed < fallbackMs) return fallbackMs - resumed;
+        return null;
     }
 
     /// <summary>
@@ -1048,7 +1073,7 @@ public static class VoiceEndpointPolicy
     {
         var lex = lexicon ?? VoiceLexicon.Active;
         var endpoint = lex.Endpoint;
-        if (HasTrailingContinuationWord(partial, lex) || EndsOnMidThoughtPause(partial)) return endpoint.FallbackTrailingMs;
+        if (EndsOnMidThoughtPause(partial)) return endpoint.FallbackTrailingMs;
         int wordCount = (partial ?? string.Empty).Split(' ', StringSplitOptions.RemoveEmptyEntries).Length;
         return wordCount <= 3 ? endpoint.FallbackShortMs : endpoint.FallbackCompleteMs;
     }
@@ -1385,6 +1410,39 @@ public static class OpenMicAddressee
         "button", "buttons", "menu", "folder", "folders", "tab", "tabs", "window", "windows", "link", "links", "icon", "icons",
         "cursor", "desktop", "browser", "screenshot", "downloads", "settings", "page"
     };
+
+    /// <summary>What speech that is still being heard reads as so far.</summary>
+    public enum Opening
+    {
+        /// <summary>An instruction to a computer.</summary>
+        Instruction,
+        /// <summary>Only words that can still lead into one ("okay so", "I want you").</summary>
+        Undecided,
+        Other
+    }
+
+    /// <summary>
+    /// Reads the opening of a sentence that may not have ended: the instructions <see cref="Assess"/> knows, without its
+    /// questions and its looser cues, which speech to someone else has as well.
+    /// </summary>
+    public static Opening OpeningOf(string partial, VoiceLexicon.Resolved? lexicon = null)
+    {
+        var lex = lexicon ?? VoiceLexicon.Active;
+        var tokens = Words(partial);
+        if (tokens.Count == 0) return Opening.Undecided;
+        if (VoiceEndpointPolicy.IsCompleteInstantCommand(partial, lex)) return Opening.Instruction;
+        // People also put an adverb before an instruction ("also open ...", "just click ...").
+        bool LeadsIn(string word) => lex.LeadInWords.Contains(word) || IsCorrectionLeadIn(word) || word is "also" or "just" or "maybe" or "first";
+        int leads = tokens.Take(tokens.Count - 1).TakeWhile(LeadsIn).Count();
+        var rest = tokens.Skip(leads).ToList();
+        bool isConversation = OpensConversation(rest);
+        if (rest.Count == 1 && (LeadsIn(rest[0]) || (isConversation && CommandVerbs.Contains(rest[0])))) return Opening.Undecided;
+        if (isConversation) return Opening.Other;
+        // "Use Safari" is a command only after something like "no".
+        if (AsksForSomething(rest) || (leads > 0 && IsSteeringActionStarter(rest[0]))) return Opening.Instruction;
+        string soFar = string.Join(' ', rest) + " ";
+        return RequestLeads.Any(lead => lead.StartsWith(soFar, StringComparison.Ordinal)) ? Opening.Undecided : Opening.Other;
+    }
 
     public static Verdict Assess(string raw, VoiceLexicon.Resolved? lexicon = null)
     {

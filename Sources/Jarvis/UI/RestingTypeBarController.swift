@@ -208,7 +208,7 @@ private struct RestingTypeBarView: View {
                     Image(systemName: "keyboard")
                         .font(.system(size: 11, weight: .semibold))
                         .foregroundStyle(Color.white.opacity(isHovered ? 0.72 : 0.46))
-                    Text("Type to Benson")
+                    Text("Type to \(AssistantName.current)")
                         .font(.system(size: 12, weight: .medium))
                         .foregroundStyle(Color.white.opacity(isHovered ? 0.84 : 0.54))
                         .lineLimit(1)
@@ -243,7 +243,7 @@ private struct RestingTypeBarView: View {
         }
         .buttonStyle(.plain)
         .onHover { isHovered = $0 }
-        .accessibilityLabel("Type to Benson")
+        .accessibilityLabel("Type to \(AssistantName.current)")
         .accessibilityHint(Text(model.activationHint))
         .opacity(model.isPresented ? 1.0 : 0.0)
         .offset(y: model.isPresented ? 0 : -6)

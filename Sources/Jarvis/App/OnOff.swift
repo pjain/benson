@@ -2,7 +2,8 @@ import AppKit
 import AVFoundation
 
 /// Turning Benson on and off, and muting it. "Off" is the same switch as Listening in the menu: the microphone is off, for
-/// the name too, and the bar is gone. Muted, only the microphone is off: a task goes on, the bar stays and you can type.
+/// the name too, and the bar is gone. Muted, only the microphone is off: a task goes on, a command that was just said is
+/// still done, the bar stays and you can type.
 @MainActor
 enum OnOff {
     struct Situation: Equatable {
@@ -46,11 +47,21 @@ enum OnOff {
         if AppState.shared.isMuted { unmute() } else { mute() }
     }
 
-    /// Listens at once, and until it is turned off.
+    /// Muted when it was turned off, so muted when it is turned on again. The switch in the menu starts anew.
+    static var comesBackMuted = false
+
+    /// Listens at once, and until it is turned off. Muted, it does all of that but listen.
     private static func turnOn() {
-        let state = AppState.shared
+        let state = AppState.shared, staysMuted = comesBackMuted
         state.isMuted = false
         state.barNote = nil
+        if staysMuted {
+            state.isListeningPausedForLock = false
+            state.isWakeListeningEnabled = true
+            state.isSessionAwake = true
+            state.staysOn = true
+            return mute()
+        }
         guard hasMicrophone else {
             // As it is on a Mac that never had one: the bar stays, and it listens as soon as there is one.
             state.isWakeListeningEnabled = true
@@ -66,21 +77,24 @@ enum OnOff {
         NotchCommandBarController.shared.hide(restoreFocus: NotchCommandBarController.shared.isVisible)
         if GuideModeController.shared.isActive { GuideModeController.shared.stop(completed: false) }
         JarvisOrchestrator.shared.sleepListening(reason: "Turned off with the keyboard")
+        ErrandDesk.shared.stopAll()
+        WatchDesk.shared.end()
+        let wasMuted = state.isMuted
         state.isMuted = false
         state.isWakeListeningEnabled = false
+        comesBackMuted = wasMuted
         state.micFailureNote = nil
         WakeAndSTTManager.shared.stopListening()
         WakeAndSTTManager.shared.forgetCaller()
         state.showBarNote(state.onOffHotkey.map { "Off. Press \($0.glyphs) to turn on" } ?? "Off")
     }
 
-    private static func mute() {
+    /// Also what "mute yourself" does (`mute_self`).
+    static func mute() {
         let state = AppState.shared
+        guard !state.isMuted else { return }
         state.isMuted = true
-        WakeAndSTTManager.shared.cancelPendingCaptureForExternalCommand()
-        WakeAndSTTManager.shared.stopListening()
-        LiveCaptionState.shared.clear()
-        if state.phase == .listening { state.phase = JarvisOrchestrator.shared.hasRunningTask ? .thinking : .sleeping }
+        WakeAndSTTManager.shared.stopListeningAfterCommand()
         state.appendLog("Microphone muted")
         StatusPillController.shared.syncNow(appState: state)
     }

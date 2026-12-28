@@ -8,6 +8,7 @@ using Benson.Core.Models;
 using Benson.Core.Security;
 using Benson.Core.State;
 using Benson.Core.Vision;
+using Benson.Core.Watching;
 using NUnit.Framework;
 using static Benson.Tests.ScriptedApp;
 using Piece = Benson.Tests.WritingModel.Piece;
@@ -20,7 +21,7 @@ namespace Benson.Tests;
 /// </summary>
 [TestFixture]
 [Parallelizable(ParallelScope.Children)]
-public sealed class LoopTests
+public sealed partial class LoopTests
 {
     private const string Finished = """{"say":"Done.","actions":[],"more_steps":false}""";
 
@@ -31,6 +32,28 @@ public sealed class LoopTests
     private static string Press(string name) => $$"""{"op":"press","target":"{{name}}"}""";
 
     // ---------------- steps ----------------
+
+    /// <summary>Under Wayland nobody knows where a hidden app is, so nothing could be painted over in a picture.</summary>
+    [Test, CancelAfter(30_000)]
+    public async Task WhileAHiddenAppMayShow_TheModelGoesByTheControls_AndIsToldWhy()
+    {
+        using var desk = new Desk(n => n == 1 ? Plan(Press("Save")) : [new(0, Finished)]);
+        desk.App.Set(Button("Save", 100, 100));
+        desk.App.WhenPressed = _ =>
+        {
+            desk.App.Add(Text("Saved", 100, 400));
+            desk.Vision.InTheWay = null;
+        };
+        desk.Vision.InTheWay = "KeePassXC";
+
+        await desk.Do("save it");
+
+        Assert.That(desk.Model.Asked(1), Does.Contain(OrchestratorHelpers.NoPictureNote).And.Contain("Save").And.Not.Contain("KeePassXC"));
+        Assert.That(desk.Model.Pictures(1), Is.Zero);
+        Assert.That(desk.App.Pressed, Is.EqualTo(new[] { "Save" }), desk.Told());
+        Assert.That(desk.Model.Asked(2), Does.Not.Contain("NO SCREENSHOT"));
+        Assert.That(desk.Model.Pictures(2), Is.EqualTo(1));
+    }
 
     /// <summary>Seen on Windows: "switch to dark mode" was answered with a plan alone, and the task ended without a word.</summary>
     [Test, CancelAfter(30_000)]
@@ -156,6 +179,29 @@ public sealed class LoopTests
         Assert.That(efforts, Is.EqualTo(new[] { "turn 1, Lowest", "turn 2, Lowest", "turn 3, Medium", "turn 4, Lowest", "turn 5, Medium" }), desk.Told());
     }
 
+    /// <summary>Settings were in front, and "Blocked" ended the task. The step is left out, and the model brings the right app forward.</summary>
+    [Test, CancelAfter(30_000)]
+    public async Task AStepThatMeetsBensonsOwnWindow_IsLeftOut_AndTheTaskGoesOn()
+    {
+        using var desk = new Desk(n => n switch
+        {
+            1 => Plan("""{"op":"type_text","text":"hello"},{"op":"key","key":"tab"}"""),
+            2 => Plan("""{"op":"key","key":"tab"}""", done: true),
+            _ => [new(0, Finished)]
+        });
+        var (pid, name) = (desk.App.Pid, desk.App.AppName);
+        (desk.App.Pid, desk.App.AppName) = (Environment.ProcessId, "Benson");
+        desk.Brain.Trace = (kind, _) => { if (kind == "ask" && desk.Model.Requests == 1) (desk.App.Pid, desk.App.AppName) = (pid, name); };
+
+        var task = await desk.Do("write hello");
+
+        Assert.That(task.Outcome, Is.Not.EqualTo(TaskRunOutcome.Blocked), desk.Told());
+        Assert.That(desk.Model.Asked(2), Does.Contain("one of Benson's own windows").And.Contain("focus_window"));
+        Assert.That(desk.Questions, Is.Empty);
+        Assert.That(desk.Replies, Has.None.Contains("Blocked"));
+        Assert.That(desk.Input.Keys, Has.Count.EqualTo(1), "the first Tab came after the step that was left out");
+    }
+
     private const string LongRequest = "make the title of every slide blue, then put the date of today below it, then make a last slide that says thank you, and after that save all of it as a PDF file next to the slides";
 
     /// <summary>The effort setting says how much the model thinks, and never which one it is.</summary>
@@ -248,6 +294,32 @@ public sealed class LoopTests
         await task;
 
         Assert.That(desk.App.Pressed, Is.EqualTo(new[] { "Publish", "Cancel" }), desk.Told());
+    }
+
+    /// <summary>"How many are left?" in the middle of a task: the answer is there at once, and the work goes on.</summary>
+    [Test, CancelAfter(30_000)]
+    public async Task AQuestionWhileWorkingIsAnsweredWithoutStopping()
+    {
+        using var desk = new Desk(n => n switch
+        {
+            1 => Plan(Press("First")),
+            2 => Plan(Press("Second"), more: ""","say":"Two are left." """),
+            _ => Plan(Press("Third"), done: true)
+        });
+        string? shown = null;
+        desk.App.Set(Button("First", 100, 100), Button("Second", 100, 200), Button("Third", 100, 300));
+        desk.App.WhenPressed = n =>
+        {
+            if (n.Title == "First") desk.Brain.InjectSteeringNote("how many are left?");
+            if (n.Title == "Third") shown = desk.State.ReplyText;
+            desk.App.Remove(n.Title);
+        };
+
+        await desk.Do("put these three away");
+
+        Assert.That(desk.App.Pressed, Is.EqualTo(new[] { "First", "Second", "Third" }), desk.Told());
+        Assert.That(shown, Is.EqualTo("Two are left."), desk.Told());
+        Assert.That(desk.Model.Asked(2), Does.Contain("how many are left?").And.Contain("answer in `say` now and keep going"));
     }
 
     [Test, CancelAfter(30_000)]
@@ -528,6 +600,45 @@ public sealed class LoopTests
         Assert.That(desk.Model.Asked(2), Does.Contain("no text field has the focus"));
     }
 
+    /// <summary>
+    /// A click beside a small window gave the keyboard to the folder behind it, and what was meant for the window went there.
+    /// </summary>
+    [TestCase("File Explorer", "File Explorer has the keyboard and no text field in it")]
+    [TestCase("Photos", "the last press went to Photos and not to App")]
+    [CancelAfter(30_000)]
+    public async Task TextDoesNotGoToAnAppThatAPressLedToByMistake(string behind, string why)
+    {
+        using var desk = new Desk(n => n == 1 ? Plan("""{"op":"click","x":700,"y":200},{"op":"type_text","text":"128"}""", done: true) : [new(0, Finished)]);
+        desk.App.Set(Button("7", 100, 100));
+        desk.Input.WhenClicked = _ =>
+        {
+            (desk.App.Pid, desk.App.AppName) = (99, behind);
+            desk.App.Set(Text("Holiday", 600, 180));
+        };
+
+        await desk.Do("work out 128 times 3");
+
+        Assert.That(desk.Input.Typed, Is.Empty);
+        Assert.That(desk.Model.Asked(2), Does.Contain(why));
+    }
+
+    [Test, CancelAfter(30_000)]
+    public async Task TextGoesToTheFieldOfAnotherAppThatWasPressed()
+    {
+        using var desk = new Desk(n => n == 1 ? Plan("""{"op":"click","x":700,"y":200},{"op":"type_text","text":"128"}""", done: true) : [new(0, Finished)]);
+        desk.App.Set(Button("7", 100, 100));
+        desk.Input.WhenClicked = _ =>
+        {
+            (desk.App.Pid, desk.App.AppName) = (99, "Photos");
+            // It opens a moment later.
+            desk.App.In(120, () => desk.App.KeyboardTakes = true);
+        };
+
+        await desk.Do("look for number 128 in there");
+
+        Assert.That(desk.Input.Typed, Is.EqualTo(new[] { "128" }), desk.Told());
+    }
+
     /// <summary>A page that takes what is in its field a moment after "Add", and draws the field anew then.</summary>
     private static void KeepsAList(Desk desk, int takesMs)
     {
@@ -571,8 +682,14 @@ public sealed class LoopTests
     {
         using var desk = new Desk(_ => [new(0, """{"actions":[{"op":"type_text","target":"Item","text":"Garlic"}"""), new(700, "," + Press("Add") + """],"done":true}""")]);
         KeepsAList(desk, 50);
-        // The page was not finished yet, and draws its field once more.
-        desk.App.In(1100, () => { if (desk.Input.Typed.Count > 0) { desk.App.Remove("Item"); desk.App.Add(Field("Item", 100, 100) with { IsFocused = true, Key = "field late" }); } });
+        // The page is still not finished, and draws its field once more when the text has been used. By the clock this could
+        // fall between the typing and the press.
+        var pressed = desk.App.WhenPressed!;
+        desk.App.WhenPressed = n =>
+        {
+            pressed(n);
+            if (n.Title == "Add") desk.App.In(100, () => { desk.App.Remove("Item"); desk.App.Add(Field("Item", 100, 100) with { IsFocused = true, Key = "field late" }); });
+        };
         var typed = desk.Input.WhenTyped!;
         desk.Input.WhenTyped = text => { typed(text); if (desk.Input.Typed.Count == 0) desk.App.In(300, () => desk.App.Change("Item", c => c with { Value = null })); };
 
@@ -1216,7 +1333,55 @@ public sealed class LoopTests
         Assert.That(desk.Model.Asked(2), Does.Contain("Chat is over that spot now"));
     }
 
+    /// <summary>What lies on the desktop shows beside the windows. It belongs to no app in front, and can be clicked all the same.</summary>
+    [Test, CancelAfter(30_000)]
+    public async Task AFileOnTheDesktopCanBeClickedBesideTheAppInFront()
+    {
+        using var desk = new Desk(n => n == 1 ? Plan("""{"op":"double_click","x":700,"y":200}""", done: true) : [new(0, Finished)]);
+        desk.App.Set(Button("Photo", 100, 100));
+        desk.App.Windows.Add(new WindowOnScreen(new RunningAppInfo(desk.App.Pid, "App", "app"), new RectD(0, 0, 400, 400)));
+        desk.App.Windows.Add(new WindowOnScreen(new RunningAppInfo(99, "File Explorer", "explorer"), new RectD(0, 0, 1600, 1200)));
+        desk.Input.WhenClicked = _ => desk.App.Picture++;
+
+        await desk.Do("open the holiday file there");
+
+        Assert.That(desk.Input.Clicks, Is.EqualTo(1), desk.Told());
+        Assert.That(desk.App.Pid, Is.EqualTo(7), "the app in front stays there");
+    }
+
     // ---------------- finished ----------------
+
+    /// <summary>"Why open source?" stood on the page behind the tab, and no step has opened it.</summary>
+    [TestCase("w", 1)]
+    [TestCase("n", 2)]
+    [CancelAfter(30_000)]
+    public async Task ThePageBehindAClosedTabIsNoReasonToGoOn(string key, int requests)
+    {
+        using var desk = new Desk(n => n == 1 ? Plan($$"""{"op":"hotkey","keys":["ctrl","{{key}}"]}""", done: true) : [new(0, Finished)]);
+        desk.App.Title = "Inbox";
+        desk.App.Set(Text("Inbox", 10, 60), Button("Reply", 10, 100));
+        desk.Input.WhenKeys = _ =>
+        {
+            desk.App.Title = "Benson";
+            desk.App.Set(Text("Why open source?", 10, 60), Button("Open menu", 300, 60));
+        };
+
+        await desk.Do("put this mail away");
+
+        Assert.That(desk.Model.Requests, Is.EqualTo(requests), desk.Told());
+    }
+
+    [Test, CancelAfter(30_000)]
+    public async Task ItsOwnWindowsMayBeClosed()
+    {
+        using var desk = new Desk(n => n == 1 ? Plan("""{"op":"close_app","target":"Benson"}""", done: true) : [new(0, Finished)]);
+        desk.App.Set(Button("Photo", 100, 100));
+
+        await desk.Do("close your settings");
+
+        Assert.That(desk.Questions, Is.Empty);
+        Assert.That(desk.Model.Asked(2), Does.Contain("you have no window of your own open"), "this desk has none");
+    }
 
     [Test, CancelAfter(30_000)]
     public async Task AQuestionThatTheLastStepOpensKeepsTheTaskGoing()
@@ -1388,6 +1553,55 @@ public sealed class LoopTests
         Assert.That(task.Turns, Is.EqualTo(1));
     }
 
+    /// <summary>The first answer is given up at the first change. The second is used, or the one after it when the step is about the page.</summary>
+    [TestCase(false, 2)]
+    [TestCase(true, 3)]
+    [CancelAfter(30_000)]
+    public async Task OnAPageThatFillsUp_AStepThatNeedsNothingOfItIsNotAskedForAgainAndAgain(bool isAboutThePage, int requests)
+    {
+        using var desk = new Desk(_ => Plan(isAboutThePage ? Press("Post 0") : """{"op":"open_url","url":"https://shop.example/"}""", done: true, afterMs: 1200));
+        desk.App.Set(Button("Post 0", 100, 100));
+        int asked = 0;
+        desk.App.WhenPressed = _ => asked = desk.Model.Requests;
+        desk.Tools.WhenOpened = _ => asked = desk.Model.Requests;
+        for (int i = 1; i < 20; i++)
+        {
+            int post = i;
+            desk.App.In(post * 300, () => { desk.App.Picture = post; desk.App.Add(Button($"Post {post}", 100, 100 + post * 40)); });
+        }
+
+        await desk.Do(isAboutThePage ? "open the first post" : "bring up the shop");
+
+        Assert.That(asked, Is.EqualTo(requests), desk.Told());
+    }
+
+    /// <summary>
+    /// The site that was opened while the user spoke loads after the request was sent. When that is at once, Benson asks again
+    /// with the page in view. Later, the answer that is on its way comes sooner than a new one would, and it is used.
+    /// </summary>
+    [TestCase(150, false)]
+    [TestCase(1_100, true)]
+    [CancelAfter(30_000)]
+    public async Task APageThatComesAfterTheRequest_DropsTheAnswerOnlyWhenItComesAtOnce(int pageAfterMs, bool isUsed)
+    {
+        const string direct = "https://www.reddit.com/user/me/saved";
+        using var desk = new Desk(n => n == 1 ? Plan($$"""{"op":"open_url","url":"{{direct}}"}""", afterMs: 1500) : isUsed ? [new(0, Finished)] : Plan(Press("Saved"), done: true));
+        desk.App.Set(Text("Start", 100, 100), Button("News", 300, 100), Button("Weather", 400, 100));
+        desk.App.WhenPressed = _ => desk.App.Set(Text("Your saved posts", 100, 100));
+        desk.Tools.WhenOpened = url => { if (url == direct) desk.App.Set(Text("Your saved posts", 100, 100)); };
+
+        desk.Brain.HandleSpeculativeTarget(new(SpeculativeTargetKind.Url, "https://www.reddit.com"));
+        var task = desk.Do("go to Reddit and open my saved posts");
+        await desk.Until(() => desk.Model.Requests == 1);
+        desk.App.In(pageAfterMs, () => { desk.App.Title = "Reddit"; desk.App.Set(Text("Popular", 100, 60), Button("Saved", 100, 100), Button("Log out", 300, 100)); });
+        await task;
+
+        Assert.That(desk.Model.Asked(1), Does.Contain("OPENING NOW"), "the command did not wait for the page");
+        Assert.That(desk.Tools.Opened.Contains(direct), Is.EqualTo(isUsed), desk.Told());
+        Assert.That(desk.App.Pressed, Is.EqualTo(isUsed ? Array.Empty<string>() : ["Saved"]), desk.Told());
+        if (!isUsed) Assert.That(desk.Model.AskedAt[2] - desk.Model.AskedAt[1], Is.LessThan(1_400), "not only when the first answer has come");
+    }
+
     [Test, CancelAfter(30_000)]
     public async Task OnceAStepWasTaken_AChangeOnScreenDropsNothing()
     {
@@ -1480,11 +1694,11 @@ public sealed class LoopTests
     // ---------------- what the model is told ----------------
 
     [Test, CancelAfter(30_000)]
-    public async Task EveryLookTellsWhatChanged_WhatIsFurtherDown_AndUpTo120Controls()
+    public async Task EveryLookTellsWhatChanged_WhatIsFurtherDownAndUp_AndUpTo120Controls()
     {
         using var desk = new Desk(n => n == 1 ? Plan(Press("Add to cart")) : [new(0, Finished)]);
         desk.App.Set([Button("Add to cart", 10, 10), .. Enumerable.Range(0, 150).Select(i => Button($"Item {i:000}", 10 + i % 10 * 90, 60 + i / 10 * 30))]);
-        desk.App.Below.Add(Button("Read the reviews", 100, 1400));
+        desk.App.Below.AddRange([Button("Read the reviews", 100, 1400), Button("Change the size", 100, -300) with { IsAbove = true }]);
         desk.App.WhenPressed = _ =>
         {
             desk.App.In(150, () => desk.App.Add(Text("Added to your cart", 100, 700)));
@@ -1497,6 +1711,7 @@ public sealed class LoopTests
         {
             Assert.That(desk.Model.Asked(turn), Does.Contain("Item 100"), $"look {turn}");
             Assert.That(desk.Model.Asked(turn), Does.Contain("FURTHER DOWN THE PAGE").And.Contain("Read the reviews"), $"look {turn}");
+            Assert.That(desk.Model.Asked(turn), Does.Contain("FURTHER UP THE PAGE").And.Contain("Change the size"), $"look {turn}");
         }
         Assert.That(desk.Model.Asked(2), Does.Contain("WHAT CHANGED ON SCREEN AFTER THOSE STEPS").And.Contain("'Item 003'"));
         Assert.That(desk.Model.Asked(2), Does.Contain("COMPLETED STEPS").And.Contain("press Add to cart"));
@@ -1562,7 +1777,90 @@ public sealed class LoopTests
 
         await desk.Do("set this up the way I like it");
 
-        Assert.That(desk.Model.Asked(4), works ? Does.Not.Contain("Nothing on screen changed in the last 2 turns") : Does.Contain("Nothing on screen changed in the last 2 turns"));
+        // Tries that failed have a note of their own, which stands in place of the one about a screen that did not change.
+        Assert.That(desk.Model.Asked(4), Does.Not.Contain("Nothing on screen changed in the last 2 turns"));
+        Assert.That(desk.Model.Asked(4), works ? Does.Not.Contain("tries failed") : Does.Contain("The last 3 tries failed"));
+    }
+
+    /// <summary>After the second failed try it is told to say what is in the way, and after the fifth the task ends.</summary>
+    [TestCase("", "I stopped: the last 5 tries didn\u2019t work. What should I try instead?")]
+    [TestCase("The page has no such button.", "The page has no such button.")]
+    [CancelAfter(60_000)]
+    public async Task WhenNothingWorks_ItSaysSoAndStops(string said, string reply)
+    {
+        using var desk = new Desk(n => [new(0, $$"""{"say":"{{said}}","actions":[{"op":"open_url","url":"ftp://files{{n}}.example/"}],"more_steps":true}""")]);
+        desk.App.Set(Button("Save", 100, 100));
+
+        var task = await desk.Do("export this for me");
+
+        Assert.That(desk.Model.Asked(2), Does.Not.Contain("tries failed"));
+        Assert.That(desk.Model.Asked(3), Does.Contain("The last 2 tries failed").And.Contain("what is in the way"));
+        Assert.That(desk.Model.Requests, Is.EqualTo(5), desk.Told());
+        Assert.That(desk.Replies.Last(), Is.EqualTo(reply));
+        Assert.That(task.Outcome, Is.EqualTo(TaskRunOutcome.Stalled));
+    }
+
+    [Test]
+    public void OneFailedTryIsNormal()
+    {
+        Assert.That(StuckPolicy.Note(1), Is.Null);
+        Assert.That(StuckPolicy.Note(2), Does.Contain("what is in the way"));
+        Assert.That(StuckPolicy.ShouldEnd(4), Is.False);
+        Assert.That(StuckPolicy.ShouldEnd(5), Is.True);
+    }
+
+    /// <summary>A page that goes along with the wheel is being read. When it does not, the model hears that.</summary>
+    [TestCase(true)]
+    [TestCase(false)]
+    [CancelAfter(30_000)]
+    public async Task ScrollingOnIsNoLoop_WhileThePageMoves(bool moves)
+    {
+        using var desk = new Desk(n => n <= 3 ? Plan("""{"op":"scroll","dy":-6}""") : [new(0, Finished)]);
+        var at = new List<PointD>();
+        desk.App.Set(Text("A long page", 100, 60));
+        desk.Input.WhenScrolled = (point, _) => { at.Add(point); if (moves) desk.App.Picture++; };
+
+        await desk.Do("read this page to the end");
+
+        Assert.That(desk.Model.Asked(2), moves ? Does.Not.Contain("nothing moved") : Does.Contain("scrolled, but nothing moved: it is at the end already"));
+        Assert.That(desk.Model.Asked(4), moves ? Does.Not.Contain("STRATEGY RECOVERY") : Does.Contain("You did the same thing 3 times in a row (scroll:down)"));
+        Assert.That(at[0], Is.EqualTo(new PointD(10, 10)), "where the pointer is");
+    }
+
+    /// <summary>A tab under the pointer does not scroll. The page below it is what was meant, also when it was only said.</summary>
+    [TestCase(true, false, 1)]
+    [TestCase(true, true, 1)]
+    [TestCase(false, false, 2)]
+    [TestCase(false, true, 2)]
+    [CancelAfter(30_000)]
+    public async Task WhenNothingMovesUnderThePointer_TheMiddleOfTheWindowIsScrolled(bool movesThere, bool isSaid, int times)
+    {
+        using var desk = new Desk(n => n == 1 ? Plan("""{"op":"scroll","dy":-6}""") : [new(0, Finished)]);
+        var at = new ConcurrentQueue<PointD>();
+        desk.App.Set(Text("A long page", 100, 60));
+        desk.App.Windows.Add(new WindowOnScreen(new RunningAppInfo(desk.App.Pid, "App", "app"), new RectD(0, 0, 1000, 800)));
+        desk.Input.WhenScrolled = (point, _) => { at.Enqueue(point); if (movesThere || point.X > 10) desk.App.Picture++; };
+
+        if (isSaid) desk.Brain.PerformLiveScroll(new LiveScrollCommand(ScrollDirection.Down, ScrollMagnitude.Normal, IsPureScroll: true));
+        else await desk.Do("read this page to the end");
+        await desk.Until(() => at.Count >= times);
+        await Task.Delay(300);
+
+        PointD[] places = [new(10, 10), new(500, 400)];
+        Assert.That(at, Is.EqualTo(places.Take(times)));
+    }
+
+    [Test]
+    public void ScrollingOnEndsAtTheEndOfThePage()
+    {
+        ActionStep down = new() { Op = "scroll", Dy = -6 }, press = new() { Op = "press", Target = "Next" };
+        Assert.That(ScrollAim.IsScrollingOn([down], ["scroll: scrolled"]), Is.True);
+        Assert.That(ScrollAim.IsScrollingOn([down], [$"scroll: {ScrollAim.Result(moved: false)}"]), Is.False);
+        Assert.That(ScrollAim.IsScrollingOn([down, press], []), Is.False);
+        Assert.That(ScrollAim.IsScrollingOn([], []), Is.False);
+        var sevenTimes = Enumerable.Repeat("scroll:down", 7).ToList();
+        Assert.That(OrchestratorHelpers.DetectRepetition(sevenTimes, ScrollAim.MostInARow), Is.Null);
+        Assert.That(OrchestratorHelpers.DetectRepetition([.. sevenTimes, "scroll:down"], ScrollAim.MostInARow), Does.Contain("8 times in a row"));
     }
 
     [TestCase(true)]
@@ -1860,6 +2158,88 @@ public sealed class LoopTests
 
         Assert.That(desk.Input.Keys, Is.EqualTo(new[] { "return" }), desk.Told());
         Assert.That(desk.Questions, Has.Count.EqualTo(questions), string.Join(" | ", desk.Questions));
+    }
+
+    /// <summary>What was allowed goes with the task it was allowed for. The Mac forgets it at the same moments.</summary>
+    [TestCase(false)]
+    [TestCase(true)]
+    [CancelAfter(30_000)]
+    public async Task AYesForATerminalDoesNotOutliveAStop(bool sleeps)
+    {
+        using var desk = new Desk(turn => Plan(turn == 1 ? """{"op":"type_text","text":"make release"}""" : """{"op":"key","key":"return"}""", done: true)) { SaysYes = true };
+        desk.App.AppName = "Windows Terminal";
+        await desk.Do("ship it", afterReadingTheWeb: true);
+        Assert.That(desk.Questions, Has.Count.EqualTo(1), desk.Told());
+
+        if (sleeps) desk.Brain.SleepListening();
+        else desk.Brain.EmergencyStop();
+        desk.Brain.HandleUserCommand("go on with it", fromOpenSession: false, preserveTaintSkipHostSeed: true);
+        await desk.Until(() => desk.Input.Keys.Contains("return"));
+        Assert.That(desk.Questions, Has.Count.EqualTo(2), string.Join(" | ", desk.Questions));
+    }
+
+    [TestCase("""{"op":"type_text","text":"Try the build again"},{"op":"key","key":"return"}""")]
+    [TestCase("""{"op":"type_text","text":"Try the build again\n"}""")]
+    [CancelAfter(30_000)]
+    public async Task AMessageToAnAgentInATerminalIsAskedAboutOnce(string steps)
+    {
+        using var desk = new Desk(_ => Plan(steps, done: true)) { SaysYes = true };
+        (desk.App.AppName, desk.App.Title) = ("Windows Terminal", "notes \u2014 claude \u2014 90x41");
+
+        await desk.Do("ship it", afterReadingTheWeb: true);
+
+        Assert.That(desk.Input.Typed, Has.Count.EqualTo(1), desk.Told());
+        Assert.That(desk.Questions, Has.Count.EqualTo(1), string.Join(" | ", desk.Questions));
+        Assert.That(desk.Questions.Single(), Does.Contain("Send in Claude"));
+    }
+
+    /// <summary>The Run box belongs to Explorer. What waits in it is a question when Enter starts it, and not before.</summary>
+    [TestCase("""{"op":"type_text","text":"setup --all"}""", null, null)]
+    [TestCase("""{"op":"type_text","text":"setup --all\n"}""", null, "setup --all")]
+    [TestCase("""{"op":"type_text","text":"setup --all"},{"op":"key","key":"enter"}""", null, "setup --all")]
+    [TestCase("""{"op":"type_text","text":"setup --all"},{"op":"key","key":"enter"}""", "old setup --all", "old setup --all")]
+    [TestCase("""{"op":"hotkey","keys":["ctrl","shift","enter"]}""", "somebody else's line", "somebody else's line")]
+    [CancelAfter(30_000)]
+    public async Task AfterAPageTheRunBoxAsksWhenItStartsALine(string steps, string? field, string? asked)
+    {
+        using var desk = new Desk(_ => Plan(steps, done: true)) { SaysYes = true };
+        desk.App.AppName = "File Explorer";
+        desk.App.FocusedField = field is null ? null : new FocusedField(field, "Open:");
+
+        await desk.Do("get it ready", afterReadingTheWeb: true);
+
+        Assert.That(desk.Shown, Is.EqualTo(asked is null ? [] : new[] { asked }), desk.Told());
+        Assert.That(desk.Input.Typed.Count + desk.Input.Hotkeys.Count, Is.GreaterThan(0), desk.Told());
+    }
+
+    /// <summary>"OK" in the Run box and a result in a start menu start something, as Enter does. A file in a folder is only opened.</summary>
+    [TestCase("File Explorer", "OK", "setup --all")]
+    [TestCase("krunner", "Setup, App", "Setup")]
+    [TestCase("File Explorer", "Setup", null)]
+    [CancelAfter(30_000)]
+    public async Task AfterAPageAClickThatStartsSomethingAsks(string app, string control, string? asked)
+    {
+        using var desk = new Desk(n => n == 1 ? Plan(Press(control), done: true) : [new(0, Finished)]) { SaysYes = true };
+        desk.App.AppName = app;
+        desk.App.FocusedField = new FocusedField("setup --all", "Open:");
+        desk.App.Set(Button(control, 100, 100));
+        desk.App.WhenPressed = _ => desk.App.Remove(control);
+
+        await desk.Do("get it ready", afterReadingTheWeb: true);
+
+        Assert.That(desk.Shown, Is.EqualTo(asked is null ? [] : new[] { asked }), desk.Told());
+        Assert.That(desk.App.Pressed, Is.EqualTo(new[] { control }), desk.Told());
+    }
+
+    [Test, CancelAfter(30_000)]
+    public async Task ASecondMessageToAnAgentIsShownByItself()
+    {
+        using var desk = new Desk(_ => Plan("""{"op":"type_text","text":"Try the build again\n"},{"op":"type_text","text":"Now the tests\n"}""", done: true)) { SaysYes = true };
+        (desk.App.AppName, desk.App.Title) = ("Windows Terminal", "notes \u2014 claude \u2014 90x41");
+
+        await desk.Do("ship it", afterReadingTheWeb: true);
+
+        Assert.That(desk.Shown, Is.EqualTo(new[] { "Try the build again", "Now the tests" }), desk.Told());
     }
 
     [Test, CancelAfter(30_000)]
@@ -2810,6 +3190,27 @@ public sealed class LoopTests
         Assert.That(desk.Told(), Does.Contain("It was on, so it should be off now"));
     }
 
+    /// <summary>One wrong address ended the whole task, and the user heard of an unsafe action.</summary>
+    [Test, CancelAfter(30_000)]
+    public async Task AnAddressThatCannotBeOpened_IsTold_AndTheTaskGoesOn()
+    {
+        using var desk = new Desk(n => n switch
+        {
+            1 => Plan("""{"op":"open_url","url":"twitter://timeline"},{"op":"press","target":"Save"}""", done: true),
+            2 => Plan("""{"op":"open_app","target":"https://x.com/home"}""", done: true),
+            _ => [new(0, Finished)]
+        });
+        desk.App.Set(Button("Save", 100, 100));
+
+        var task = await desk.Do("show me what is new on X");
+
+        Assert.That(desk.Model.Asked(2), Does.Contain(UnsafeUrlRecoveryPolicy.CorrectiveNote), desk.Told());
+        Assert.That(desk.Tools.Opened, Is.EqualTo(new[] { "https://x.com/home" }));
+        Assert.That(desk.App.Pressed, Is.Empty, "it was meant for the page");
+        Assert.That(desk.Questions, Is.Empty);
+        Assert.That(task.Outcome, Is.EqualTo(TaskRunOutcome.Completed));
+    }
+
     // ---------------- helpers ----------------
 
     private static AXNodeSnapshot Option(string name, int y) => new(0, "MenuItem", name, null, 100, y, 120, 18, IsEnabled: true) { Key = $"option {name}", InPopup = true };
@@ -2818,7 +3219,6 @@ public sealed class LoopTests
     internal sealed class Desk : IDisposable
     {
         private readonly string _folder = Directory.CreateTempSubdirectory("benson-loop-").FullName;
-        private readonly LocalWatcherManager _watcher;
         private readonly GuideModeController _guide;
         private readonly TaskCompletionSource<TaskRunSummary> _finished = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
@@ -2834,23 +3234,25 @@ public sealed class LoopTests
             State.RefreshSecretStatus();
             var cues = new SilentSoundCuePlayer();
             var overlay = new HeadlessOverlayHost();
-            var safety = new SafetyGate();
-            _watcher = new LocalWatcherManager(State, Vision, cues);
+            var safety = _safety;
             _guide = new GuideModeController(State, Vision, cues, overlay);
             Brain = new JarvisOrchestrator(
-                State, secrets, safety, new ActionJournal(), new JarvisMemoryStore(Path.Combine(_folder, "memory.md")), _watcher, _guide,
+                State, secrets, safety, new ActionJournal(), Memory = new JarvisMemoryStore(Path.Combine(_folder, "memory.md")) { IsOn = () => State.UsesMemory }, _guide,
                 App, Input, Vision, new UnavailableScreenRecorder(), Tools, new UnavailableParakeetStt(), EarlybirdLocalStt.Shared,
                 new SilentTtsPlayer(), cues, overlay,
                 consumeLatestWav: () => null, resetSttForConfirmation: () => { }, markEmergencyStop: () => { },
                 openMicStillInUse: () => { }, forceSleepStt: () => { }, setMicMuted: _ => { });
             Brain.LooksAtTheEnd = false;
+            Brain.Shortcuts = Shortcuts = new VoiceShortcutStore(Path.Combine(_folder, "shortcuts.md"));
             Brain.TaskFinished += t => _finished.TrySetResult(t);
             State.PropertyChanged += (_, e) =>
             {
                 if (e.PropertyName == nameof(AppState.ReplyText) && State.ReplyText is { Length: > 0 } reply) Replies.Enqueue(reply);
                 if (e.PropertyName != nameof(AppState.PendingConfirmation) || State.PendingConfirmation is not { } question) return;
                 Questions.Enqueue(question.Summary);
-                _ = Task.Run(() => safety.ResolveConfirmation(SaysYes, p => State.PendingConfirmation = p));
+                Shown.Enqueue(question.CommandPreview);
+                if (WhenAsked is { } answer) answer(this);
+                else _ = Task.Run(() => Answer(SaysYes));
             };
         }
 
@@ -2861,9 +3263,17 @@ public sealed class LoopTests
         public WritingModel Model { get; }
         public AppState State { get; }
         public JarvisOrchestrator Brain { get; }
+        public JarvisMemoryStore Memory { get; }
+        public VoiceShortcutStore Shortcuts { get; }
         public ConcurrentQueue<string> Replies { get; } = new();
         public ConcurrentQueue<string> Questions { get; } = new();
+        /// <summary>The text on each question.</summary>
+        public ConcurrentQueue<string> Shown { get; } = new();
         public bool SaysYes { get; init; }
+        /// <summary>What happens at a question instead of an answer at once.</summary>
+        public Action<Desk>? WhenAsked { get; init; }
+        public void Answer(bool yes) => _safety.ResolveConfirmation(yes, p => State.PendingConfirmation = p);
+        private readonly SafetyGate _safety = new();
         /// <summary>See <see cref="EndCheckTests"/>. The other tests count requests, and there it would only be one more.</summary>
         public bool LooksAtTheEnd { init => Brain.LooksAtTheEnd = value; }
 
@@ -2896,7 +3306,6 @@ public sealed class LoopTests
         {
             Brain.EmergencyStop();
             Brain.Dispose();
-            _watcher.Dispose();
             _guide.Dispose();
             Model.Dispose();
             try { Directory.Delete(_folder, recursive: true); } catch { }
@@ -2920,15 +3329,21 @@ public sealed class LoopTests
 
         public Action<PointD, int>? WhenScrolled { get; set; }
         public override void Scroll(int dx, int dy, PointD? at = null, bool preserveCursor = false) => WhenScrolled?.Invoke(at ?? CurrentMouseLocation(), dy);
+        public override Task ScrollSmoothAsync(int dxPixels, int dyPixels, int steps, PointD? at = null, CancellationToken ct = default)
+        {
+            WhenScrolled?.Invoke(at ?? CurrentMouseLocation(), dyPixels);
+            return base.ScrollSmoothAsync(dxPixels, dyPixels, steps, at, ct);
+        }
 
         public List<string> Hotkeys { get; } = [];
         public long HotkeyAt { get; private set; }
         public Action<string>? WhenKeys { get; set; }
-        public List<string> Keys { get; } = [];
+        public new List<string> Keys { get; } = [];
         public Action<string>? WhenKey { get; set; }
         public override void PressKey(string key)
         {
             Keys.Add(key);
+            app.DateWithKeyboard?.Press(key);
             WhenKey?.Invoke(key);
         }
         public override void PressHotkey(IReadOnlyList<string> keys)
@@ -2945,6 +3360,7 @@ public sealed class LoopTests
         {
             TypedAt = Environment.TickCount64;
             if (WhenTyped is null) app.Picture++;
+            app.DateWithKeyboard?.Type(text);
             WhenTyped?.Invoke(text);
             return base.TypeTextAsync(text, ct);
         }
@@ -2965,6 +3381,9 @@ public sealed class LoopTests
             LookedBack.Enqueue(windowSeconds);
             return Task.FromResult(Film);
         }
+        /// <summary>A hidden app that has a window open, on a desktop that does not say where.</summary>
+        public string? InTheWay { get; set; }
+        public string? InTheWayOfPictures(IReadOnlySet<string> excludedAppNames) => InTheWay;
         /// <summary>What happens is too small for the sum of the picture.</summary>
         public bool LooksTheSame { get; set; }
         public override ulong CurrentRingHash() => LooksTheSame ? 1 : base.CurrentRingHash();
@@ -2997,16 +3416,44 @@ public sealed class LoopTests
             return Task.FromResult(baseFrame);
         }
         public ScreenPrint? TakePrint() => app.Print();
+        /// <summary>What a window shows that is watched. Without it there are no pictures of one window here.</summary>
+        public Func<WindowLook>? OneWindow { get; set; }
+        public string? WhyNoWindowPictures => OneWindow is null ? "there is no picture of one window" : null;
+        public Task<WindowLook> LookAtAsync(IntPtr window, CancellationToken ct = default) => Task.FromResult(OneWindow?.Invoke() ?? WindowLook.Hidden("no picture"));
+        public Task<byte[]> ForAIAsync(WindowPicture picture, bool hidesSecrets, CancellationToken ct = default) => Task.FromResult<byte[]>([1]);
+        public byte[]? Cut(byte[] jpeg, RectI part) => [2];
         public Task<IReadOnlyList<OcrTextTarget>> ExtractOcrTargetsAsync(bool privacyShieldEnabled = true, bool accurate = false, CancellationToken ct = default) =>
             Task.FromResult<IReadOnlyList<OcrTextTarget>>([.. Words]);
     }
 
-    internal sealed class Shelf : HeadlessRunTests.StubTools
+    internal sealed class Shelf : HeadlessRunTests.StubTools, ISystemToolsEngine
     {
+        /// <summary>What is on the clipboard, and how many times something was put there.</summary>
+        public string? Copied { get => _copied; set { _copied = value; Copies++; } }
+        private string? _copied;
+        public int Copies { get; private set; }
+        public override string? GetClipboardIfSafe(bool redactSecrets = true) => Copied;
+        public override void SetClipboard(string? text) => Copied = text;
+        public string? ClipboardMark() => $"copy {Copies}";
+
         /// <summary>What comes of a command.</summary>
         public Func<string, ToolExecResult>? WhenRun { get; set; }
         public override Task<ToolExecResult> RunShellAsync(string command, int timeoutSeconds = 15, bool sanitizedEnvironment = true, CancellationToken ct = default) =>
             WhenRun is { } run ? Task.FromResult(run(command)) : base.RunShellAsync(command, timeoutSeconds, sanitizedEnvironment, ct);
+        public override Task<ToolExecResult> RunScriptAsync(string script, int timeoutSeconds = 8, CancellationToken ct = default) =>
+            WhenRun is { } run ? Task.FromResult(run(script)) : base.RunScriptAsync(script, timeoutSeconds, ct);
+
+        public List<SettingsPage> Settings { get; } = [];
+        public Task<ToolExecResult> OpenSettingsAsync(SettingsPage page, CancellationToken ct = default)
+        {
+            Settings.Add(page);
+            return Task.FromResult(new ToolExecResult(true, "Opened Settings"));
+        }
+
+        /// <summary>What comes of opening an app.</summary>
+        public Func<string, ToolExecResult>? WhenAppOpened { get; set; }
+        public override Task<ToolExecResult> OpenAppAsync(string nameOrPath, IReadOnlySet<string>? excludedAppNames = null, CancellationToken ct = default) =>
+            WhenAppOpened is { } open ? Task.FromResult(open(nameOrPath)) : base.OpenAppAsync(nameOrPath, excludedAppNames, ct);
 
         public List<string> Opened { get; } = [];
         public Action<string>? WhenOpened { get; set; }

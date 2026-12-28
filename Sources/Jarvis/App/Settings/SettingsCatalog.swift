@@ -5,6 +5,8 @@ public enum SettingsPage: String, CaseIterable, Identifiable, Sendable {
     case general
     case voice
     case skills
+    case miniApps
+    case schedule
     case modelAndKeys
     case permissions
     case privacy
@@ -19,6 +21,8 @@ public enum SettingsPage: String, CaseIterable, Identifiable, Sendable {
         case .general: return "General"
         case .voice: return "Voice"
         case .skills: return "Skills"
+        case .miniApps: return "Mini Apps"
+        case .schedule: return "Schedule"
         case .modelAndKeys: return "Model & Keys"
         case .permissions: return "Permissions"
         case .privacy: return "Privacy & Safety"
@@ -34,6 +38,8 @@ public enum SettingsPage: String, CaseIterable, Identifiable, Sendable {
         case .general: return "gearshape.fill"
         case .voice: return "waveform"
         case .skills: return "square.stack.3d.up.fill"
+        case .miniApps: return "macwindow"
+        case .schedule: return "clock.fill"
         case .modelAndKeys: return "key.fill"
         case .permissions: return "hand.raised.fill"
         case .privacy: return "lock.shield.fill"
@@ -47,11 +53,13 @@ public enum SettingsPage: String, CaseIterable, Identifiable, Sendable {
     public var summary: String {
         switch self {
         case .general: return "Startup, shortcuts, updates and memory."
-        case .voice: return "How Benson hears you and how it answers."
-        case .skills: return "Tasks Benson repeats when you say their name."
-        case .modelAndKeys: return "The model Benson thinks with and the keys it uses."
-        case .permissions: return "What macOS lets Benson do, and the browser extension."
-        case .privacy: return "What Benson can see, and when it asks first."
+        case .voice: return "How \(AssistantName.current) hears you and how it answers."
+        case .skills: return "Tasks you teach \(AssistantName.current) once and get back by their name."
+        case .miniApps: return "Small apps that \(AssistantName.current) makes for you."
+        case .schedule: return "What \(AssistantName.current) does by itself at a time you chose."
+        case .modelAndKeys: return "The model \(AssistantName.current) thinks with and the keys it uses."
+        case .permissions: return "What macOS lets \(AssistantName.current) do, and the browser extension."
+        case .privacy: return "What \(AssistantName.current) can see, and when it asks first."
         case .localModels: return "Models stored on this Mac, and the space they use."
         case .activity: return "Spending, the activity log and diagnostics."
         case .about: return "Version, links, credits and licences."
@@ -63,7 +71,8 @@ public enum SettingsPage: String, CaseIterable, Identifiable, Sendable {
 public struct SettingsSearchEntry: Identifiable, Hashable, Sendable {
     /// Stable anchor used to scroll to the row on its page.
     public let id: String
-    public let title: String
+    private let words: String
+    public var title: String { words.replacingOccurrences(of: AssistantName.standard, with: AssistantName.current) }
     public let page: SettingsPage
     public let keywords: [String]
     /// True when the row sits under the page's "Show advanced" section.
@@ -71,7 +80,7 @@ public struct SettingsSearchEntry: Identifiable, Hashable, Sendable {
 
     public init(id: String, title: String, page: SettingsPage, keywords: [String] = [], isAdvanced: Bool = false) {
         self.id = id
-        self.title = title
+        words = title
         self.page = page
         self.keywords = keywords
         self.isAdvanced = isAdvanced
@@ -124,18 +133,28 @@ public enum SettingsIndex {
     public static let echoCancellation = entry("voice.echoCancellation", "Echo cancellation", .voice, ["speech enhancer", "localvqe", "speakers", "music", "media", "aec"], advanced: true)
     public static let rememberMacAudio = entry("voice.rememberMacAudio", "Remember recent Mac audio", .voice, ["system audio", "buffer", "what did they say", "transcribe"], advanced: true)
 
+    // MARK: Mini Apps
+    public static let miniApps = entry("miniApps.kept", "Your mini apps", .miniApps, ["rename", "delete", "mini app", "small app", "widget", "calculator", "tool", "generate", "build an app"])
+
+    // MARK: Schedule
+    public static let timedCommands = entry("schedule.timedCommands", "Timed commands and reminders", .schedule, ["cron", "cron job", "schedule", "scheduled", "timer", "every day", "repeat", "daily", "weekly", "later", "automation", "remind me"])
+
     // MARK: Model & Keys
-    public static let provider = entry("model.provider", "Provider", .modelAndKeys, ["anthropic", "openai", "openrouter", "local", "custom", "claude", "gpt", "api", "model", "ollama", "lm studio"])
+    public static let provider = entry("model.provider", "Provider", .modelAndKeys, ["anthropic", "openai", "openrouter", "chatgpt", "plus", "pro", "subscription", "local", "custom", "claude", "gpt", "api", "model", "ollama", "lm studio"])
     public static let apiKey = entry("model.apiKey", "API key", .modelAndKeys, ["key", "keychain", "token", "secret", "verify", "sk-"])
     public static let openRouterModel = entry("model.openRouterModel", "OpenRouter model", .modelAndKeys, ["model picker", "price", "models", "catalog"])
     public static let openRouterSignIn = entry("model.openRouterSignIn", "Sign in with OpenRouter", .modelAndKeys, ["openrouter", "log in", "login", "oauth", "account", "key"])
+    public static let chatGPTSignIn = entry("model.chatGPTSignIn", "Use OpenAI with an API key or ChatGPT plan", .modelAndKeys, ["sign in", "log in", "login", "sign out", "account", "plus", "pro", "subscription", "usage", "limit", "openai"])
+    public static let chatGPTModel = entry("model.chatGPTModel", "ChatGPT model", .modelAndKeys, ["model picker", "models", "gpt"])
+    public static let chatGPTFastMode = entry("model.chatGPTFastMode", "Fast mode", .modelAndKeys, ["chatgpt", "speed", "priority", "quick"], advanced: true)
     public static let customEndpoint = entry("model.customEndpoint", "Local or custom endpoint", .modelAndKeys, ["ollama", "lm studio", "mlx", "omlx", "vllm", "vercel", "base url", "model id", "local model", "self-hosted"])
     public static let effort = entry("model.effort", "Effort", .modelAndKeys, ["reasoning", "thinking", "fast", "balanced", "thorough", "speed", "deep model", "sonnet", "sol", "boost"])
     public static let clickCoordinates = entry("model.clickCoordinates", "Click coordinates", .modelAndKeys, ["pixels", "0-1000", "normalized", "custom model", "grounding"], advanced: true)
     public static let numberedMarks = entry("model.numberedMarks", "Numbered marks", .modelAndKeys, ["set of marks", "labels", "custom model", "click by number"], advanced: true)
     public static let openAITerra = entry("model.openAITerra", "GPT-6.1 Terra for screenshots", .modelAndKeys, ["openai", "vision", "terra"], advanced: true)
     public static let serverWebSearch = entry("model.serverWebSearch", "Server-side web search", .modelAndKeys, ["search", "web", "anthropic"], advanced: true)
-    public static let helperKeys = entry("model.helperKeys", "Helper keys", .modelAndKeys, ["gemini", "jev", "typesafe", "google ai studio", "speed", "accuracy"], advanced: true)
+    public static let helperKeys = entry("model.helperKeys", "Helper keys", .modelAndKeys, ["gemini", "google ai studio", "speed", "accuracy"], advanced: true)
+    public static let jevKey = entry("model.jevKey", "Jev key", .modelAndKeys, ["jev turbo", "typesafe", "side talk", "other people talking", "helper key"], advanced: true)
 
     // MARK: Permissions
     public static let micPermission = entry("permissions.microphone", "Microphone access", .permissions, ["permission", "mic", "privacy", "allow"])
@@ -148,6 +167,7 @@ public enum SettingsIndex {
     // MARK: Privacy & Safety
     public static let hiddenApps = entry("privacy.hiddenApps", "Hidden apps and sites", .privacy, ["privacy shield", "blocked apps", "exclude", "1password", "bank", "banking", "password manager", "websites", "domains", "redact", "mask", "privacy"])
     public static let stealthOnScreenShare = entry("privacy.stealth", "Hide Benson when sharing your screen", .privacy, ["stealth", "zoom", "meet", "discord", "screen share"])
+    public static let ownBrowser = entry("privacy.ownBrowser", "Benson\u{2019}s own browser", .privacy, ["background", "background task", "cookies", "sign out", "clear", "second browser"])
     public static let remembersConversation = entry("privacy.conversation", "Remember conversations after a restart", .privacy, ["memory", "history", "forget", "remember", "restart", "session", "chat"])
     public static let confirmRiskyActions = entry("privacy.confirmRisky", "Confirm before risky actions", .privacy, ["confirmation", "delete", "send", "safety", "message", "always allow", "deny"])
     public static let terminalCommands = entry("privacy.terminal", "Terminal and AppleScript commands", .privacy, ["shell", "scripts", "applescript", "terminal"], advanced: true)
@@ -167,7 +187,7 @@ public enum SettingsIndex {
 
     // MARK: About
     public static let version = entry("about.version", "Version", .about, ["about", "build", "release"])
-    public static let links = entry("about.links", "Links", .about, ["github", "website", "source code", "issues", "report a problem"])
+    public static let links = entry("about.links", "Links", .about, ["github", "website", "source code", "issues", "report a problem", "report a bug", "send feedback", "idea", "suggestion", "contact"])
     public static let credits = entry("about.credits", "Credits and licences", .about, ["license", "licence", "open source", "attribution", "earlybird", "fluidaudio", "darian"])
 
     /// Every entry, in page order. Settings added by other features append their own entries here.
@@ -179,16 +199,19 @@ public enum SettingsIndex {
 
         skills,
 
-        provider, apiKey, openRouterSignIn, openRouterModel, customEndpoint, effort, clickCoordinates,
-        numberedMarks, openAITerra, serverWebSearch, helperKeys,
+        miniApps,
+        timedCommands,
+
+        provider, apiKey, openRouterSignIn, openRouterModel, chatGPTSignIn, chatGPTModel, customEndpoint, effort, clickCoordinates,
+        numberedMarks, openAITerra, chatGPTFastMode, serverWebSearch, helperKeys, jevKey,
 
         micPermission, accessibilityPermission, screenRecordingPermission, speechPermission,
         inputMonitoringPermission, browserExtension,
 
-        hiddenApps, stealthOnScreenShare, remembersConversation, confirmRiskyActions, terminalCommands, backgroundMode, browserCDP,
+        hiddenApps, stealthOnScreenShare, remembersConversation, ownBrowser, confirmRiskyActions, terminalCommands, backgroundMode, browserCDP,
 
         localVoicePack, localVoiceID, localEchoCancellation,
-    ] + LocalClickModelSlot.searchEntries + [
+
         spending, dailySpendingLimit, activityLog, diagnostics,
 
         version, links, credits,
@@ -209,6 +232,13 @@ public enum SettingsIndex {
         switch entry.id {
         case openRouterModel.id, openRouterSignIn.id:
             return provider == .openRouter
+        case chatGPTSignIn.id:
+            return provider.listed == .openAI
+        case chatGPTModel.id, chatGPTFastMode.id:
+            return provider == .chatGPT
+        case apiKey.id:
+            // A ChatGPT plan is signed in to and has no key.
+            return provider != .chatGPT
         case customEndpoint.id, clickCoordinates.id:
             return provider == .custom
         case openAITerra.id:
@@ -228,7 +258,7 @@ public enum SettingsIndex {
         switch provider {
         case .custom: return true
         case .openRouter: return !OpenRouterCatalog.usesAnthropicMessagesAPI(modelID: openRouterModelID)
-        case .anthropic, .openAI, .auto: return false
+        case .anthropic, .openAI, .chatGPT, .auto: return false
         }
     }
 

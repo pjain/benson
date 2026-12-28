@@ -6,6 +6,7 @@ using Benson.Core.Browser;
 using Benson.Core.Headless;
 using Benson.Core.MCP;
 using Benson.Core.Models;
+using Benson.Core.Networking;
 using Benson.Core.State;
 using Benson.Core.Updates;
 using Benson.Linux.App;
@@ -14,6 +15,7 @@ using Benson.Linux.Platform.Portal;
 using Benson.Linux.Platform.Security;
 using Benson.Linux.Platform.Tools;
 using Benson.Linux.Platform.X11;
+using Benson.Linux.UI;
 
 namespace Benson.Linux;
 
@@ -25,6 +27,8 @@ public static class Program
         "  benson --talk               talk to the running app; again to stop, twice quickly to type\n" +
         "  benson --command-bar        open the command bar in the running app\n" +
         "  benson --stop               stop the running task\n" +
+        "  benson --on-off             turn Benson on or off\n" +
+        "  benson --mute               mute the microphone while Benson is on, or turn it on again\n" +
         "  benson --toggle-listening   turn the wake word on or off\n" +
         "  benson --settings           open Settings\n" +
         "  benson --quit               quit the running app\n" +
@@ -87,8 +91,8 @@ public static class Program
         if (InstanceChannel.CommandForArgs(args) is { } command)
         {
             if (InstanceChannel.TrySend(command)) return 0;
-            if (command is "stop" or "quit" or "toggle-listening") return 0;
-            // Nothing running: start the app; command-bar, settings and show open it anyway.
+            if (command is "stop" or "quit" or "mute" or "toggle-listening") return 0;
+            // Nothing running: start the app; on-off, command-bar, settings and show open it anyway.
         }
 
         return RunDesktop(args);
@@ -130,12 +134,16 @@ public static class Program
         state.CdpPortProvider = CdpPortDiscovery.Port;
         if (firstRun) LinuxDefaults.ApplyFirstRun(state);
 
-        LinuxPlatform platform;
+        Task<LinuxPlatform> CreatePlatform() => LinuxPlatform.CreateAsync(session, monitorInput: true, new CommandLineClipboard(session.IsWayland),
+            () => state.EnableBrowserCdp, () => state.CdpPort).WaitAsync(TimeSpan.FromMinutes(3));
+
+        LinuxPlatform? platform = null;
         try
         {
-            platform = LinuxPlatform.CreateAsync(session, monitorInput: true, new CommandLineClipboard(session.IsWayland),
-                    () => state.EnableBrowserCdp, () => state.CdpPort)
-                .WaitAsync(TimeSpan.FromMinutes(3)).GetAwaiter().GetResult();
+            if (DesktopQuestionWindow.IsNeeded(session, state.HasCompletedOnboarding, File.Exists(PortalSession.DefaultRestoreTokenPath)))
+                BensonAvaloniaApp.CreatePlatform = CreatePlatform;
+            else
+                platform = CreatePlatform().GetAwaiter().GetResult();
         }
         catch (Exception ex)
         {
@@ -199,8 +207,9 @@ public static class Program
             .WaitAsync(TimeSpan.FromMinutes(3)).GetAwaiter().GetResult();
         using var keyring = new SecretServiceStore();
         var secrets = new LinuxSecretStore(keyring);
-        // Sensitive sites: the front browser tab is checked before each tool call (see JarvisMcpServer).
-        Benson.Core.Security.SensitiveSiteGuard.Shared.Configure(() => platform.Accessibility.GetFrontmostApp(), platform.Accessibility.ReadFrontTabAddress);
+        // Sensitive sites: every browser that shows is checked before each tool call (see JarvisMcpServer).
+        Benson.Core.Security.SensitiveSiteGuard.Shared.Configure(() => platform.Accessibility.GetFrontmostApp(), platform.Accessibility.ReadFrontTabAddress,
+            readWindow: platform.Accessibility.ReadTabAddress, windowsFromTop: platform.Accessibility.WindowsForPages);
         var server = new JarvisMcpServer(platform.Accessibility, platform.Input, platform.Vision, platform.Tools, secrets);
         try
         {
@@ -269,6 +278,7 @@ public static class Program
         using (platform)
         {
             if (platform.Problem is { } problem) log(problem);
+            OpenRouterPrivacyStore.Begin();
             var report = HeadlessTaskRunner.RunAsync(
                 options,
                 provider,
@@ -291,9 +301,9 @@ internal static class LinuxDefaults
     public static void ApplyFirstRun(AppState state)
     {
         // Alt + Space is the window menu in GNOME, Xfce and Cinnamon, so it would never reach Benson.
-        if (state.CommandBarHotkey == CommandBarHotkey.AltSpace) state.CommandBarHotkey = CommandBarHotkey.CtrlShiftSpace;
+        if (state.TalkKeys == KeyCombo.AltSpace) state.TalkKeys = KeyCombo.CtrlShiftSpace;
         // Alt + Esc switches windows in GNOME; Esc twice still stops Benson everywhere on X11.
-        if (state.AbortHotkey == AbortHotkey.AltEsc) state.AbortHotkey = AbortHotkey.CtrlEsc;
+        if (state.StopKeys == KeyCombo.AltEsc) state.StopKeys = KeyCombo.CtrlEsc;
         state.ExcludedPrivacyApps = MergeExcluded(state.ExcludedPrivacyApps, ExtraExcludedApps);
     }
 

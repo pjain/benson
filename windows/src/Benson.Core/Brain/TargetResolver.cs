@@ -21,7 +21,7 @@ public sealed record SnapTargetResult(AXNodeSnapshot Node, PointD Point, double 
 /// - Refuses stale remembered centers when hit-testing shows a different control took the spot
 /// - Snaps near-miss clicks within tolerance onto the nearest interactive control
 /// </summary>
-public static class TargetResolver
+public static partial class TargetResolver
 {
     /// <summary>Lowest score at which text on screen counts as naming something: it holds the words asked for.</summary>
     public const int MinimumScore = 40;
@@ -36,7 +36,7 @@ public static class TargetResolver
         "button", "link", "hyperlink", "checkbox", "radiobutton", "popupbutton", "menubutton", "menuitem",
         "menubaritem", "splitbutton", "textfield", "textarea", "searchfield", "securetextfield", "edit",
         "combobox", "switch", "slider", "tab", "tabbutton", "tabitem", "disclosuretriangle", "incrementor",
-        "spinner", "segment", "cell", "row", "listitem", "treeitem", "dataitem", "toolbarbutton"
+        "spinner", "datetimearea", "segment", "cell", "row", "listitem", "treeitem", "dataitem", "toolbarbutton"
     };
 
     private static readonly Dictionary<string, string[]> RoleSynonyms = new(StringComparer.Ordinal)
@@ -44,8 +44,8 @@ public static class TargetResolver
         ["button"] = ["button", "popupbutton", "menubutton", "toolbarbutton", "tabbutton", "disclosuretriangle", "splitbutton"],
         ["link"] = ["link", "hyperlink"],
         ["hyperlink"] = ["hyperlink", "link"],
-        ["field"] = ["textfield", "textarea", "searchfield", "combobox", "securetextfield", "edit"],
-        ["input"] = ["textfield", "textarea", "searchfield", "combobox", "securetextfield", "edit"],
+        ["field"] = ["textfield", "textarea", "searchfield", "combobox", "securetextfield", "edit", "datetimearea"],
+        ["input"] = ["textfield", "textarea", "searchfield", "combobox", "securetextfield", "edit", "datetimearea"],
         ["textfield"] = ["textfield", "textarea", "searchfield", "combobox", "edit"],
         ["edit"] = ["edit", "textfield", "textarea", "searchfield", "combobox"],
         ["text"] = ["textfield", "textarea", "statictext", "edit", "text"],
@@ -101,7 +101,7 @@ public static class TargetResolver
 
     /// <summary>A control that holds something the user can set: a field, a switch, a list, an amount.</summary>
     public static bool HoldsAChoice(AXNodeSnapshot node) =>
-        IsTextField(node.Role) || IsSwitch(node) || (NormalizedRole(node.Role) == "menubutton" && node.Value is not null) || NormalizedRole(node.Role) is "combobox" or "popupbutton" or "radiobutton" or "slider" or "spinner" or "stepper" or "incrementor";
+        IsTextField(node.Role) || IsSwitch(node) || (NormalizedRole(node.Role) == "menubutton" && node.Value is not null) || NormalizedRole(node.Role) is "combobox" or "popupbutton" or "radiobutton" or "slider" or "spinner" or "stepper" or "incrementor" or "datetimearea";
 
     /// <summary>A control that takes typed text as soon as it has the keyboard.</summary>
     public static bool IsTextField(string? role) => NormalizedRole(role) is "edit" or "textfield" or "textarea" or "searchfield";

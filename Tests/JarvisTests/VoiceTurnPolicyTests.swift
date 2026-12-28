@@ -104,11 +104,10 @@ final class VoiceTurnPolicyTests: XCTestCase {
         XCTAssertEqual(VoiceEndpointPolicy.targetSilenceMs(for: "what is this", context: earlybird, lexicon: english), 540)
         XCTAssertEqual(VoiceEndpointPolicy.targetSilenceMs(for: "can you explain that", context: earlybird, lexicon: english), 460)
         XCTAssertLessThan(VoiceEndpointPolicy.targetSilenceMs(for: "summarize this", context: earlybird, lexicon: english), 1000)
-        // Real mid-thought endings still get the long wait.
-        XCTAssertEqual(VoiceEndpointPolicy.targetSilenceMs(for: "send a message to", context: earlybird, lexicon: english), 2200)
-        // Fallback timers follow the same list.
+        // Whatever the last word is: when more follows, it joins the command.
+        XCTAssertEqual(VoiceEndpointPolicy.targetSilenceMs(for: "send a message to my", context: earlybird, lexicon: english), 460)
         XCTAssertEqual(WakeAndSTTManager.recommendedSilenceMs(for: "what is this"), 1100)
-        XCTAssertEqual(WakeAndSTTManager.recommendedSilenceMs(for: "open youtube and"), 2500)
+        XCTAssertEqual(WakeAndSTTManager.recommendedSilenceMs(for: "open youtube and"), 1100)
         XCTAssertEqual(WakeAndSTTManager.recommendedSilenceMs(for: "open the quarterly report now"), 850)
     }
 
@@ -492,6 +491,14 @@ final class VoiceTurnPolicyTests: XCTestCase {
     }
 
     // MARK: - Echo-cancellation reconfiguration race (voice Bug 1)
+
+    func testAMicrophoneThatKeepsChangingIsLeftInPeaceLongerEachTime() {
+        let first = (0...8).map { WakeAndSTTManager.rebuildDelaysMs(shortLives: $0)[0] }
+        XCTAssertEqual(first[0], 250, "headphones that come or go are taken at once")
+        XCTAssertEqual(first, first.sorted())
+        XCTAssertEqual(first[8], 20_000)
+        XCTAssertEqual(WakeAndSTTManager.rebuildDelaysMs(shortLives: 0).count, WakeAndSTTManager.rebuildDelaysMs(shortLives: 5).count)
+    }
 
     func testConfigurationChangeEchoFromOwnToggleIsIgnored() {
         let debounce = WakeAndSTTManager.selfReconfigureDebounceSeconds

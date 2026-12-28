@@ -52,6 +52,24 @@ public sealed class EndCheckTests
     }
 
     [Test, CancelAfter(30_000)]
+    public async Task FreshEyesSeeWhatTheAppAnswersAMomentLater()
+    {
+        using var desk = Colours(n => n == 1 ? Last(Press("Red")) : NoGap());
+        desk.App.WhenPressed = _ =>
+        {
+            desk.App.Set(Text("Red is on", 100, 300), Button("Blue", 300, 100));
+            desk.App.In(450, () => desk.App.Set(Text("1 done", 100, 300), Button("Blue", 300, 100)));
+        };
+        var task = desk.Do("switch red on");
+        await desk.Until(() => desk.App.Pressed.Count == 1 && !desk.Brain.HasRunningTask);
+        Assert.That(desk.Model.Requests, Is.EqualTo(1), "the user does not wait for that");
+
+        await task;
+        string asked = desk.Model.Asked(2);
+        Assert.That(asked[asked.IndexOf("THE SCREEN AFTER THEM", StringComparison.Ordinal)..], Does.Contain("1 done"));
+    }
+
+    [Test, CancelAfter(30_000)]
     public async Task WhatIsMissing_IsDoneThen_AndIsPartOfTheSameTask()
     {
         using var desk = Colours(n => n switch { 1 => Last(Press("Red")), 2 => Gap("Blue is still off. Press it."), 3 => Last(Press("Blue")), _ => NoGap() });

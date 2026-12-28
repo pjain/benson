@@ -41,7 +41,7 @@ struct ActivitySettingsPage: View {
             }
             SettingsRow(
                 title: "Daily spending limit",
-                detail: "Benson asks before it spends more than this in a day. Today so far: \(SpendingGuard.formatUSD(appState.todaySpendUSD)).",
+                detail: "\(AssistantName.current) asks before it spends more than this in a day. Today so far: \(SpendingGuard.formatUSD(appState.todaySpendUSD)).",
                 entry: SettingsIndex.dailySpendingLimit
             ) {
                 Picker("Daily spending limit", selection: $appState.dailySpendLimitUSD) {

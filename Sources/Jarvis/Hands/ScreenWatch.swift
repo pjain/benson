@@ -97,6 +97,8 @@ final class ScreenWatch {
     private var doubted: (words: String, title: String)?
     private var isUsable = false
     private var nowAt = 0, beforeAt = 0, changedAt = Int.min / 2, inputAt = Int.min / 2
+    /// Benson has scrolled to a control since the model was shown the list, so other controls show now.
+    private var hasScrolled = false
     private var expected = StepExpectation.nothing
     private(set) var mayHaveOpened = false
     /// A step was meant for something that the step before it did not bring, such as a question that the app did not ask.
@@ -118,6 +120,8 @@ final class ScreenWatch {
     private var pressed: AXNodeSnapshot?
     /// What the press before the last step was on, and the screen until then, when it brought something.
     private var opened: (by: AXNodeSnapshot, before: ScreenDigest)?
+    /// The screen before the first of the menus that opened one after another.
+    private var underMenus: ScreenDigest?
     private var moving = OwnMovement()
     private var came: [ScreenDigest.Item] = []
     private var windows: [ScreenDigest] = []
@@ -144,6 +148,7 @@ final class ScreenWatch {
     /// read, for a request that began while the user was still speaking.
     func show(_ shown: DesktopContextSnapshot, limit: Int, ageMs: Int = 0) {
         let digest = ScreenDigest(shown)
+        noteMenus()
         earlier = (seen, seenDigest, came, shownAt)
         if let nowDigest { remember(nowDigest, leftFor: digest) }
         if let old = seenDigest, !ScreenChange.isSameWindow(old, digest) { moving = OwnMovement() }
@@ -152,6 +157,7 @@ final class ScreenWatch {
         (document, shownAt) = (shown.document, Date(timeIntervalSinceNow: Double(-ageMs) / 1000))
         nowAt = source.nowMs - ageMs
         (before, beforeAt, answer) = (digest, nowAt, StepAnswer(before: digest, pressed: nil))
+        hasScrolled = false
         self.limit = limit
         isUsable = true
         expected = .nothing
@@ -174,16 +180,39 @@ final class ScreenWatch {
     func receipt(_ fresh: DesktopContextSnapshot) -> String {
         let digest = ScreenDigest(fresh)
         note(digest)
-        guard let seenDigest else { return ScreenReceipt.heading + "nothing yet" }
+        // For an answer from knowledge only a few controls were read. What this look has beside them is not new.
+        guard let seenDigest, limit >= ControlList.lines else { return ScreenReceipt.heading + "nothing yet" }
+        let change = ScreenChange.between(seenDigest, digest, ignoring: moving), title = (was: seenDigest.window, now: digest.window)
+        // What an app that is slow to answer, or does not answer at all, says nothing of may still be there.
+        if digest.isPartial || digest.isEmpty { return ScreenReceipt.write(change.withoutGone, title: title) }
         let there = Set(digest.items.map(ScreenReceipt.name)).union(digest.otherNames.compactMap { $0.split(separator: "\u{1F}").last.map(String.init) })
         let flashed = came.filter { !there.contains(ScreenReceipt.name($0)) && !moving.movesByItself($0) }
-        return ScreenReceipt.write(ScreenChange.between(seenDigest, digest, ignoring: moving), flashed: flashed.suffix(3).map(ScreenReceipt.name))
+        return ScreenReceipt.write(change, flashed: flashed.suffix(3).map(ScreenReceipt.name), title: title)
     }
 
     var changeSinceLook: ScreenDifference? {
         guard let seenDigest, let nowDigest else { return nil }
         return ScreenChange.between(seenDigest, nowDigest, ignoring: moving)
     }
+
+    /// The last step brought up controls beside what was there, as a menu does. Some of them are only there while the
+    /// pointer is over them. A page or a window that took the place of another does not need it. A menu that took the place
+    /// of the menu before it does, and what an unfinished reading leaves out may still be there.
+    var broughtMore: Bool {
+        guard let before, let nowDigest, ScreenChange.isSameWindow(before, nowDigest),
+              !ScreenChange.between(before, nowDigest, ignoring: moving).appeared.isEmpty else { return false }
+        let old = pressedInMenu ? before : underMenus ?? before
+        return nowDigest.isPartial || ScreenChange.between(old, nowDigest, ignoring: moving).gone.count < ScreenChange.manyGone
+    }
+
+    /// What was pressed had come with the menu. What takes the menu's place then is no other menu, but what was chosen in it.
+    private var pressedInMenu: Bool {
+        guard let pressed, let underMenus else { return false }
+        return !underMenus.items.contains { $0.role == pressed.role && $0.title == pressed.title } && !underMenus.otherNames.contains("\(pressed.role)\u{1F}\(pressed.title)")
+    }
+
+    /// To be called before `before` moves on to the next step or look.
+    private func noteMenus() { if hasActed { underMenus = broughtMore ? underMenus ?? before : nil } }
 
     /// The screen now, for what a name means on it.
     var changed: ChangedScreen? { now.map(changed) }
@@ -246,6 +275,7 @@ final class ScreenWatch {
         if asksInDialog { askedFor.formUnion(newPopups.filter { before?.popups.contains($0) != true }.map(\.name)) }
         asksInDialog = false
         opened = if self.byPress, let pressed = self.pressed, let before, let nowDigest, ScreenChange.between(before, nowDigest, ignoring: moving).bringsAnything { (pressed, before) } else { nil }
+        noteMenus()
         (before, beforeAt) = (nowDigest, nowAt)
         let item = pressed.flatMap { control in nowDigest?.items.first { $0.role == control.role && $0.title == control.title && PressTargetPolicy.samePlace($0.frame, control.frame) } }
         answer = nowDigest.map { StepAnswer(before: $0, pressed: item) }
@@ -530,7 +560,7 @@ final class ScreenWatch {
         default: !mayHaveOpened ? RestWatch.quietNoChangeMs : isEnd ? RestWatch.lastAnswerMs : RestWatch.noChangeMs
         }
         var watch = RestWatch(
-            seen: seenDigest, before: before, answer: answer, moving: moving, earlier: windows, byPress: byPress, scrolled: source.scrolledAt > beforeAt,
+            seen: hasScrolled ? before : seenDigest, before: before, answer: answer, moving: moving, earlier: windows, byPress: byPress, scrolled: source.scrolledAt > beforeAt,
             noChangeMs: noChange, loadingMs: expected == .page ? Self.pageMs : RestWatch.loadingMs, trustsPicture: !isEnd || !mayHaveOpened || pressed == nil && Self.isThin(changed?.now), waitsForFile: saves
         )
         var first: ScreenDigest?, looks = 0
@@ -780,7 +810,13 @@ final class ScreenWatch {
     /// Asks again and again until `ready` gives the control that the model saw, for a step by number or by point: it may be
     /// drawn anew or greyed out for a moment (rule 1.2). The last refusal when it does not come.
     func waitUntilReady(_ ready: () async -> ReadyControl) async -> ReadyControl {
-        await retry(ready) { if case .refused = $0 { true } else { false } }
+        let found = await retry(ready) { if case .refused = $0 { true } else { false } }
+        // A page can answer a press at once. Only a look from before the press, with everything in its new place, shows that.
+        if case .ready = found, source.scrolledAt > nowAt {
+            await look(usable: false)
+            hasScrolled = true
+        }
+        return found
     }
 
     func retry<T>(_ attempt: () async -> T, while isRefused: (T) -> Bool) async -> T {

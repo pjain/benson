@@ -54,6 +54,10 @@ public struct SpeechLanguagePlan: Sendable, Equatable {
     /// True when the first preferred language is English, whatever else the Mac lists.
     public var primaryIsEnglish: Bool { languageCode == "en" }
 
+    /// Earlybird, which writes the live words, only knows English. In any other language they are guesses that only show
+    /// that somebody speaks: no request is made of them, and they never stand in for the final transcript.
+    public func liveWordsFit(fromEarlybird: Bool) -> Bool { !fromEarlybird || primaryIsEnglish }
+
     /// The voice pack to use, decided by the first preferred language alone. English gets v2 (the owner's
     /// dictation recipe, and better than Ultra on commands and names in every English region measured), even when
     /// other languages are listed and even when only Ultra is downloaded: then v2 is downloaded and Ultra stands in

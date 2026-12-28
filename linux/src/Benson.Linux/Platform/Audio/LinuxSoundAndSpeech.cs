@@ -26,9 +26,9 @@ internal sealed class LinuxSoundCuePlayer : ISoundCuePlayer
         _state = state;
     }
 
-    public void Play(SoundCue cue)
+    public void Play(SoundCue cue, bool isAwaited = false)
     {
-        if (_disposed || _state is { EnableChimes: false }) return;
+        if (_disposed || (!isAwaited && _state is { EnableChimes: false })) return;
         short[] pcm;
         int gen;
         lock (_lock)
@@ -106,15 +106,21 @@ internal sealed class LinuxTtsPlayer : ITtsPlayer
     private static readonly string? Espeak = new[] { "/usr/bin/espeak-ng", "/usr/bin/espeak", "/usr/local/bin/espeak-ng" }.FirstOrDefault(File.Exists);
 
     private readonly object _lock = new();
+    private readonly Queue<string> _toSay = new();
+    private readonly StreamedReply _reply = new();
+    private readonly MicrophoneGate _microphone = new();
+    /// <summary>Somebody works on what there is to say.</summary>
+    private bool _isSaying;
     private Process? _current;
-    /// <summary>One of Benson's own voices speaks, for the reply with this number.</summary>
-    private int? _saying;
     private readonly ParadeeVoice _paradee;
     private Action<bool>? _setMicMuted;
     private int _generation;
     private bool _disposed;
     private readonly PlayedSoundMonitor _played;
     private const int LongestWaitAfterGivingWayMs = 20_000;
+
+    /// <summary>For tests: makes the sound of a sentence, and plays it, without a voice and without speakers.</summary>
+    internal (Func<string, Task<short[]?>> Make, Func<short[], Func<bool>, bool> Play)? Stage { get; init; }
 
     /// <summary>How fast to speak, asked for each sentence.</summary>
     public Func<ReplyVoiceSpeed> Speed { get; set; } = () => ReplyVoiceSpeed.Normal;
@@ -141,7 +147,7 @@ internal sealed class LinuxTtsPlayer : ITtsPlayer
     {
         get
         {
-            lock (_lock) return _current is { HasExited: false } || _saying is not null;
+            lock (_lock) return _isSaying;
         }
     }
 
@@ -150,144 +156,221 @@ internal sealed class LinuxTtsPlayer : ITtsPlayer
 
     public void WarmUp(DarianVoiceChoice voice) => _paradee.WarmUp(voice);
 
+    private bool IsOwn(DarianVoiceChoice voice) => voice.IsParadee() && (Stage is not null || _paradee.IsInstalled);
+
+    private bool CanSpeak(DarianVoiceChoice voice) => !_disposed && voice != DarianVoiceChoice.Off && (IsOwn(voice) || HasSystemVoice);
+
     public void Speak(string text, DarianVoiceChoice voice, Action<bool>? setMicMuted = null)
     {
-        if (_disposed || voice == DarianVoiceChoice.Off || string.IsNullOrWhiteSpace(text)) return;
-        bool own = voice.IsParadee() && _paradee.IsInstalled;
-        if (!own && !HasSystemVoice) return;
-        string clean = text.Replace('\n', ' ').Trim();
-        if (clean.Length > 1200) clean = clean[..1200];
+        if (!CanSpeak(voice)) return;
+        var sentences = StreamingSentenceChunker.SpeakableSentences(text);
+        if (sentences.Count == 0) return;
         Stop();
+        lock (_lock) _reply.Forget();
+        Say(sentences, voice, setMicMuted);
+    }
+
+    public void SpeakStreamingSnapshot(string snapshot, DarianVoiceChoice voice, Action<bool>? setMicMuted = null)
+    {
+        if (!CanSpeak(voice)) return;
+        bool isNew;
+        lock (_lock)
+        {
+            if (_reply.WasSilenced(snapshot)) return;
+            isNew = !_reply.IsBeingWritten;
+        }
+        if (isNew)
+        {
+            Stop();
+            lock (_lock) _reply.Begin();
+        }
+        IReadOnlyList<string> complete;
+        lock (_lock) complete = _reply.Grow(snapshot);
+        Say(complete, voice, setMicMuted);
+    }
+
+    public void FinishStreamingReply(string finalText, DarianVoiceChoice voice, Action<bool>? setMicMuted = null)
+    {
+        if (!CanSpeak(voice)) return;
+        IReadOnlyList<string>? rest;
+        lock (_lock) rest = _reply.Finish(finalText);
+        if (rest is null) Speak(finalText, voice, setMicMuted);
+        else Say(rest, voice, setMicMuted);
+    }
+
+    public void EndStreamingReplySilently()
+    {
+        lock (_lock) _reply.Forget();
+    }
+
+    /// <summary>Says these sentences after what is being said.</summary>
+    private void Say(IReadOnlyList<string> sentences, DarianVoiceChoice voice, Action<bool>? setMicMuted)
+    {
         int gen;
         lock (_lock)
         {
-            gen = ++_generation;
-            _setMicMuted = setMicMuted;
+            foreach (string sentence in sentences) _toSay.Enqueue(sentence);
+            if (_disposed || _isSaying || _toSay.Count == 0) return;
+            (_isSaying, _setMicMuted, gen) = (true, setMicMuted, _generation);
         }
+        _ = Task.Run(() => SayAllAsync(voice, gen));
+    }
 
-        _ = Task.Run(async () =>
+    private bool IsOver(int gen) => _disposed || Volatile.Read(ref _generation) != gen;
+
+    private bool TryTake(int gen, [System.Diagnostics.CodeAnalysis.NotNullWhen(true)] out string? sentence)
+    {
+        sentence = null;
+        lock (_lock) return gen == _generation && _toSay.TryDequeue(out sentence);
+    }
+
+    /// <summary>The next sentence. Null: that was all, and the microphone opens.</summary>
+    private string? NextOrEnd(int gen)
+    {
+        lock (_lock)
         {
-            if (own && await SayAsync(text, voice, setMicMuted, gen).ConfigureAwait(false)) return;
-            if (!HasSystemVoice || Volatile.Read(ref _generation) != gen) return;
-            var psi = new ProcessStartInfo { UseShellExecute = false, RedirectStandardError = true, RedirectStandardOutput = true };
-            ProcessRunner.ScrubEnvironment(psi);
-            if (SpdSay is not null)
+            if (gen != _generation) return null;
+            if (_toSay.TryDequeue(out string? sentence)) return sentence;
+            _isSaying = false;
+            _microphone.Want(closed: false);
+        }
+        _microphone.Apply(_setMicMuted);
+        return null;
+    }
+
+    private bool CloseMicrophone(int gen)
+    {
+        lock (_lock)
+        {
+            if (gen != _generation) return false;
+            _microphone.Want(closed: true);
+        }
+        _microphone.Apply(_setMicMuted);
+        return true;
+    }
+
+    /// <summary>
+    /// Says everything there is to say. One of Benson's own voices makes the next sentence while the last is still heard;
+    /// the desktop's voice is given all there is so far at once. What the one cannot say, the other does.
+    /// </summary>
+    private async Task SayAllAsync(DarianVoiceChoice voice, int gen)
+    {
+        bool own = IsOwn(voice), isClosed = false, isDone = false;
+        (string Sentence, Task<short[]?> Sound)? next = null;
+        try
+        {
+            while ((next?.Sentence ?? NextOrEnd(gen)) is { } sentence)
             {
-                psi.FileName = SpdSay;
-                psi.ArgumentList.Add("-w");
-                psi.ArgumentList.Add("-e");
-                // From -100 to 100, where 0 is the pace the person chose for the computer.
-                if (Speed() is var pace && pace != ReplyVoiceSpeed.Normal)
+                short[]? sound = null;
+                if (own)
                 {
-                    psi.ArgumentList.Add("-r");
-                    psi.ArgumentList.Add(pace == ReplyVoiceSpeed.Faster ? "15" : "-25");
+                    var making = next?.Sound ?? Make(sentence, voice);
+                    next = null;
+                    sound = await making.ConfigureAwait(false);
                 }
-            }
-            else
-            {
-                psi.FileName = Espeak!;
-                psi.ArgumentList.Add("-s");
-                psi.ArgumentList.Add(((int)MathF.Round(175 * Speed().Factor())).ToString(System.Globalization.CultureInfo.InvariantCulture));
-                psi.ArgumentList.Add("--stdin");
-            }
-            Process? p = null;
-            try
-            {
-                setMicMuted?.Invoke(true);
-                if (await HearsItselfAsync().ConfigureAwait(false)) Listener?.Speaking(clean);
-                psi.RedirectStandardInput = true;
-                p = Process.Start(psi);
-                if (p is null) return;
-                lock (_lock)
+                else
                 {
-                    if (gen != _generation) { try { p.Kill(); } catch { } return; }
-                    _current = p;
+                    while (TryTake(gen, out string? more)) sentence += " " + more;
                 }
-                await p.StandardInput.WriteAsync(clean).ConfigureAwait(false);
-                p.StandardInput.Close();
-                await p.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(120)).ConfigureAwait(false);
-            }
-            catch
-            {
-            }
-            finally
-            {
-                lock (_lock)
+                if (IsOver(gen)) break;
+                if (!isClosed && !(isClosed = CloseMicrophone(gen))) break;
+                if (await HearsItselfAsync().ConfigureAwait(false)) Listener?.Speaking(sentence);
+                if (sound is not null)
                 {
-                    if (ReferenceEquals(_current, p)) _current = null;
+                    var playing = Task.Run(() => Play(sound, () => IsOver(gen)));
+                    while (!playing.IsCompleted)
+                    {
+                        if (next is null && TryTake(gen, out string? following)) next = (following, Make(following, voice));
+                        await Task.WhenAny(playing, Task.Delay(50)).ConfigureAwait(false);
+                    }
+                    if (await playing.ConfigureAwait(false)) continue;
                 }
-                try { p?.Dispose(); } catch { }
-                if (Volatile.Read(ref _generation) == gen) setMicMuted?.Invoke(false);
+                if (HasSystemVoice && Stage is null && !IsOver(gen)) await SayWithDesktopVoiceAsync(sentence, gen).ConfigureAwait(false);
             }
-        });
+            isDone = true;
+        }
+        catch (Exception e)
+        {
+            Debug.WriteLine(e);
+        }
+        finally
+        {
+            if (!isDone) lock (_lock) { if (gen == _generation) _toSay.Clear(); }
+            if (!isDone) NextOrEnd(gen);
+        }
+    }
+
+    private Task<short[]?> Make(string sentence, DarianVoiceChoice voice) =>
+        Stage is { } stage ? stage.Make(sentence) : _paradee.SayAsync(sentence, voice, speed: Speed());
+
+    private bool Play(short[] sound, Func<bool> isOver) =>
+        Stage is { } stage ? stage.Play(sound, isOver) : PulseSimple.PlayPcm16(sound, ParadeeVoice.Rate, "Benson", isOver);
+
+    private async Task SayWithDesktopVoiceAsync(string text, int gen)
+    {
+        var psi = new ProcessStartInfo { UseShellExecute = false, RedirectStandardInput = true, RedirectStandardError = true, RedirectStandardOutput = true };
+        ProcessRunner.ScrubEnvironment(psi);
+        if (SpdSay is not null)
+        {
+            psi.FileName = SpdSay;
+            psi.ArgumentList.Add("-w");
+            psi.ArgumentList.Add("-e");
+            // From -100 to 100, where 0 is the pace the person chose for the computer.
+            if (Speed() is var pace && pace != ReplyVoiceSpeed.Normal)
+            {
+                psi.ArgumentList.Add("-r");
+                psi.ArgumentList.Add(pace == ReplyVoiceSpeed.Faster ? "15" : "-25");
+            }
+        }
+        else
+        {
+            psi.FileName = Espeak!;
+            psi.ArgumentList.Add("-s");
+            psi.ArgumentList.Add(((int)MathF.Round(175 * Speed().Factor())).ToString(System.Globalization.CultureInfo.InvariantCulture));
+            psi.ArgumentList.Add("--stdin");
+        }
+        Process? p = null;
+        try
+        {
+            p = Process.Start(psi);
+            if (p is null) return;
+            lock (_lock)
+            {
+                if (gen != _generation) { try { p.Kill(); } catch { } return; }
+                _current = p;
+            }
+            await p.StandardInput.WriteAsync(text).ConfigureAwait(false);
+            p.StandardInput.Close();
+            await p.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(120)).ConfigureAwait(false);
+        }
+        catch
+        {
+        }
+        finally
+        {
+            lock (_lock)
+            {
+                if (ReferenceEquals(_current, p)) _current = null;
+            }
+            try { p?.Dispose(); } catch { }
+        }
     }
 
     /// <summary>Without the played sound Benson cannot tell its own voice from the user's, and stays deaf until it is done.</summary>
     private async Task<bool> HearsItselfAsync()
     {
         if (Listener is null) return false;
+        if (Stage is not null) return true;
         var opening = _played.UseAsync();
         await Task.WhenAny(opening, Task.Delay(1_000)).ConfigureAwait(false);
         return opening is { IsCompletedSuccessfully: true, Result: true };
-    }
-
-    /// <summary>
-    /// Says the reply with one of Benson's own voices, sentence by sentence, the next one made while the last is still
-    /// heard. False: the voice could not say the first one, and nothing was played.
-    /// </summary>
-    private async Task<bool> SayAsync(string text, DarianVoiceChoice voice, Action<bool>? setMicMuted, int gen)
-    {
-        var sentences = StreamingSentenceChunker.SpeakableSentences(text);
-        if (sentences.Count == 0) return true;
-        bool Cancelled() => _disposed || Volatile.Read(ref _generation) != gen;
-        lock (_lock)
-        {
-            if (gen != _generation) return true;
-            _saying = gen;
-        }
-        bool muted = false;
-        try
-        {
-            var next = _paradee.SayAsync(sentences[0], voice, speed: Speed());
-            for (int i = 0; i < sentences.Count && !Cancelled(); i++)
-            {
-                short[]? pcm = await next.ConfigureAwait(false);
-                if (i + 1 < sentences.Count) next = _paradee.SayAsync(sentences[i + 1], voice, speed: Speed());
-                if (Cancelled()) break;
-                if (pcm is null)
-                {
-                    if (i == 0) return false;
-                    continue;
-                }
-                if (!muted)
-                {
-                    muted = true;
-                    setMicMuted?.Invoke(true);
-                }
-                if (await HearsItselfAsync().ConfigureAwait(false)) Listener?.Speaking(sentences[i]);
-                if (!PulseSimple.PlayPcm16(pcm, ParadeeVoice.Rate, "Benson", Cancelled) && i == 0) return false;
-            }
-            return true;
-        }
-        catch (Exception e)
-        {
-            Debug.WriteLine(e);
-            return true;
-        }
-        finally
-        {
-            lock (_lock)
-            {
-                if (_saying == gen) _saying = null;
-            }
-            if (muted && Volatile.Read(ref _generation) == gen) setMicMuted?.Invoke(false);
-        }
     }
 
     public void Stop() => Stop(reopen: true);
 
     public void GiveWay()
     {
+        lock (_lock) _reply.Silence();
         Stop(reopen: false);
         // Whatever happens, Benson does not stay deaf.
         int gen = Volatile.Read(ref _generation);
@@ -296,28 +379,26 @@ internal sealed class LinuxTtsPlayer : ITtsPlayer
 
     public void ReopenMicrophone()
     {
-        Action<bool>? unmute;
         lock (_lock)
         {
             _generation++;
-            unmute = _setMicMuted;
+            _microphone.Want(closed: false);
         }
-        unmute?.Invoke(false);
+        _microphone.Apply(_setMicMuted);
     }
 
     private void Stop(bool reopen)
     {
         Process? p;
-        Action<bool>? unmute;
-        bool wasSaying;
         lock (_lock)
         {
-            p = _current;
-            _current = null;
-            wasSaying = _saying is not null;
-            _saying = null;
+            (p, _current) = (_current, null);
             _generation++;
-            unmute = _setMicMuted;
+            _toSay.Clear();
+            _reply.End();
+            reopen &= _isSaying;
+            _isSaying = false;
+            if (reopen) _microphone.Want(closed: false);
         }
         if (p is not null)
         {
@@ -329,7 +410,7 @@ internal sealed class LinuxTtsPlayer : ITtsPlayer
                 try { using var cancel = Process.Start(psi); } catch { }
             }
         }
-        if (reopen && (p is not null || wasSaying)) unmute?.Invoke(false);
+        if (reopen) _microphone.Apply(_setMicMuted);
     }
 
     public void Dispose()

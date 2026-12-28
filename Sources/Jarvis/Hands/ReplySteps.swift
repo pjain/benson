@@ -75,7 +75,7 @@ extension AccessibilityEngine {
     }
 
     /// Clicks control `id` at a point of it, when its app is in front there and nothing of that app lies over it.
-    func click(controlAt point: CGPoint, id: Int, backgroundOnly: Bool) -> PressResult {
+    func click(controlAt point: CGPoint, id: Int, backgroundOnly: Bool, clickCount: Int = 1) -> PressResult {
         let (element, app) = lock.withLock { (elementCache[id], boxCache[id]?.app ?? 0) }
         if let why = refusal(toPressAt: point, for: [app], bringForward: !backgroundOnly) { return PressResult(.notPressed, detail: why) }
         if let element, let over = whatLiesOver(element, at: point) { return PressResult(.notPressed, detail: PressTargetPolicy.coveredDetail(by: over)) }
@@ -84,7 +84,7 @@ extension AccessibilityEngine {
             InputInjector.shared.clickPreservingCursor(at: point)
             return PressResult(.pressed, point: point, detail: "Background click-and-restore on AX #\(id)\(where_)", over: over)
         }
-        InputInjector.shared.click(at: point)
+        InputInjector.shared.click(at: point, clickCount: clickCount)
         return PressResult(.pressed, point: point, detail: "Clicked AX #\(id)\(where_)", over: over)
     }
 }

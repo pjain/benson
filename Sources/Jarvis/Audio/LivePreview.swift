@@ -4,14 +4,14 @@ import Foundation
 // the final text, run again on the audio so far a few times a second (a pass takes about 50 ms). Earlybird, which
 // hears the wake word, is too small to be read: it turned "Go to YouTube" into "Go to your office" on the way.
 
-/// When a preview pass may run. It must never be in the way of the final pass, which starts 150 ms into a pause
-/// (`WakeAndSTTManager.finalPassStartSilenceMs`), so none starts once the speaker has stopped.
+/// When a preview pass may run. It must never be in the way of the final pass, which starts as soon as the speaker pauses
+/// (`WakeAndSTTManager.finalPassStartSilenceMs`) and stops a preview pass that still runs.
 public enum LivePreviewPolicy {
     /// Time between the starts of two passes, and until the first words show.
     public static let intervalMs = 350
     public static let firstWordsIntervalMs = 200
-    /// No pass starts after this much silence: one that is running then is done before the final pass begins.
-    public static let maxSilenceMs = 80
+    /// No pass starts after this much silence: one that runs by then is usually done before the final pass begins.
+    public static let maxSilenceMs = 30
     /// The first pass waits for this much speech; less rarely gives a whole word.
     public static let minSpeechMs = 450
     /// Longer audio is heard from a settled word on, so a pass stays short however long the command gets.

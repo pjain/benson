@@ -131,8 +131,9 @@ public enum WakeWordAudioCut {
     public static func directAddress(words: [RecognizedWord], wakeWord: String) -> (startSeconds: Double, command: String)? {
         guard words.count >= 2 else { return nil }
         let (text, spans) = joined(words)
-        guard !WakeAndSTTManager.looksLikeThirdPersonOrHypothetical(text),
-              let range = WakeAndSTTManager.directAddressWakeRange(in: text, wakeWord: wakeWord, requireNonEmptyRemainder: true) else {
+        guard let range = WakeAndSTTManager.directAddressWakeRange(in: text, wakeWord: wakeWord, requireNonEmptyRemainder: true),
+              !WakeAndSTTManager.looksLikeThirdPersonOrHypothetical(text)
+                || JarvisShortcutStore.isOrder(String(text[range.upperBound...]).trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(.punctuationCharacters)), wakeWord: wakeWord) else {
             return nil
         }
         let command: String
@@ -156,6 +157,21 @@ public enum WakeWordAudioCut {
         guard cut > 0, clipSamples - cut >= 4_800 else { return nil }
         return cut
     }
+
+    /// Whether a cut found while the command is still being said is as good as the one found at its end. Little said after
+    /// the name moves the cut into it. On 105 commands the word errors with the early cut and with the final one were 185
+    /// and 138 from half a second of sound on, 131 and 125 from 0.9 s on, and 92 and 91 from here on.
+    static func isSteady(cut: Int, clipSamples: Int) -> Bool { clipSamples - cut >= 17_600 }
+}
+
+/// Where the wake phrase ends in a command's window, found by an earlier pass over it.
+public struct KnownWakeCut: Sendable, Equatable {
+    /// Samples from the window's start.
+    public var samples: Int
+    /// What that pass heard behind the name.
+    public var behindTheName: String
+    /// How the name was said, in open-mic speech.
+    public var address: SpokenAddress?
 }
 
 // MARK: - Transcription modes
@@ -167,8 +183,11 @@ public enum TranscriptionMode: String, CaseIterable, Identifiable, Sendable {
     case local
     /// On this Mac first; speech the voice pack is unsure about also goes to the cloud.
     case hybrid
-    /// Every command goes to the cloud; this Mac's text is the fallback.
-    case cloud
+
+    /// The saved choice. "cloud", which sent everything, is gone: whoever had it keeps the cloud for what is unclear.
+    public init(saved: String?) {
+        self = saved == "cloud" ? .hybrid : saved.flatMap(Self.init(rawValue:)) ?? .local
+    }
 
     public var id: String { rawValue }
 
@@ -176,7 +195,6 @@ public enum TranscriptionMode: String, CaseIterable, Identifiable, Sendable {
         switch self {
         case .local: return "On this Mac"
         case .hybrid: return "Hybrid"
-        case .cloud: return "Cloud"
         }
     }
 
@@ -184,7 +202,6 @@ public enum TranscriptionMode: String, CaseIterable, Identifiable, Sendable {
         switch self {
         case .local: return "Free and private."
         case .hybrid: return "Sends only unclear speech to the cloud."
-        case .cloud: return "Most accurate. Sends all your speech."
         }
     }
 
@@ -274,21 +291,19 @@ public enum CloudTranscriptionPolicy {
 
     /// Why a command goes to the cloud (written to the activity log).
     public enum SendReason: Equatable, Sendable {
-        case cloudMode
         case hybridLowConfidence(Float)
         /// Hybrid, and this Mac produced no text or no confidence for it.
         case hybridNoLocalResult
 
         public var logText: String {
             switch self {
-            case .cloudMode: return "cloud mode"
             case .hybridLowConfidence(let c): return String(format: "hybrid, lowest word confidence %.2f", c)
             case .hybridNoLocalResult: return "hybrid, no local result"
             }
         }
     }
 
-    /// Why a command stays on this Mac although a cloud mode is chosen.
+    /// Why a command stays on this Mac although Hybrid is chosen.
     public enum KeepLocalReason: Equatable, Sendable {
         case localMode
         case confident
@@ -333,8 +348,6 @@ public enum CloudTranscriptionPolicy {
         switch mode {
         case .local:
             return .keepLocal(.localMode)
-        case .cloud:
-            return .send(provider, .cloudMode)
         case .hybrid:
             guard localHasText, let confidence = localConfidence else {
                 return .send(provider, .hybridNoLocalResult)
@@ -362,6 +375,7 @@ public final class CloudTranscriptionClient: @unchecked Sendable {
         public var text: String
         /// What the service reported, else nil.
         public var reportedCostUSD: Double?
+        public var sounds: [String] = []
     }
 
     public enum Failure: Error, Equatable, Sendable {
@@ -472,10 +486,29 @@ public final class CloudTranscriptionClient: @unchecked Sendable {
         if let usage = object["usage"] as? [String: Any] {
             cost = (usage["cost"] as? NSNumber)?.doubleValue
         }
-        let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let (text, sounds) = HeardSounds.takenOut(of: raw)
         let bare = text.lowercased().trimmingCharacters(in: CharacterSet.punctuationCharacters.union(.whitespaces))
         let silencePhrases: Set<String> = ["", "you", "thank you", "thanks for watching", "bye"]
-        return Response(text: silencePhrases.contains(bare) ? "" : text, reportedCostUSD: cost)
+        return Response(text: silencePhrases.contains(bare) ? "" : text, reportedCostUSD: cost, sounds: sounds)
+    }
+}
+
+/// Scribe writes the sounds it hears between the words: "[keyboard clacking] Hey Benson". They are never typed, and the
+/// model is told of them on its own. A sound is words in brackets that stand by themselves, unlike "array[0]".
+public enum HeardSounds {
+    public static func takenOut(of raw: String) -> (words: String, sounds: [String]) {
+        let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let sound = /(?:^|\s+)\[(\p{L}[\p{L}\s'’,\-]{2,79})\](?:\s*([.,!?;:])(?=\s|$))?/
+        let sounds = text.matches(of: sound).map { String($0.output.1) }
+        guard !sounds.isEmpty else { return (text, []) }
+        let words = text.replacing(sound) { $0.output.2.map(String.init) ?? "" }
+        // "[music], hey" leaves the comma behind.
+        return (String(words.trimmingPrefix(/[.,;:\s]+/)), sounds)
+    }
+
+    /// For the model, or nil when only words were heard.
+    public static func note(_ sounds: [String]) -> String? {
+        sounds.isEmpty ? nil : "ALSO HEARD while the user spoke, sounds and not words of theirs: \(sounds.joined(separator: ", "))."
     }
 }
 
@@ -547,6 +580,8 @@ public struct FinalCommandTranscript: Sendable, Equatable {
     public var latencyMs: Int
     public var isSilence: Bool
     public var usedCloud: Bool
+    /// What was heard besides the words, "keyboard clacking".
+    public var sounds: [String] = []
 }
 
 @MainActor
@@ -588,13 +623,13 @@ public enum CommandTranscriber {
     }
 
     /// This Mac's pass over the command window. With the wake word in it, the voice pack first finds where the wake
-    /// word ends (`knownWakeCut` skips that when an earlier pass of the same utterance already did), then hears the
+    /// word ends (`knownWakeCut` saves that pass when an earlier one over the same command found it), then hears the
     /// rest again on its own.
     public static func localPass(
         window: [Int16],
         viaWakeWord: Bool,
         wakeWord: String,
-        knownWakeCut: Int?,
+        knownWakeCut: KnownWakeCut?,
         appleLocale: String?,
         appleTerms: [String]
     ) async -> LocalCommandPass {
@@ -621,18 +656,19 @@ public enum CommandTranscriber {
         }
 
         let stt = ParakeetLocalSTT.shared
-        if let cut = knownWakeCut, cut > 0, window.count - cut >= 4_800 {
-            let rest = Array(window[cut...])
+        if let known = knownWakeCut, known.samples > 0, window.count - known.samples >= 4_800 {
+            let rest = Array(window[known.samples...])
             guard let pass = await stt.transcribeDetailed(pcm16k: rest) else {
                 return .unavailable(windowSamples: window.count, audio: window)
             }
             let cleaned = clean(pass.text, wakeWord: wakeWord, viaWakeWord: true)
-            if hasWords(cleaned) {
+            if hasWords(cleaned), !losesWords(cleaned, comparedWith: known.behindTheName) {
                 return LocalCommandPass(status: .text, text: cleaned,
                                         minConfidence: pass.minTokenConfidence, latencyMs: pass.latencyMs,
-                                        engine: pass.engine, audio: rest, wakeCutSamples: cut, windowSamples: window.count)
+                                        engine: pass.engine, audio: rest, wakeCutSamples: known.samples, windowSamples: window.count,
+                                        address: known.address)
             }
-            // Nothing in it on its own: heard whole below.
+            // Nothing in it on its own, or a word is missing that was heard before: heard whole below.
         }
 
         guard let first = await stt.transcribeDetailed(pcm16k: window) else {
@@ -689,8 +725,8 @@ public enum CommandTranscriber {
 
         let mode = state.transcriptionMode
         guard mode.sendsAudio else { return base }
-        // Hybrid trusts this Mac's silence; Cloud sends every utterance.
-        if mode == .hybrid && localIsSilence { return base }
+        // This Mac's silence is trusted.
+        if localIsSilence { return base }
         let provider = state.cloudTranscriptionProvider
         let decision = CloudTranscriptionPolicy.decide(
             mode: mode,
@@ -730,7 +766,8 @@ public enum CommandTranscriber {
             case .success(let response):
                 let cost = response.reportedCostUSD ?? chosen.estimatedCostUSD(seconds: seconds)
                 Self.recordCost(cost)
-                state.appendLog("Cloud transcription: \(chosen.label) \(chosen.model), \(ms) ms, \(String(format: "$%.4f", cost)), \(reason.logText)\(late)")
+                let sounds = response.sounds.isEmpty ? "" : ", also heard: \(response.sounds.joined(separator: ", "))"
+                state.appendLog("Cloud transcription: \(chosen.label) \(chosen.model), \(ms) ms, \(String(format: "$%.4f", cost)), \(reason.logText)\(late)\(sounds)")
                 return response
             case .failure(let failure):
                 state.appendLog("Cloud transcription: \(chosen.label) \(chosen.model), failed after \(ms) ms (\(Self.describe(failure))), $0, \(reason.logText); kept this Mac's text")
@@ -746,14 +783,14 @@ public enum CommandTranscriber {
         }
         let cleaned = clean(response.text, wakeWord: wakeWord, viaWakeWord: viaWakeWord || local.wakeCutSamples != nil)
         guard hasWords(cleaned) else {
-            // The cloud heard nothing: this Mac's words stand (Cloud mode), or the command is dropped.
+            // The cloud heard no words: this Mac's stand, or the command is dropped.
             var kept = base
             kept.latencyMs += waitedMs
             if !hasWords(localText) { kept.isSilence = true; kept.text = "" }
             return kept
         }
         return FinalCommandTranscript(text: cleaned, label: "\(chosen.model) via \(chosen.label)",
-                                      latencyMs: local.latencyMs + waitedMs, isSilence: false, usedCloud: true)
+                                      latencyMs: local.latencyMs + waitedMs, isSilence: false, usedCloud: true, sounds: response.sounds)
     }
 
     private static func recordCost(_ usd: Double) {

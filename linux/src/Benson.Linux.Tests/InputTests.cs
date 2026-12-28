@@ -1,7 +1,9 @@
 using Benson.Core.Abstractions;
 using Benson.Core.Models;
+using Benson.Core.State;
 using Benson.Linux.Platform.Input;
 using Benson.Linux.Platform.Tools;
+using Benson.Linux.UI;
 using NUnit.Framework;
 
 namespace Benson.Linux.Tests;
@@ -89,9 +91,12 @@ internal sealed class RecordingBackend : IInputBackend
     public PointD Pointer = new(100, 100);
     public bool Caps;
     public bool Held;
+    /// <summary>As on X11 over the window in front. On Wayland it may never.</summary>
+    public bool MayGoBack;
     public string Name => "recording";
     public bool IsAvailable => true;
     public PointD PointerPosition() => Pointer;
+    public bool MayGoBackTo(PointD home) => MayGoBack;
     public void MovePointer(PointD point) { Pointer = point; lock (Events) Events.Add($"move {point.X:0},{point.Y:0}"); }
     public void Button(int button, bool down) { lock (Events) Events.Add($"button {button} {(down ? "down" : "up")}"); }
     public void Scroll(int verticalClicks, int horizontalClicks) { lock (Events) Events.Add($"scroll {verticalClicks} {horizontalClicks}"); }
@@ -107,24 +112,28 @@ internal sealed class RecordingBackend : IInputBackend
 internal sealed class FakeMonitor : IInputMonitor
 {
     public string Name => "fake";
-    public bool SeesGlobalInput => true;
+    public bool SeesGlobalInput { get; init; } = true;
     public bool ReportPointerMotion { get; set; }
     public event Action<MonitorKey, bool>? KeyChanged;
     public event Action<PointD>? HumanPointerMoved;
     public event Action<PointD>? HumanButtonPressed;
-    public event Action<HotkeyId>? HotkeyPressed;
+    public event Action<ShortcutUse>? HotkeyPressed;
+    public event Action<IReadOnlyList<ShortcutUse>>? Refused;
     public IReadOnlyList<HotkeyBinding> Bindings { get; private set; } = [];
+    public int Binds { get; private set; }
     public void Start() { }
     public void Stop() { }
-    public IReadOnlyList<HotkeyId> SetHotkeys(IReadOnlyList<HotkeyBinding> bindings)
+    public IReadOnlyList<ShortcutUse> SetHotkeys(IReadOnlyList<HotkeyBinding> bindings)
     {
         Bindings = bindings;
+        Binds++;
         return [];
     }
     public void Key(MonitorKey k, bool down) => KeyChanged?.Invoke(k, down);
     public void Move(PointD p) => HumanPointerMoved?.Invoke(p);
     public void Click(PointD p) => HumanButtonPressed?.Invoke(p);
-    public void Hotkey(HotkeyId id) => HotkeyPressed?.Invoke(id);
+    public void Hotkey(ShortcutUse id) => HotkeyPressed?.Invoke(id);
+    public void Refuse(params ShortcutUse[] uses) => Refused?.Invoke(uses);
     public void Dispose() { }
 }
 
@@ -253,6 +262,57 @@ public sealed class LinuxInputInjectorTests
     }
 
     [Test]
+    public async Task ThePointerGoesBackAfterAClick_ButNotAfterAHover()
+    {
+        PointD user = new(100, 100), menu = new(300, 200), item = new(600, 400);
+        var backend = new RecordingBackend { Pointer = user, MayGoBack = true };
+        using var input = new LinuxInputInjector(backend, null);
+        await input.HoverAsync(menu);
+        await Task.Delay(BorrowedPointer.SettlesForMs * 3);
+        Assert.That(backend.Pointer, Is.EqualTo(menu), "what shows under it is still needed");
+        await input.ClickAsync(item);
+        Assert.That(backend.Pointer, Is.EqualTo(item), "nothing waits for it");
+        Assert.That(await Eventually(() => backend.Pointer == user), Is.True);
+        await input.DragAsync(menu, item);
+        Assert.That(await Eventually(() => backend.Pointer == user), Is.True);
+        input.Scroll(0, -6, item);
+        Assert.That(await Eventually(() => backend.Pointer == user), Is.True);
+
+        backend.MayGoBack = false;
+        await input.ClickAsync(item);
+        await Task.Delay(BorrowedPointer.SettlesForMs * 3);
+        Assert.That(backend.Pointer, Is.EqualTo(item));
+    }
+
+    [Test]
+    public async Task GoingBackIsNotTakenForTheUsersHand()
+    {
+        var monitor = new FakeMonitor();
+        var backend = new RecordingBackend { Pointer = new PointD(800, 800), MayGoBack = true };
+        using var input = new LinuxInputInjector(backend, monitor);
+        int overrides = 0;
+        input.HumanMouseOverride += () => Interlocked.Increment(ref overrides);
+        ulong token = input.BeginAgentActing();
+        await input.ClickAsync(new PointD(100, 100));
+        Assert.That(await Eventually(() => backend.Pointer == new PointD(800, 800)), Is.True);
+        await Task.Delay(60);
+        monitor.Move(new PointD(810, 805));
+        await Task.Delay(50);
+        Assert.That(Volatile.Read(ref overrides), Is.Zero, "it is back at 800,800");
+        input.EndAgentActing(token);
+
+        // It goes back after Benson has finished. Where it was put then says nothing about the next time.
+        await input.ClickAsync(new PointD(100, 100));
+        Assert.That(await Eventually(() => backend.Pointer == new PointD(800, 800)), Is.True);
+        token = input.BeginAgentActing();
+        await Task.Delay(60);
+        monitor.Move(new PointD(300, 300));
+        await Task.Delay(50);
+        Assert.That(Volatile.Read(ref overrides), Is.Zero, "Benson has not touched it yet");
+        input.EndAgentActing(token);
+    }
+
+    [Test]
     public void ScrollConvertsLinesToWheelClicks()
     {
         Assert.That(LinuxInputInjector.LinesToWheelClicks(0), Is.Zero);
@@ -323,7 +383,7 @@ public sealed class LinuxInputInjectorTests
     {
         var monitor = new FakeMonitor();
         using var input = new LinuxInputInjector(new RecordingBackend(), monitor);
-        input.UpdateHotkeys(CommandBarHotkey.CtrlShiftSpace, AbortHotkey.CtrlEsc, PushToTalkTrigger.RightAlt);
+        input.UpdateHotkeys(Keys((ShortcutUse.Talk, KeyCombo.CtrlShiftSpace), (ShortcutUse.Stop, KeyCombo.CtrlEsc)), PushToTalkTrigger.RightAlt);
         int down = 0, up = 0;
         input.PushToTalkDown += () => Interlocked.Increment(ref down);
         input.PushToTalkUp += () => Interlocked.Increment(ref up);
@@ -337,26 +397,136 @@ public sealed class LinuxInputInjectorTests
     {
         var monitor = new FakeMonitor();
         using var input = new LinuxInputInjector(new RecordingBackend(), monitor);
-        input.UpdateHotkeys(CommandBarHotkey.AltJ, AbortHotkey.AltEsc, PushToTalkTrigger.Off);
+        input.UpdateHotkeys(Keys((ShortcutUse.Talk, KeyCombo.Parse("AltJ")!), (ShortcutUse.Stop, KeyCombo.AltEsc)), PushToTalkTrigger.Off);
         input.StartHardwareMonitor();
         Assert.That(monitor.Bindings.Select(b => b.Display), Is.EqualTo(new[] { "Alt + J", "Alt + Esc" }));
 
         int bars = 0, aborts = 0;
-        input.ManualWakeHotkey += () => Interlocked.Increment(ref bars);
+        input.ShortcutPressed += _ => Interlocked.Increment(ref bars);
         input.DoubleEscapeAbort += () => Interlocked.Increment(ref aborts);
-        monitor.Hotkey(HotkeyId.CommandBar);
-        monitor.Hotkey(HotkeyId.Abort);
+        monitor.Hotkey(ShortcutUse.Talk);
+        monitor.Hotkey(ShortcutUse.Stop);
         Assert.That(await Eventually(() => Volatile.Read(ref bars) == 1 && Volatile.Read(ref aborts) == 1), Is.True);
     }
 
     [Test]
     public void HotkeyBindings_ForEachSetting()
     {
-        var b = LinuxInputInjector.HotkeyBindingsFor(CommandBarHotkey.CtrlShiftSpace, AbortHotkey.DoubleEscOnly);
+        var b = LinuxInputInjector.HotkeyBindingsFor(Keys((ShortcutUse.Talk, KeyCombo.CtrlShiftSpace)), isMuteActive: true);
         Assert.That(b, Has.Count.EqualTo(1));
         Assert.That(b[0].Display, Is.EqualTo("Ctrl + Shift + Space"));
-        var c = LinuxInputInjector.HotkeyBindingsFor(CommandBarHotkey.AltSpace, AbortHotkey.CtrlEsc);
+        var c = LinuxInputInjector.HotkeyBindingsFor(Keys((ShortcutUse.Talk, KeyCombo.AltSpace), (ShortcutUse.Stop, KeyCombo.CtrlEsc)), isMuteActive: true);
         Assert.That(c.Select(x => x.Display), Is.EqualTo(new[] { "Alt + Space", "Ctrl + Esc" }));
+        var d = LinuxInputInjector.HotkeyBindingsFor(Keys((ShortcutUse.Talk, KeyCombo.Parse("Win+PageUp")!), (ShortcutUse.Stop, KeyCombo.Parse("Shift+F5")!)), isMuteActive: true);
+        Assert.That(d.Select(x => x.Display), Is.EqualTo(new[] { "Super + Page_Up", "Shift + F5" }));
+    }
+
+    private static Dictionary<ShortcutUse, KeyCombo> Keys(params (ShortcutUse Use, KeyCombo Keys)[] all) => all.ToDictionary(k => k.Use, k => k.Keys);
+
+    [Test]
+    public async Task TheMuteKeyIsOnlyTakenWhileBensonIsOn()
+    {
+        var monitor = new FakeMonitor();
+        using var input = new LinuxInputInjector(new RecordingBackend(), monitor);
+        input.UpdateHotkeys(new[] { ShortcutUse.OnOff, ShortcutUse.Mute, ShortcutUse.Talk, ShortcutUse.Stop }.ToDictionary(use => use, use => KeyCombo.Standard(use)!), PushToTalkTrigger.Off);
+        input.StartHardwareMonitor();
+        ShortcutUse[] Bound() => [.. monitor.Bindings.Select(b => b.Use)];
+        Assert.That(Bound(), Is.EqualTo(new[] { ShortcutUse.OnOff, ShortcutUse.Talk, ShortcutUse.Stop }));
+
+        input.SetMuteKeyActive(true);
+        Assert.That(await Eventually(() => Bound().Contains(ShortcutUse.Mute)), Is.True);
+        var pressed = new System.Collections.Concurrent.ConcurrentQueue<ShortcutUse>();
+        input.ShortcutPressed += pressed.Enqueue;
+        monitor.Hotkey(ShortcutUse.Mute);
+        monitor.Hotkey(ShortcutUse.OnOff);
+        Assert.That(await Eventually(() => pressed.Count == 2), Is.True);
+        Assert.That(pressed, Is.EquivalentTo(new[] { ShortcutUse.Mute, ShortcutUse.OnOff }));
+
+        input.SetMuteKeyActive(false);
+        Assert.That(await Eventually(() => !Bound().Contains(ShortcutUse.Mute)), Is.True, "other apps get it again");
+    }
+
+    [Test]
+    public async Task WhileTheUserChoosesKeys_NoShortcutDoesAnything()
+    {
+        var monitor = new FakeMonitor();
+        using var input = new LinuxInputInjector(new RecordingBackend(), monitor);
+        input.UpdateHotkeys(Keys((ShortcutUse.Talk, KeyCombo.CtrlShiftSpace), (ShortcutUse.Stop, KeyCombo.CtrlEsc)), PushToTalkTrigger.Off);
+        input.StartHardwareMonitor();
+        int stops = 0;
+        input.DoubleEscapeAbort += () => Interlocked.Increment(ref stops);
+
+        Assert.That(input.ChooseKeys(_ => { }), Is.False, "the window hears the keys itself");
+        Assert.That(monitor.Bindings, Is.Empty);
+        Assert.That(input.IsFree(KeyCombo.AltSpace), Is.True);
+        Assert.That(monitor.Bindings, Is.Empty, "still choosing");
+        monitor.Hotkey(ShortcutUse.Stop);
+
+        input.ChooseKeys(null);
+        Assert.That(monitor.Bindings, Has.Count.EqualTo(2));
+        monitor.Hotkey(ShortcutUse.Stop);
+        await Task.Delay(50);
+        Assert.That(Volatile.Read(ref stops), Is.Zero, "the key that was chosen is still down");
+        await Task.Delay(800);
+        monitor.Hotkey(ShortcutUse.Stop);
+        Assert.That(await Eventually(() => Volatile.Read(ref stops) == 1), Is.True);
+    }
+
+    /// <summary>There the desktop holds the shortcuts, and may ask the user each time they change.</summary>
+    [Test]
+    public async Task OnWaylandTheDesktopIsAskedOnlyForOtherKeys()
+    {
+        var monitor = new FakeMonitor { SeesGlobalInput = false };
+        using var input = new LinuxInputInjector(new RecordingBackend(), monitor);
+        var keys = Keys((ShortcutUse.Talk, KeyCombo.CtrlShiftSpace), (ShortcutUse.Mute, KeyCombo.Parse("Ctrl+Alt+M")!));
+        input.UpdateHotkeys(keys, PushToTalkTrigger.Off);
+        input.StartHardwareMonitor();
+        input.SetMuteKeyActive(true);
+        input.UpdateHotkeys(keys, PushToTalkTrigger.Off);
+        Assert.That(monitor.Binds, Is.EqualTo(1));
+        Assert.That(monitor.Bindings.Select(b => b.Use), Does.Contain(ShortcutUse.Mute));
+
+        input.ChooseKeys(_ => { });
+        input.UpdateHotkeys(Keys((ShortcutUse.Talk, KeyCombo.Parse("Alt+J")!)), PushToTalkTrigger.Off);
+        input.ChooseKeys(null);
+        Assert.That(monitor.Binds, Is.EqualTo(2));
+        Assert.That(monitor.Bindings.Select(b => b.Display), Is.EqualTo(new[] { "Alt + J" }), "the keys that were chosen work at once");
+
+        int told = 0;
+        input.RefusedHotkeysChanged += () => Interlocked.Increment(ref told);
+        monitor.Refuse(ShortcutUse.Talk);
+        Assert.That(await Eventually(() => Volatile.Read(ref told) == 1), Is.True, "its answer comes later");
+        Assert.That(input.RefusedHotkeys, Is.EqualTo(new[] { ShortcutUse.Talk }));
+    }
+
+    [Test]
+    public async Task AShortcutThatBensonPressesInAnApp_IsNotForBenson()
+    {
+        var monitor = new FakeMonitor();
+        using var input = new LinuxInputInjector(new RecordingBackend(), monitor);
+        input.UpdateHotkeys(Keys((ShortcutUse.Talk, KeyCombo.CtrlShiftSpace)), PushToTalkTrigger.Off);
+        input.StartHardwareMonitor();
+        int talks = 0;
+        input.ShortcutPressed += _ => Interlocked.Increment(ref talks);
+        input.PressHotkey(["ctrl+shift+space"]);
+        monitor.Hotkey(ShortcutUse.Talk);
+        await Task.Delay(50);
+        Assert.That(Volatile.Read(ref talks), Is.Zero);
+        monitor.Hotkey(ShortcutUse.Talk);
+        Assert.That(await Eventually(() => Volatile.Read(ref talks) == 1), Is.True, "the next one is the user's");
+    }
+
+    [Test]
+    public void KeysPressedInAWindow_AreReadForAShortcut()
+    {
+        const Avalonia.Input.KeyModifiers ctrl = Avalonia.Input.KeyModifiers.Control, alt = Avalonia.Input.KeyModifiers.Alt;
+        Assert.That(PressedKeys.From(Avalonia.Input.Key.J, alt, "j")?.Name, Is.EqualTo("Alt + J"));
+        Assert.That(PressedKeys.From(Avalonia.Input.Key.D7, ctrl | alt, "7")?.Name, Is.EqualTo("Ctrl + Alt + 7"));
+        Assert.That(PressedKeys.From(Avalonia.Input.Key.F9, Avalonia.Input.KeyModifiers.Meta, null)?.Name, Is.EqualTo("Super + F9"));
+        Assert.That(PressedKeys.From(Avalonia.Input.Key.Space, ctrl | Avalonia.Input.KeyModifiers.Shift, " "), Is.EqualTo(KeyCombo.CtrlShiftSpace));
+        Assert.That(PressedKeys.From(Avalonia.Input.Key.OemComma, ctrl, "\u001f")?.Name, Is.EqualTo("Ctrl + ,"), "with Ctrl it types nothing");
+        Assert.That(PressedKeys.From(Avalonia.Input.Key.LeftCtrl, ctrl, null), Is.Null, "only held");
+        Assert.That(PressedKeys.From(Avalonia.Input.Key.NumPad4, alt, "4"), Is.Null);
     }
 
     [Test]

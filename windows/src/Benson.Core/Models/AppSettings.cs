@@ -28,7 +28,12 @@ public sealed class AppSettings
     public string Persona { get; set; } = "None";
     /// <summary>What Benson calls the person; empty for nothing.</summary>
     public string CallMe { get; set; } = "";
-    public bool EnableChimes { get; set; } = true;
+    /// <summary>Off: nothing is added to memory.md, and it goes to no model.</summary>
+    public bool UsesMemory { get; set; } = true;
+    /// <summary>Off until someone turns them on. A reminder sounds all the same (<c>ISoundCuePlayer.Play</c>).</summary>
+    public bool EnableChimes { get; set; } = false;
+    /// <summary>Which of the changes that are made once to saved settings have been made: see <see cref="SettingsStore"/>. Not a setting.</summary>
+    public int SettingsVersion { get; set; } = 0;
     /// <summary>
     /// "Update automatically": install new releases on quit or when idle. Off until the user says yes; Benson then only
     /// announces them.
@@ -36,6 +41,10 @@ public sealed class AppSettings
     public bool UpdatesAutomatically { get; set; } = false;
     /// <summary>Benson has asked about it (<c>UpdateText.Question</c>), which it does once. Not a setting.</summary>
     public bool UpdateQuestionAsked { get; set; } = false;
+    /// <summary>The version that was started last. Not a setting.</summary>
+    public string LastRunVersion { get; set; } = "";
+    /// <summary>What <c>UpdateNews</c> keeps over a restart. Not a setting.</summary>
+    public Benson.Core.Updates.UpdateCardMemory? UpdateCards { get; set; }
     public DarianVoiceChoice VoiceReplyChoice { get; set; } = DarianVoiceChoice.Off;
     public ReplyVoiceSpeed ReplyVoiceSpeed { get; set; } = ReplyVoiceSpeed.Normal;
     /// <summary>The voice "voice on" brings back. Not a setting.</summary>
@@ -55,15 +64,20 @@ public sealed class AppSettings
     public PushToTalkMode PushToTalkMode { get; set; } = PushToTalkMode.Command;
     public bool EnableSystemAudioEar { get; set; } = false;
     public bool StealthOnScreenShare { get; set; } = false;
-    public CommandBarHotkey CommandBarHotkey { get; set; } = CommandBarHotkey.AltSpace;
-    public AbortHotkey AbortHotkey { get; set; } = AbortHotkey.AltEsc;
+    /// <summary>Keeps the conversation over a restart (<c>ConversationMemory</c>). Off deletes what was kept.</summary>
+    public bool RemembersConversation { get; set; } = true;
+    /// <summary>The keys to talk and to stop, as <see cref="KeyCombo.Text"/>. Null: the usual ones.</summary>
+    [JsonConverter(typeof(SavedKeysConverter))] public string? CommandBarHotkey { get; set; }
+    [JsonConverter(typeof(SavedKeysConverter))] public string? AbortHotkey { get; set; }
+    [JsonConverter(typeof(SavedKeysConverter))] public string? OnOffHotkey { get; set; }
+    [JsonConverter(typeof(SavedKeysConverter))] public string? MuteHotkey { get; set; }
 
     // The tuned Anthropic and OpenAI models: never read from or written to disk, so a model typed into an older
     // version can never replace them. A headless run may still set them for itself.
     [JsonIgnore] public string OpenAIFastModel { get; set; } = TunedOpenAIModel;
     [JsonIgnore] public string OpenAIVisionModel { get; set; } = TunedOpenAIModel;
     [JsonIgnore] public string AnthropicFastModel { get; set; } = TunedAnthropicModel;
-    public string OpenRouterModelId { get; set; } = "anthropic/claude-haiku-5.5";
+    public string OpenRouterModelId { get; set; } = Networking.OpenRouterCatalog.DefaultModel;
     public string CustomBaseUrl { get; set; } = "https://openrouter.ai/api/v1";
     public string CustomModelId { get; set; } = "anthropic/claude-haiku-5-5";
     public ModelCoordinateSpace CustomCoordinateSpace { get; set; } = ModelCoordinateSpace.Auto;
@@ -79,7 +93,10 @@ public sealed class AppSettings
     public bool EnableAnthropicWebSearch { get; set; } = false;
     public string? SelectedAudioInputDeviceId { get; set; } = null;
     public bool ListeningEnabled { get; set; } = true;
+    /// <summary>The bar's slot on every display that it was not moved on.</summary>
     public string StatusPillPlacement { get; set; } = "topCenter";
+    /// <summary>Where the bar was dragged to, by display (see <c>TopBarSpot.Written</c>).</summary>
+    public Dictionary<string, string> TopBarSpots { get; set; } = new();
     public bool AlwaysShowCommandBar { get; set; } = true;
 
     public List<DailyUsageBucket> MonthlyUsageBuckets { get; set; } = [];
@@ -158,11 +175,14 @@ public static class BensonPaths
 
     public static string SettingsFilePath => Path.Combine(DataDirectory, "settings.json");
     public static string MemoryFilePath => Path.Combine(DataDirectory, "memory.md");
+    public static string ConversationFilePath => Path.Combine(DataDirectory, "conversation.json");
+    public static string OpenedSitesFilePath => Path.Combine(DataDirectory, "opened_sites.json");
     public static string PersonaFilePath => Path.Combine(DataDirectory, "persona.md");
     public static string ShortcutsFilePath => Path.Combine(DataDirectory, "shortcuts.md");
     public static string LogsDirectory => Path.Combine(DataDirectory, "Logs");
     public static string EventsLogPath => Path.Combine(LogsDirectory, "events.log");
     public static string ModelsDirectory => Path.Combine(DataDirectory, "Models");
+    public static string VoiceModelPath => Path.Combine(ModelsDirectory, "voice-model", "wespeaker_resnet34_lm.onnx");
     public static string SileroVadModelPath => Path.Combine(ModelsDirectory, "silero-vad", "silero_vad.onnx");
     public static readonly string[] ParakeetRequiredFiles =
     [
@@ -224,15 +244,16 @@ public static class SettingsStore
         {
             try
             {
-                if (!File.Exists(file)) return new AppSettings();
+                if (!File.Exists(file)) return Fresh();
                 var json = File.ReadAllText(file);
                 var parsed = JsonSerializer.Deserialize<AppSettings>(json, JsonOptions) ?? new AppSettings();
+                Migrate(parsed);
                 Normalize(parsed);
                 return parsed;
             }
             catch
             {
-                return new AppSettings();
+                return Fresh();
             }
         }
     }
@@ -287,6 +308,19 @@ public static class SettingsStore
         }
     }
 
+    /// <summary>The same number as <c>SettingsMigration.currentVersion</c> on the Mac.</summary>
+    internal const int CurrentVersion = 2;
+
+    private static AppSettings Fresh() => new() { SettingsVersion = CurrentVersion };
+
+    /// <summary>Changes that are made once to settings from before.</summary>
+    private static void Migrate(AppSettings s)
+    {
+        // Chimes were on until someone turned them off. They are off now, for everyone once: whoever likes them turns them on.
+        if (s.SettingsVersion < 2) s.EnableChimes = false;
+        s.SettingsVersion = Math.Max(s.SettingsVersion, CurrentVersion);
+    }
+
     private static void Normalize(AppSettings s)
     {
         if (s.ProviderChoice == LLMProviderChoice.Auto || !Enum.IsDefined(s.ProviderChoice)) s.ProviderChoice = LLMProviderChoice.Anthropic;
@@ -297,11 +331,12 @@ public static class SettingsStore
         if (s.CdpPort is < 1024 or > 65535) s.CdpPort = 9222;
         if (string.IsNullOrWhiteSpace(s.WakeWord)) s.WakeWord = "benson";
         s.ExcludedPrivacyApps ??= AppSettings.DefaultExcludedApps;
-        if (string.IsNullOrWhiteSpace(s.OpenRouterModelId)) s.OpenRouterModelId = "anthropic/claude-haiku-5.5";
+        if (string.IsNullOrWhiteSpace(s.OpenRouterModelId)) s.OpenRouterModelId = Networking.OpenRouterCatalog.DefaultModel;
         if (string.IsNullOrWhiteSpace(s.CustomBaseUrl)) s.CustomBaseUrl = "https://openrouter.ai/api/v1";
         if (string.IsNullOrWhiteSpace(s.CustomModelId)) s.CustomModelId = "anthropic/claude-haiku-5-5";
         if (string.IsNullOrWhiteSpace(s.SelectedAudioInputDeviceId)) s.SelectedAudioInputDeviceId = null;
         if (string.IsNullOrWhiteSpace(s.StatusPillPlacement)) s.StatusPillPlacement = "topCenter";
+        s.TopBarSpots ??= new();
         s.MonthlyUsageBuckets = RollingUsageLedger.Pruned(s.MonthlyUsageBuckets ?? []);
         s.DailySpendLimitUsd = Benson.Core.Brain.SpendingGuard.SanitizedDailyLimit(s.DailySpendLimitUsd);
     }

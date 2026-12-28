@@ -88,7 +88,7 @@ public enum SpendingGuard {
     }
 
     public static func dailyLimitReply(limitUSD: Double) -> String {
-        "Benson stopped: today's spending limit of \(formatUSD(limitUSD)) is reached. To raise it, change Daily spending limit in Settings, under Activity."
+        "\(AssistantName.current) stopped: today's spending limit of \(formatUSD(limitUSD)) is reached. To raise it, change Daily spending limit in Settings, under Activity."
     }
 }
 

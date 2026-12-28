@@ -232,6 +232,7 @@ public enum JarvisMCPServer {
             // like afterwards, so the client does not need a second call to find out.
             if shouldObserveAfter(toolName: toolName, args: args, result: toolResult) {
                 try? await Task.sleep(nanoseconds: observeSettleNanoseconds)
+                await leaveOutHiddenSites(privacySettings())
                 toolResult = appendingObservation(to: toolResult, observation: desktopContextText(maxElements: 60))
             }
             return encodeJSONRPCResult(id: reqID, result: toolResult)
@@ -286,8 +287,32 @@ public enum JarvisMCPServer {
             privacyShieldEnabled: prefs.enabled
         )
         let cursor = InputInjector.shared.currentMouseLocation()
-        return "Cursor: (\(Int(cursor.x)), \(Int(cursor.y)))\n" + snap.compactPromptSummary(redactSecrets: prefs.enabled)
+        return "Cursor: (\(Int(cursor.x)), \(Int(cursor.y)))\n" + (leftOutNote(prefs).map { $0 + "\n" } ?? "")
+            + snap.compactPromptSummary(redactSecrets: prefs.enabled)
     }
+
+    // MARK: - Bank and password manager sites
+
+    /// The tools that neither look at the screen nor act on it.
+    static let offScreenToolNames: Set<String> = ["benson_web_search", "benson_fetch_url"]
+
+    /// The app watches which browser shows such a site all the time. This program does not, so it finds out before
+    /// every look and every step.
+    private static func leaveOutHiddenSites(_ prefs: MCPPreferences) async {
+        guard prefs.enabled else { return }
+        SensitiveSiteGuard.shared.updateUserEntries(Array(prefs.excludedApps))
+        await SensitiveSiteGuard.shared.refresh()
+    }
+
+    /// Why a browser is missing from what the client gets, so that it does not go looking for it.
+    private static func leftOutNote(_ prefs: MCPPreferences) -> String? {
+        let hidden = prefs.enabled ? SensitiveSiteGuard.shared.hiddenBrowsers : []
+        guard let first = hidden.first else { return nil }
+        return "Left out: \(hidden.map(\.appName).sorted().joined(separator: ", ")). \(SensitiveSites.refusal(for: first.match))"
+    }
+
+    /// Without the Accessibility permission nobody can tell what page a browser shows.
+    static let cannotTellPages = "Blocked: a browser is on the screen, and without the Accessibility permission Benson can't tell whether it shows a bank or password manager site. Allow Accessibility in System Settings > Privacy & Security."
 
     // MARK: - Tool Execution (Protected by Privacy Shield + SafetyGate)
 
@@ -310,6 +335,7 @@ public enum JarvisMCPServer {
 
     private static func executeTool(name: String, args: [String: Any]) async -> [String: Any] {
         let prefs = privacySettings()
+        if !offScreenToolNames.contains(canonicalToolName(name)) { await leaveOutHiddenSites(prefs) }
 
         switch name {
         case "benson_desktop_context", "jarvis_desktop_context":
@@ -317,6 +343,9 @@ public enum JarvisMCPServer {
             return textContent(desktopContextText(maxElements: maxEl))
 
         case "benson_screenshot", "jarvis_screenshot":
+            if prefs.enabled, !AccessibilityEngine.shared.isTrusted(prompt: false), await SensitiveSiteGuard.shared.isABrowserShowing {
+                return textContent(cannotTellPages, isError: true)
+            }
             let cropWindow = (args["active_window_only"] as? Bool) ?? false
             let frontApp = NSWorkspace.shared.frontmostApplication
             let frontPID = frontApp?.processIdentifier ?? 0
@@ -350,6 +379,7 @@ public enum JarvisMCPServer {
                 let meta = "Captured \(Int(frame.encodedSize.width))x\(Int(frame.encodedSize.height)) px "
                     + "(logical origin=(\(Int(frame.logicalBounds.origin.x)),\(Int(frame.logicalBounds.origin.y))) "
                     + "size=\(Int(frame.logicalBounds.width))x\(Int(frame.logicalBounds.height)), redacted=\(frame.redactedCount))"
+                    + (leftOutNote(prefs).map { "\n" + $0 } ?? "")
                 return [
                     "content": [
                         ["type": "text", "text": meta],
@@ -548,6 +578,7 @@ public enum JarvisMCPServer {
                 return textContent("Blocked by Benson SafetyGate: \(risk.reason)", isError: true)
             }
             _ = InputInjector.shared.takeHeldBackKeys()
+            if let date = AccessibilityEngine.shared.typeDate(text) { return textContent(date.detail, isError: !date.ok) }
             InputInjector.shared.typeText(text)
             if InputInjector.shared.takeHeldBackKeys() { return textContent(SystemQuestion.keysHeldBackDetail, isError: true) }
             return textContent("Typed \(text.count) chars")

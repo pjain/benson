@@ -7,6 +7,7 @@ import Sparkle
 /// started. Then, once an hour, it reads the signed feed attached to the latest GitHub release, downloads a newer version
 /// in the background and checks it. The update installs when Benson quits, when the user presses "Restart to update"
 /// (`installNow`), or by itself once Benson is not being used (`UpdateInstallPolicy.quietSecondsNeeded`).
+/// "Update now" (`updateNow`) does the same for one version, whatever the switch says.
 ///
 /// Safety: build_app.sh writes Sparkle's strictest settings into Info.plist. The feed and the archive must both carry
 /// a valid signature from the key in Resources/update-public-key.txt, no other check can stand in for it, and an
@@ -21,22 +22,30 @@ public final class AppUpdater: NSObject {
     public struct Host {
         /// How long Benson has to stay idle, as it is now, before it may relaunch. Nil while it may not.
         public var quietSecondsNeeded: @MainActor () -> TimeInterval?
+        /// Benson is in the middle of something that even "Update now" waits for.
+        public var isWorking: @MainActor () -> Bool
         public var statusChanged: @MainActor (UpdateStatus) -> Void
         /// Automatic updating did not work out: look for a release the old way and show the link.
         public var showDownloadLink: @MainActor () -> Void
+        /// "Update now" came to nothing, and whether that was because the update failed a safety check.
+        public var updateNowFailed: @MainActor (_ wasRefused: Bool) -> Void
         public var log: @MainActor (String) -> Void
         public var pollSeconds: TimeInterval
 
         public init(
             quietSecondsNeeded: @escaping @MainActor () -> TimeInterval?,
+            isWorking: @escaping @MainActor () -> Bool = { false },
             statusChanged: @escaping @MainActor (UpdateStatus) -> Void,
             showDownloadLink: @escaping @MainActor () -> Void,
+            updateNowFailed: @escaping @MainActor (_ wasRefused: Bool) -> Void = { _ in },
             log: @escaping @MainActor (String) -> Void,
             pollSeconds: TimeInterval = 10
         ) {
             self.quietSecondsNeeded = quietSecondsNeeded
+            self.isWorking = isWorking
             self.statusChanged = statusChanged
             self.showDownloadLink = showDownloadLink
+            self.updateNowFailed = updateNowFailed
             self.log = log
             self.pollSeconds = pollSeconds
         }
@@ -51,6 +60,10 @@ public final class AppUpdater: NSObject {
 
     private var host: Host?
     private var isAutomatic = false
+    /// The user said "Update now" and it is not installed yet.
+    private var isUpdatingNow = false
+    private var mayUpdate: Bool { isAutomatic || isUpdatingNow }
+    private var isInstalling: Bool { if case .installing = status { true } else { false } }
     private var updater: SPUUpdater?
     private let driver = SilentUpdateDriver()
     /// Installs the waiting update and relaunches. Set once an update is downloaded and checked.
@@ -98,6 +111,8 @@ public final class AppUpdater: NSObject {
     private func setAutomatic(_ on: Bool) {
         guard host != nil, Self.isConfigured(Bundle.main.infoDictionary) else { return }
         isAutomatic = on
+        // The user asked for this one, so it goes on. Only what comes after it is up to the switch.
+        guard !isUpdatingNow else { return }
         status = .idle
         if on {
             startUpdater()
@@ -117,8 +132,9 @@ public final class AppUpdater: NSObject {
         )
         updater.userAgentString = "Benson"
         updater.sendsSystemProfile = false
-        updater.automaticallyChecksForUpdates = isAutomatic
-        updater.automaticallyDownloadsUpdates = isAutomatic
+        // Sparkle downloads without a question of its own only while it also looks by itself.
+        updater.automaticallyChecksForUpdates = mayUpdate
+        updater.automaticallyDownloadsUpdates = mayUpdate
         guard self.updater == nil else { return }
         do {
             try updater.start()
@@ -146,7 +162,8 @@ public final class AppUpdater: NSObject {
             return .skip
         }
         if state.stage == .installing {
-            if isInstallingWaiting {
+            // "Update now" starts one that waits since an earlier run. One of this run waits for the end of the task.
+            if isInstallingWaiting || (isUpdatingNow && installAndRelaunch == nil) {
                 isInstallingWaiting = false
                 return .install
             }
@@ -155,10 +172,11 @@ public final class AppUpdater: NSObject {
             return .dismiss
         }
         // Sparkle asks only when it cannot install silently, such as when the folder needs an administrator.
-        if isAutomatic {
+        if mayUpdate {
             host?.log("Update \(item.displayVersionString) needs a manual download.")
             status = .manual
-            host?.showDownloadLink()
+            updateNowFailed()
+            if isAutomatic { host?.showDownloadLink() }
         }
         return .dismiss
     }
@@ -168,9 +186,38 @@ public final class AppUpdater: NSObject {
     /// Benson did something: the idle time starts again.
     public func noteActivity() { clock.noteActivity() }
 
+    /// Whether this copy can replace itself, as far as anybody knows before it tried.
+    public var canUpdate: Bool { host != nil && status != .manual && Self.isConfigured(Bundle.main.infoDictionary) }
+
+    /// The user said "Update now": what waits is installed at once, and what is not there yet as soon as it is downloaded,
+    /// checked and Benson has nothing to do. False when this copy cannot replace itself.
+    public func updateNow() -> Bool {
+        guard canUpdate, !isDiscarding else { return false }
+        isUpdatingNow = true
+        if case .ready = status {
+            installNow()
+            return true
+        }
+        startUpdater()
+        guard let updater else {
+            isUpdatingNow = false
+            return false
+        }
+        if !updater.sessionInProgress { updater.checkForUpdatesInBackground() }
+        return true
+    }
+
+    private func updateNowFailed(wasRefused: Bool = false) {
+        guard isUpdatingNow else { return }
+        isUpdatingNow = false
+        updater?.automaticallyChecksForUpdates = isAutomatic
+        updater?.automaticallyDownloadsUpdates = isAutomatic
+        host?.updateNowFailed(wasRefused)
+    }
+
     /// The user pressed "Restart to update". Nothing has to be idle for that.
     public func installNow() {
-        guard isAutomatic, !isDiscarding, case .ready(let version) = status, let updater else { return }
+        guard mayUpdate, !isDiscarding, case .ready(let version) = status, let updater else { return }
         host?.log("Update \(version): restarting now.")
         pollTask?.cancel()
         relaunchRequestedAt = nil
@@ -187,11 +234,11 @@ public final class AppUpdater: NSObject {
     private func pollUntilIdle(for version: String) {
         pollTask?.cancel()
         clock.noteActivity()
-        guard !UpdateHistory.alreadyFailed(version, tried: triedVersion) else { return }
+        guard isUpdatingNow || !UpdateHistory.alreadyFailed(version, tried: triedVersion) else { return }
         pollTask = Task { @MainActor [weak self] in
             while !Task.isCancelled {
                 guard let self, let host = self.host, self.installAndRelaunch != nil else { return }
-                let needed = host.quietSecondsNeeded()
+                let needed = self.isUpdatingNow ? (host.isWorking() ? nil : 0) : host.quietSecondsNeeded()
                 if self.clock.isQuiet(idle: needed != nil, now: Date(), for: needed ?? 0) {
                     self.clock.noteActivity()
                     self.relaunchRequestedAt = Date()
@@ -209,7 +256,7 @@ public final class AppUpdater: NSObject {
         guard let requestedAt = relaunchRequestedAt else { return true }
         relaunchRequestedAt = nil
         guard !userAsked, Date().timeIntervalSince(requestedAt) < 60, let host else { return true }
-        guard host.quietSecondsNeeded() != nil else {
+        guard isUpdatingNow ? !host.isWorking() : host.quietSecondsNeeded() != nil else {
             host.log("Update postponed: Benson is busy.")
             // It was never installed, so it did not fail either.
             UserDefaults.standard.removeObject(forKey: UpdateHistory.triedKey)
@@ -258,7 +305,7 @@ extension AppUpdater: SPUUpdaterDelegate {
     public func allowedSystemProfileKeys(for updater: SPUUpdater) -> [String]? { [] }
 
     public func updater(_ updater: SPUUpdater, willDownloadUpdate item: SUAppcastItem, with request: NSMutableURLRequest) {
-        guard isAutomatic, !isDiscarding else { return }
+        guard mayUpdate, !isDiscarding else { return }
         status = .downloading(version: item.displayVersionString)
     }
 
@@ -269,7 +316,7 @@ extension AppUpdater: SPUUpdaterDelegate {
     ) -> Bool {
         let version = item.displayVersionString
         host?.log("Update \(version) downloaded and checked. It installs on quit or when idle.")
-        guard isAutomatic else {
+        guard mayUpdate else {
             // Turned off during the download.
             discardWaitingUpdate(immediateInstallHandler)
             return true
@@ -283,6 +330,8 @@ extension AppUpdater: SPUUpdaterDelegate {
     public func updaterShouldRelaunchApplication(_ updater: SPUUpdater) -> Bool { !isDiscarding }
 
     public func updater(_ updater: SPUUpdater, didFinishUpdateCycleFor updateCheck: SPUUpdateCheck, error: (any Error)?) {
+        // It is over, and nothing waits to be installed.
+        if isUpdatingNow, installAndRelaunch == nil, !isInstalling { updateNowFailed(wasRefused: error.map(Self.isRefusal) ?? false) }
         guard isDiscarding else { return }
         guard updateCheck == .updates else {
             updater.checkForUpdates()
@@ -298,7 +347,7 @@ extension AppUpdater: SPUUpdaterDelegate {
     }
 
     public func updater(_ updater: SPUUpdater, didAbortWithError error: any Error) {
-        guard isAutomatic, !isDiscarding else { return }
+        guard mayUpdate, !isDiscarding else { return }
         // Whatever stopped it, nothing is being downloaded or installed any more.
         switch status {
         case .downloading, .installing: status = .idle
@@ -306,6 +355,13 @@ extension AppUpdater: SPUUpdaterDelegate {
         }
         isInstallingWaiting = false
         let code = (error as NSError).code
+        if code != Int(SUError.installationCanceledError.rawValue) { updateNowFailed(wasRefused: Self.isRefusal(error)) }
+        guard isAutomatic else {
+            if Self.isRefusal(error) { status = .refused }
+            installAndRelaunch = nil
+            host?.log("Update failed: \(error.localizedDescription)")
+            return
+        }
         if code == Int(SUError.noUpdateError.rawValue) {
             retriesLeft = Self.maxRetries
             status = .idle

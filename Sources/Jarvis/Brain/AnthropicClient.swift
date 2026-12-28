@@ -952,7 +952,7 @@ public final class AnthropicClient: JarvisLLMClient, @unchecked Sendable {
         throw LLMClientError.invalidResponse("No tool_use or text block found")
     }
 
-    private static func parseUsage(from root: [String: Any], modelID: String, serverWebSearches: Int, endpointURL: URL?) -> LLMTokenUsage? {
+    static func parseUsage(from root: [String: Any], modelID: String, serverWebSearches: Int, endpointURL: URL?) -> LLMTokenUsage? {
         guard let u = root["usage"] as? [String: Any] else { return nil }
         let uncachedIn = (u["input_tokens"] as? NSNumber)?.intValue ?? 0
         let cacheRead = (u["cache_read_input_tokens"] as? NSNumber)?.intValue ?? 0

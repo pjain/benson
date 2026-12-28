@@ -528,11 +528,11 @@ public sealed class CustomOpenAIClient : IJarvisLLMClient
             : JsonValue.Create("auto")!;
 
         bool isOpenRouter = OpenRouterCatalog.IsOpenRouter(ResolvedEndpointUrl(payload.CustomBaseUrl));
-        bool onFastestService = isOpenRouter && OpenRouterCatalog.RunsOnFastestService(payload.ModelId);
+        var routing = isOpenRouter ? OpenRouterRouting.For(payload.ModelId).PreferringLatency : default;
         // A model on this computer often has little room for the request and the reply together. Thinking counts as well,
         // and DeepSeek has used 6,000 tokens for it.
         int maxTokens = payload.Room(
-            onFastestService ? 16384
+            routing.FastestFirst ? 16384
             : isLocal && payload.ReasoningEffort is not (ReasoningEffortLevel.High or ReasoningEffortLevel.Max) ? 2048 : 4096);
 
         var root = new JsonObject
@@ -549,7 +549,7 @@ public sealed class CustomOpenAIClient : IJarvisLLMClient
                     {
                         ["name"] = JarvisPrompts.ExecuteBatchToolName,
                         ["description"] = JarvisPrompts.ExecuteBatchToolDescription,
-                        ["parameters"] = JarvisPrompts.GetExecuteBatchSchemaNode()
+                        ["parameters"] = JarvisPrompts.GetExecuteBatchSchemaNode(payload.SwitchedOff)
                     }
                 }
             },
@@ -561,17 +561,7 @@ public sealed class CustomOpenAIClient : IJarvisLLMClient
         if (includeReasoningEffort && (payload.ReasoningEffort.CustomOpenAIValue(isLocal) ?? (isOpenRouter ? "low" : null)) is { } effort)
             root["reasoning_effort"] = effort;
 
-        // The next fastest service takes over when the first has no room. All of them are American and keep no data.
-        if (onFastestService)
-        {
-            root["service_tier"] = "ultrafast";
-            root["provider"] = new JsonObject
-            {
-                ["zdr"] = true,
-                ["data_collection"] = "deny",
-                ["only"] = new JsonArray([.. OpenRouterCatalog.FastestServices.Select(s => (JsonNode)s)])
-            };
-        }
+        routing.AddTo(root);
 
         if (includeThinkingToggle && payload.ReasoningEffort == ReasoningEffortLevel.Lowest &&
             CoreEnumExtensions.SupportsThinkingToggle(payload.ModelId))
@@ -667,7 +657,7 @@ public sealed class CustomOpenAIClient : IJarvisLLMClient
         return (body, status);
     }
 
-    private static HttpRequestMessage CreateRequest(Uri endpointUri, string apiKey, HttpContent body, bool acceptSse)
+    internal static HttpRequestMessage CreateRequest(Uri endpointUri, string apiKey, HttpContent body, bool acceptSse)
     {
         var req = new HttpRequestMessage(HttpMethod.Post, endpointUri)
         {
@@ -698,7 +688,7 @@ public sealed class CustomOpenAIClient : IJarvisLLMClient
     private static string CapabilityKey(Uri uri, string modelId) =>
         $"{uri.Host.Trim('[', ']').ToLowerInvariant()}|{modelId.ToLowerInvariant()}";
 
-    private static LLMTokenUsage? ParseUsage(JsonElement root, string modelId, bool isLocal, Uri? endpointUri)
+    internal static LLMTokenUsage? ParseUsage(JsonElement root, string modelId, bool isLocal, Uri? endpointUri)
     {
         if (!root.TryGetProperty("usage", out var u) || u.ValueKind != JsonValueKind.Object)
             return null;

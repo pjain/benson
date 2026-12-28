@@ -1,7 +1,9 @@
+using System.Diagnostics;
 using System.Globalization;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using Benson.Core.Models;
+using Benson.Core.State;
 using Drawing = System.Drawing;
 using Forms = System.Windows.Forms;
 using Wpf = System.Windows;
@@ -21,8 +23,13 @@ public readonly record struct ScreenDipInfo(
     RectD DipWorkArea,
     RectD PhysicalBounds,
     double DpiScale,
-    bool IsPrimary)
+    bool IsPrimary,
+    string Key = "")
 {
+    /// <summary>In pixels, for the top bar.</summary>
+    public TopBarScreen ForBar => new(
+        Key, PhysicalBounds, new RectD(DipWorkArea.X * DpiScale, DipWorkArea.Y * DpiScale, DipWorkArea.Width * DpiScale, DipWorkArea.Height * DpiScale), DpiScale);
+
     public PointD ToLocalDip(double globalPhysicalX, double globalPhysicalY) =>
         new((globalPhysicalX - PhysicalBounds.X) / DpiScale, (globalPhysicalY - PhysicalBounds.Y) / DpiScale);
 
@@ -146,6 +153,25 @@ internal static class WpfHelpers
         }
         return Freeze(new WpfMedia.SolidColorBrush(color));
     }
+
+    /// <summary>Opens a page about Benson. A form there already names the version, the system and the model.</summary>
+    public static void OpenInBrowser(AboutBenson.Link link, AppState state) => _ = OpenInBrowser(link.Address(AboutBenson.Computer(
+        typeof(WpfHelpers).Assembly.GetName().Version?.ToString(3) ?? Benson.Core.BensonInfo.Version, AboutBenson.WindowsName(Environment.OSVersion.Version), state.ProviderChoice, state.OpenRouterModelId)));
+
+    /// <summary>Opens a page in the default browser. False when that did not work.</summary>
+    public static Task<bool> OpenInBrowser(Uri url) => Task.Run(() =>
+    {
+        try
+        {
+            // No process comes back when a browser that is already open takes the page.
+            using var _ = Process.Start(new ProcessStartInfo(url.AbsoluteUri) { UseShellExecute = true });
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    });
 
     // MARK: - Win32 Window Styles & Capture Exclusion
 
@@ -321,6 +347,27 @@ internal static class WpfHelpers
         catch { }
     }
 
+    /// <summary>Moves it to a place in pixels and leaves its size alone.</summary>
+    public static void MoveWindow(Wpf.Window window, PointD corner)
+    {
+        try
+        {
+            var hwnd = new WpfInterop.WindowInteropHelper(window).Handle;
+            if (hwnd == IntPtr.Zero) return;
+            int x = (int)Math.Round(corner.X), y = (int)Math.Round(corner.Y);
+            if (Native.GetWindowRect(hwnd, out var now) && now.Left == x && now.Top == y) return;
+            _ = Native.SetWindowPos(hwnd, IntPtr.Zero, x, y, 0, 0, SwpNoSize | SwpNoZOrder | SwpNoActivate);
+        }
+        catch { }
+    }
+
+    /// <summary>Where the pointer is, in pixels.</summary>
+    public static PointD PointerPosition()
+    {
+        var at = Forms.Cursor.Position;
+        return new PointD(at.X, at.Y);
+    }
+
     // MARK: - DPI & Multi-Monitor Geometry
 
     public static double GetDpiScale(Wpf.Window window)
@@ -397,7 +444,7 @@ internal static class WpfHelpers
             var dipBounds = new RectD(b.X / scale, b.Y / scale, b.Width / scale, b.Height / scale);
             var dipWork = new RectD(w.X / scale, w.Y / scale, w.Width / scale, w.Height / scale);
             var physBounds = new RectD(b.X, b.Y, b.Width, b.Height);
-            result.Add(new ScreenDipInfo(dipBounds, dipWork, physBounds, scale, screen.Primary));
+            result.Add(new ScreenDipInfo(dipBounds, dipWork, physBounds, scale, screen.Primary, screen.DeviceName));
         }
         return result;
     }
@@ -432,62 +479,6 @@ internal static class WpfHelpers
         }
         catch { }
         return all[0];
-    }
-
-    // MARK: - HUD Colors
-
-    public static WpfMedia.Color ParseHudColor(string? nameOrHex, HUDDrawingKind kind)
-    {
-        if (!string.IsNullOrWhiteSpace(nameOrHex))
-        {
-            var normalized = nameOrHex.Trim().ToLowerInvariant();
-            switch (normalized)
-            {
-                case "red":
-                case "coral":
-                    return WpfMedia.Color.FromRgb(255, 107, 107); // #FF6B6B
-                case "blue":
-                case "cyan":
-                case "sky":
-                    return WpfMedia.Color.FromRgb(99, 179, 255);  // #63B3FF
-                case "green":
-                case "mint":
-                    return WpfMedia.Color.FromRgb(92, 224, 138);  // #5CE08A
-                case "yellow":
-                case "gold":
-                case "amber":
-                case "orange":
-                    return WpfMedia.Color.FromRgb(255, 179, 64);  // #FFB340
-                case "purple":
-                case "violet":
-                    return WpfMedia.Color.FromRgb(189, 143, 255); // #BD8FFF
-                case "pink":
-                case "magenta":
-                    return WpfMedia.Color.FromRgb(255, 117, 184); // #FF75B8
-                case "white":
-                    return WpfMedia.Colors.White;
-                default:
-                    var cleaned = normalized.TrimStart('#');
-                    if (cleaned.Length == 6 && uint.TryParse(cleaned, NumberStyles.HexNumber, CultureInfo.InvariantCulture, out var rgb))
-                    {
-                        return WpfMedia.Color.FromRgb(
-                            (byte)((rgb >> 16) & 0xFF),
-                            (byte)((rgb >> 8) & 0xFF),
-                            (byte)(rgb & 0xFF));
-                    }
-                    break;
-            }
-        }
-
-        return kind switch
-        {
-            HUDDrawingKind.Highlight => WpfMedia.Color.FromRgb(255, 179, 64), // Amber #FFB340
-            HUDDrawingKind.Arrow or HUDDrawingKind.Circle or HUDDrawingKind.Box or HUDDrawingKind.Ripple =>
-                WpfMedia.Color.FromRgb(99, 179, 255),                         // Sky blue #63B3FF
-            HUDDrawingKind.Line or HUDDrawingKind.Label =>
-                WpfMedia.Color.FromRgb(92, 224, 138),                         // Mint green #5CE08A
-            _ => WpfMedia.Color.FromRgb(99, 179, 255)
-        };
     }
 
     // MARK: - Image Decoding
@@ -645,7 +636,12 @@ internal static class WpfHelpers
             HorizontalContentAlignment = Wpf.HorizontalAlignment.Center,
             VerticalContentAlignment = Wpf.VerticalAlignment.Center
         };
-        if (!string.IsNullOrEmpty(toolTip)) btn.ToolTip = toolTip;
+        if (!string.IsNullOrEmpty(toolTip))
+        {
+            btn.ToolTip = toolTip;
+            // A drawing or a single sign tells a screen reader nothing.
+            if (content is not string { Length: > 1 }) System.Windows.Automation.AutomationProperties.SetName(btn, toolTip);
+        }
         if (onClick is not null) btn.Click += (_, _) => onClick();
         return btn;
     }

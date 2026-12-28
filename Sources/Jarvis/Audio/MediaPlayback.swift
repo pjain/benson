@@ -448,6 +448,13 @@ final class AudioOutputProbe: @unchecked Sendable {
         return processes.values.joined().contains { $0[kIOPMAssertionNameKey] as? String == "Playing audio" }
     }
 
+    /// Whether another app plays something, also into headphones.
+    static func isSomethingPlaying() -> Bool {
+        guard #available(macOS 14.2, *) else { return MediaPlaybackMonitor.shared.isPlaying }
+        let own = ProcessInfo.processInfo.processIdentifier
+        return runningOutputs().contains { !isIgnored(bundleID: $0.bundleID, pid: $0.pid, ownPID: own) }
+    }
+
     /// The app playing sound into the room (an empty name when unknown), or nil.
     private static func audibleApp() -> String? {
         let fallbackDevice = objectProperty(systemObject, kAudioHardwarePropertyDefaultOutputDevice)

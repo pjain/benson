@@ -16,6 +16,9 @@ internal sealed class PortalShortcutsMonitor : IInputMonitor
     private const string Iface = "org.freedesktop.portal.GlobalShortcuts";
     private DBusConnection? _bus;
     private string? _session;
+    private int _binds;
+    private readonly SemaphoreSlim _binding = new(1, 1);
+    private volatile bool _disposed;
     private IDisposable? _activated;
 
     public string Name => "Wayland (GlobalShortcuts portal)";
@@ -25,7 +28,25 @@ internal sealed class PortalShortcutsMonitor : IInputMonitor
     public event Action<MonitorKey, bool>? KeyChanged { add { } remove { } }
     public event Action<PointD>? HumanPointerMoved { add { } remove { } }
     public event Action<PointD>? HumanButtonPressed { add { } remove { } }
-    public event Action<HotkeyId>? HotkeyPressed;
+    public event Action<ShortcutUse>? HotkeyPressed;
+    public event Action<IReadOnlyList<ShortcutUse>>? Refused;
+
+    /// <summary>The name the desktop remembers each shortcut by, so it must not change.</summary>
+    public static string IdFor(ShortcutUse use) => use switch
+    {
+        ShortcutUse.OnOff => "on-off",
+        ShortcutUse.Mute => "mute",
+        ShortcutUse.Talk => "command-bar",
+        _ => "stop"
+    };
+
+    private static string DescriptionFor(ShortcutUse use) => use switch
+    {
+        ShortcutUse.OnOff => "Turn Benson on or off",
+        ShortcutUse.Mute => "Mute the microphone",
+        ShortcutUse.Talk => "Talk to Benson (twice to type)",
+        _ => "Stop Benson"
+    };
 
     public static async Task<bool> IsSupportedAsync()
     {
@@ -41,12 +62,7 @@ internal sealed class PortalShortcutsMonitor : IInputMonitor
     private async Task StartAsync()
     {
         _bus ??= await DBusConnection.ConnectSessionAsync().ConfigureAwait(false);
-        if (_bus is null || _session is not null) return;
-        var created = await PortalRequests.CallAsync(_bus, Iface, "CreateSession", "a{sv}", (ref MessageWriter _) => { },
-            [new PortalOption("session_handle_token", PortalRequests.NewToken("bensonkeys"))], TimeSpan.FromSeconds(15)).ConfigureAwait(false);
-        if (created is not { Ok: true } || !created.Results.TryGetValue("session_handle", out var h)) return;
-        if (h.Type == VariantValueType.Variant) h = h.GetVariantValue();
-        _session = h.Type == VariantValueType.ObjectPath ? h.GetObjectPathAsString() : h.GetString();
+        if (_bus is null || _activated is not null) return;
         var rule = new MatchRule { Type = MessageType.Signal, Interface = Iface, Member = "Activated" };
         _activated = await _bus.WatchSignalAsync(rule, static (Message m, object? _) =>
         {
@@ -56,43 +72,72 @@ internal sealed class PortalShortcutsMonitor : IInputMonitor
             return (session, id);
         }, e =>
         {
-            if (e.session != _session) return;
-            if (e.id == "command-bar") HotkeyPressed?.Invoke(HotkeyId.CommandBar);
-            else if (e.id == "stop") HotkeyPressed?.Invoke(HotkeyId.Abort);
+            if (e.session != Volatile.Read(ref _session)) return;
+            foreach (var use in Enum.GetValues<ShortcutUse>())
+                if (IdFor(use) == e.id) HotkeyPressed?.Invoke(use);
         }).ConfigureAwait(false);
     }
 
-    public IReadOnlyList<HotkeyId> SetHotkeys(IReadOnlyList<HotkeyBinding> bindings)
+    private static async Task<string?> NewSessionAsync(DBusConnection bus)
     {
-        if (_bus is null || _session is null) return bindings.Select(b => b.Id).ToList();
-        try
+        var created = await PortalRequests.CallAsync(bus, Iface, "CreateSession", "a{sv}", (ref MessageWriter _) => { },
+            [new PortalOption("session_handle_token", PortalRequests.NewToken("bensonkeys"))], TimeSpan.FromSeconds(15)).ConfigureAwait(false);
+        if (created is not { Ok: true } || !created.Results.TryGetValue("session_handle", out var h)) return null;
+        if (h.Type == VariantValueType.Variant) h = h.GetVariantValue();
+        return h.Type == VariantValueType.ObjectPath ? h.GetObjectPathAsString() : h.GetString();
+    }
+
+    /// <summary>The desktop asks the user first, so the answer comes later, as <see cref="Refused"/>.</summary>
+    public IReadOnlyList<ShortcutUse> SetHotkeys(IReadOnlyList<HotkeyBinding> bindings)
+    {
+        if (_bus is not { } bus) return bindings.Select(b => b.Use).ToList();
+        int latest = Interlocked.Increment(ref _binds);
+        _ = Task.Run(async () =>
         {
-            var bus = _bus;
-            string session = _session;
-            var ok = PortalRequests.CallAsync(bus, Iface, "BindShortcuts", "oa(sa{sv})sa{sv}",
-                (ref MessageWriter w) =>
+            await _binding.WaitAsync().ConfigureAwait(false);
+            try
+            {
+                if (latest != Volatile.Read(ref _binds) || _disposed) return;
+                IReadOnlyList<ShortcutUse> refused;
+                try { refused = await BindAsync(bus, bindings).ConfigureAwait(false); }
+                catch { refused = bindings.Select(b => b.Use).ToList(); }
+                if (latest == Volatile.Read(ref _binds)) Refused?.Invoke(refused);
+            }
+            finally { _binding.Release(); }
+        });
+        return [];
+    }
+
+    /// <summary>Shortcuts can be bound once in a session, so other keys need a new one.</summary>
+    private async Task<IReadOnlyList<ShortcutUse>> BindAsync(DBusConnection bus, IReadOnlyList<HotkeyBinding> bindings)
+    {
+        if (_session is { } old)
+        {
+            Volatile.Write(ref _session, null);
+            try { await bus.CallVoidAsync(PortalRequests.Destination, old, "org.freedesktop.portal.Session", "Close", null, null).ConfigureAwait(false); } catch { }
+        }
+        if (bindings.Count == 0) return [];
+        if (await NewSessionAsync(bus).ConfigureAwait(false) is not { } session) return bindings.Select(b => b.Use).ToList();
+        Volatile.Write(ref _session, session);
+        var answer = await PortalRequests.CallAsync(bus, Iface, "BindShortcuts", "oa(sa{sv})sa{sv}",
+            (ref MessageWriter w) =>
+            {
+                w.WriteObjectPath(session);
+                var arr = w.WriteArrayStart(DBusType.Struct);
+                foreach (var b in bindings)
                 {
-                    w.WriteObjectPath(session);
-                    var arr = w.WriteArrayStart(DBusType.Struct);
-                    foreach (var b in bindings)
-                    {
-                        w.WriteStructureStart();
-                        w.WriteString(b.Id == HotkeyId.CommandBar ? "command-bar" : "stop");
-                        PortalRequests.WriteOptions(ref w,
-                        [
-                            new PortalOption("description", b.Id == HotkeyId.CommandBar ? "Talk to Benson (twice to type)" : "Stop Benson"),
-                            new PortalOption("preferred_trigger", PortalTrigger(b))
-                        ]);
-                    }
-                    w.WriteArrayEnd(arr);
-                    w.WriteString(string.Empty);
-                }, [], TimeSpan.FromMinutes(2)).GetAwaiter().GetResult();
-            return ok is { Ok: true } ? Array.Empty<HotkeyId>() : bindings.Select(b => b.Id).ToList();
-        }
-        catch
-        {
-            return bindings.Select(b => b.Id).ToList();
-        }
+                    w.WriteStructureStart();
+                    w.WriteString(IdFor(b.Use));
+                    PortalRequests.WriteOptions(ref w,
+                    [
+                        new PortalOption("description", DescriptionFor(b.Use)),
+                        new PortalOption("preferred_trigger", PortalTrigger(b))
+                    ]);
+                }
+                w.WriteArrayEnd(arr);
+                w.WriteString(string.Empty);
+            }, [], TimeSpan.FromMinutes(2)).ConfigureAwait(false);
+        return answer is { Ok: true } ? [] : bindings.Select(b => b.Use).ToList();
     }
 
     /// <summary>Shortcut in the portal's trigger syntax (XDG shortcuts spec), for example CTRL+SHIFT+space.</summary>
@@ -103,12 +148,7 @@ internal sealed class PortalShortcutsMonitor : IInputMonitor
         if (b.Alt) parts.Add("ALT");
         if (b.Shift) parts.Add("SHIFT");
         if (b.Super) parts.Add("LOGO");
-        parts.Add(b.Keysym switch
-        {
-            KeySyms.Space => "space",
-            KeySyms.Escape => "Escape",
-            _ => ((char)b.Keysym).ToString()
-        });
+        parts.Add(KeySyms.XkbName(b.Keysym));
         return string.Join("+", parts);
     }
 
@@ -120,14 +160,15 @@ internal sealed class PortalShortcutsMonitor : IInputMonitor
 
     public void Dispose()
     {
+        _disposed = true;
         Stop();
         _bus?.Dispose();
     }
 }
 
 /// <summary>
-/// GNOME custom keyboard shortcuts that run "benson --talk" and "benson --stop". This is how the
-/// shortcuts work on GNOME releases without the GlobalShortcuts portal, and it works on X11 too.
+/// GNOME custom keyboard shortcuts that run "benson --talk", "--stop", "--on-off" and "--mute", with the keys the user chose.
+/// This is how the shortcuts work on GNOME releases without the GlobalShortcuts portal, and it works on X11 too.
 /// </summary>
 internal static class GnomeShortcuts
 {
@@ -135,11 +176,18 @@ internal static class GnomeShortcuts
     public const string ItemSchema = "org.gnome.settings-daemon.plugins.media-keys.custom-keybinding";
     public const string BasePath = "/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/";
 
-    public static readonly (string Id, string Name, string Flag, string Binding)[] Shortcuts =
+    public static readonly (string Id, string Name, string Flag, ShortcutUse Use)[] Shortcuts =
     [
-        ("benson-command-bar", "Benson: talk", "--talk", "<Control><Shift>space"),
-        ("benson-stop", "Benson: stop", "--stop", "<Control><Alt>Escape")
+        ("benson-command-bar", "Benson: talk", "--talk", ShortcutUse.Talk),
+        ("benson-stop", "Benson: stop", "--stop", ShortcutUse.Stop),
+        ("benson-on-off", "Benson: turn on or off", "--on-off", ShortcutUse.OnOff),
+        ("benson-mute", "Benson: mute the microphone", "--mute", ShortcutUse.Mute)
     ];
+
+    /// <summary>"&lt;Control&gt;&lt;Alt&gt;b". Empty for what the user wants no key for.</summary>
+    public static string Binding(IReadOnlyDictionary<ShortcutUse, KeyCombo> keys, ShortcutUse use) =>
+        !keys.TryGetValue(use, out var combo) || LinuxInputInjector.BindingFor(use, combo) is not { } b ? string.Empty
+            : string.Concat(b.Ctrl ? "<Control>" : "", b.Alt ? "<Alt>" : "", b.Shift ? "<Shift>" : "", b.Super ? "<Super>" : "", KeySyms.XkbName(b.Keysym));
 
     /// <summary>Parses a gsettings string array such as "['/a/', '/b/']" or "@as []".</summary>
     public static List<string> ParseList(string value)
@@ -171,7 +219,7 @@ internal static class GnomeShortcuts
         return list;
     }
 
-    public static async Task<(bool Ok, string Detail)> InstallAsync(string executable)
+    public static async Task<(bool Ok, string Detail)> InstallAsync(string executable, IReadOnlyDictionary<ShortcutUse, KeyCombo> keys)
     {
         string? gsettings = ProcessRunner.FindOnPath("gsettings");
         if (gsettings is null) return (false, "gsettings is not available on this desktop.");
@@ -185,8 +233,9 @@ internal static class GnomeShortcuts
             string schema = $"{ItemSchema}:{BasePath}{s.Id}/";
             await ProcessRunner.RunAsync(gsettings, ["set", schema, "name", s.Name], TimeSpan.FromSeconds(3)).ConfigureAwait(false);
             await ProcessRunner.RunAsync(gsettings, ["set", schema, "command", $"{Autostart.QuoteExec(executable)} {s.Flag}"], TimeSpan.FromSeconds(3)).ConfigureAwait(false);
-            await ProcessRunner.RunAsync(gsettings, ["set", schema, "binding", s.Binding], TimeSpan.FromSeconds(3)).ConfigureAwait(false);
+            await ProcessRunner.RunAsync(gsettings, ["set", schema, "binding", Binding(keys, s.Use)], TimeSpan.FromSeconds(3)).ConfigureAwait(false);
         }
-        return (true, "Added Ctrl + Shift + Space (talk, twice to type) and Ctrl + Alt + Esc (stop) to GNOME's keyboard shortcuts.");
+        var added = Shortcuts.Where(s => Binding(keys, s.Use).Length > 0).Select(s => $"{keys[s.Use].Name} ({KeyCombo.Label(s.Use)})");
+        return (true, $"In GNOME's keyboard shortcuts now: {string.Join(", ", added)}. Press this again after you choose other keys.");
     }
 }

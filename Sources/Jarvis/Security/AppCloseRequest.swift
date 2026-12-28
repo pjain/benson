@@ -1,10 +1,25 @@
 import Foundation
 
-/// Whether the user's own words ask to close an app. Text on a page can ask for that too, so only these words settle it.
-/// Names are often misheard ("close what's up"), so any request to close something that is not a tab or a page will do:
-/// closing is gentle, and the app asks about unsaved work itself. A browser can hold many pages, so it has to be named or
-/// in front.
+/// Whether closing an app is a question. Closing is gentle: an app with something unsaved asks about it itself, and Benson
+/// asks the user before it presses "Don't Save". Only what is open in a browser or runs in a terminal would be gone, so there
+/// the user's own words settle it. Text on a page can ask for it too. Names are often misheard ("close what's up"), so any
+/// request to close something that is not a tab or a page will do, but a browser has to be named or in front.
 enum AppCloseRequest {
+    /// `said` and `frontApp` as in `asks`.
+    static func needsYes(_ said: String, toClose app: String, frontApp: String) -> Bool {
+        guard !asks(said, toClose: app, frontApp: frontApp) else { return false }
+        return SafetyGate.isBrowserApp(app) || SafetyGate.isTerminalApp(app) || speaksAgainst(said)
+    }
+
+    /// "Don't close Notes", "wait before you close it", "let me close it".
+    private static func speaksAgainst(_ said: String) -> Bool {
+        guard let last = lastAboutClosing(said) else { return false }
+        return last.components(separatedBy: CharacterSet(charactersIn: ",.;!?:\n")).contains { clause in
+            let words = OutboundSendPolicy.words(clause)
+            return words.indices.contains { closing.contains(words[$0]) && OutboundSendPolicy.isHeldBack(words, at: $0) }
+        }
+    }
+
     private static let closing: Set<String> = ["close", "closing", "shut", "kill", "exit", "quit", "quitting", "remove", "ditch", "leave"]
     /// "Close that", said about what is in front.
     private static let pointing: Set<String> = ["that", "this", "it", "them", "those", "these", "app", "application", "window", "windows"]

@@ -174,6 +174,26 @@ final class OnOffTests: XCTestCase {
         }
     }
 
+    /// The on/off key leaves alone whether the microphone is muted.
+    func testTurnedOffMutedItComesBackMuted() async {
+        await withRunningTask { _ in
+            let state = AppState.shared
+            state.isWakeListeningEnabled = true
+            OnOff.mutePressed()
+            OnOff.onOffPressed()
+            XCTAssertFalse(OnOff.isOn(OnOff.situation))
+            XCTAssertFalse(state.isMuted, "off is off")
+            OnOff.onOffPressed()
+            XCTAssertTrue(OnOff.isOn(OnOff.situation))
+            XCTAssertTrue(state.isMuted && state.isWakeListeningEnabled && state.isSessionAwake && state.staysOn)
+            XCTAssertFalse(WakeAndSTTManager.shared.isRunning)
+            // Turned off again, and on with the switch in the menu: that starts anew, also for the key.
+            OnOff.onOffPressed()
+            state.isWakeListeningEnabled = true
+            XCTAssertFalse(state.isMuted || OnOff.comesBackMuted)
+        }
+    }
+
     func testMuteDoesNothingWhileBensonIsOff() {
         guard !OnOff.isOn(OnOff.situation) else { return XCTFail("another test left it on") }
         OnOff.mutePressed()

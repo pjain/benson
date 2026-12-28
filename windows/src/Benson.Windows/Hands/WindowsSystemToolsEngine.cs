@@ -136,7 +136,17 @@ public sealed class WindowsSystemToolsEngine : ISystemToolsEngine, IDisposable
         CancellationToken ct = default) =>
         Task.Run(() => OpenApp(nameOrPath, excludedAppNames ?? new HashSet<string>(StringComparer.OrdinalIgnoreCase), ct), ct);
 
-    private ToolExecResult OpenApp(string nameOrPath, IReadOnlySet<string> excluded, CancellationToken ct)
+    public AppPresence PresenceOf(string name)
+    {
+        var open = OpenWindows.Of(new AppToOpen(NamesOf(name, BrowserUrlHelpers.CanonicalAppName(name)), string.Empty), WindowsAccessibilityEngine.WindowsToSwitchTo(), WindowApp.NameOf);
+        return open.Count == 0 ? AppPresence.NotOpen : open.Any(static w => Win32.IsInFront(w.App.MainWindowHandle)) ? AppPresence.InFront : AppPresence.Open;
+    }
+
+    public Task<ToolExecResult> StartInBackgroundAsync(string name, IReadOnlySet<string> excludedAppNames, CancellationToken ct = default) =>
+        Task.Run(() => PresenceOf(name) == AppPresence.NotOpen ? OpenApp(name, excludedAppNames, ct, comesForward: false) : new ToolExecResult(true, $"{name} is open"), ct);
+
+    /// <param name="comesForward">Without the right to the place in front, Windows opens the window of a new program behind the others.</param>
+    private ToolExecResult OpenApp(string nameOrPath, IReadOnlySet<string> excluded, CancellationToken ct, bool comesForward = true)
     {
         string raw = (nameOrPath ?? string.Empty).Trim().Trim('"').Trim();
         if (raw.Length == 0 || raw.Contains('\0') || raw.Any(char.IsControl))
@@ -166,7 +176,7 @@ public sealed class WindowsSystemToolsEngine : ISystemToolsEngine, IDisposable
             }
             if (SwitchToOpen(new AppToOpen([raw, canonical], string.Empty), canonical, windows, excluded) is { } settings) return settings;
             ct.ThrowIfCancellationRequested();
-            Win32.EarnTheForeground();
+            if (comesForward) Win32.EarnTheForeground();
             try
             {
                 using var proc = Process.Start(new ProcessStartInfo("ms-settings:") { UseShellExecute = true });
@@ -207,7 +217,7 @@ public sealed class WindowsSystemToolsEngine : ISystemToolsEngine, IDisposable
         }
 
         ct.ThrowIfCancellationRequested();
-        Win32.EarnTheForeground(); // A program that is started now may then open its window in front.
+        if (comesForward) Win32.EarnTheForeground(); // A program that is started now may then open its window in front.
         string? resolved = ResolveApplicationTarget(raw, canonical);
         if (resolved is null)
         {
@@ -520,7 +530,18 @@ public sealed class WindowsSystemToolsEngine : ISystemToolsEngine, IDisposable
 
     public string? GetClipboardIfSafe(bool redactSecrets = true)
     {
-        string? text = Win32.RunOnSta<string?>(() =>
+        string? text = ClipboardText();
+        if (string.IsNullOrEmpty(text)) return null;
+        string cleaned = redactSecrets ? PrivacyRedactor.RedactText(text) : text;
+        cleaned = cleaned.Trim();
+        if (cleaned.Length == 0) return null;
+        return cleaned.Length <= 2000 ? cleaned : cleaned[..2000];
+    }
+
+    public string? ClipboardMark() => Win32.GetClipboardSequenceNumber() is not 0 and var number ? number.ToString(System.Globalization.CultureInfo.InvariantCulture) : null;
+
+    public string? ClipboardText() =>
+        Win32.RunOnSta<string?>(() =>
         {
             for (int i = 0; i < 3; i++)
             {
@@ -541,13 +562,6 @@ public sealed class WindowsSystemToolsEngine : ISystemToolsEngine, IDisposable
             }
             return null;
         }, null);
-
-        if (string.IsNullOrEmpty(text)) return null;
-        string cleaned = redactSecrets ? PrivacyRedactor.RedactText(text) : text;
-        cleaned = cleaned.Trim();
-        if (cleaned.Length == 0) return null;
-        return cleaned.Length <= 2000 ? cleaned : cleaned[..2000];
-    }
 
     public void SetClipboard(string? text)
     {
@@ -837,6 +851,61 @@ public sealed class WindowsSystemToolsEngine : ISystemToolsEngine, IDisposable
         }
     }
 
+    public Task<ToolExecResult> OpenSettingsAsync(SettingsPage page, CancellationToken ct = default)
+    {
+        string name = page switch
+        {
+            SettingsPage.Wifi => "network-wifi",
+            SettingsPage.Bluetooth => "bluetooth",
+            SettingsPage.Network => "network-status",
+            SettingsPage.Sound => "sound",
+            SettingsPage.Display => "display",
+            SettingsPage.Notifications => "notifications",
+            SettingsPage.Focus => "quiethours",
+            SettingsPage.Appearance => "personalization-colors",
+            SettingsPage.Battery => "powersleep",
+            SettingsPage.Keyboard => "typing",
+            SettingsPage.Touchpad => "devices-touchpad",
+            SettingsPage.Mouse => "mousetouchpad",
+            SettingsPage.SoftwareUpdate => "windowsupdate",
+            SettingsPage.Privacy => "privacy",
+            SettingsPage.Security => "windowsdefender",
+            SettingsPage.Accessibility => "easeofaccess-display",
+            SettingsPage.ScreenRecording => "privacy-graphicscaptureprogrammatic",
+            SettingsPage.Microphone => "privacy-microphone",
+            SettingsPage.Camera => "privacy-webcam",
+            SettingsPage.Wallpaper => "personalization-background",
+            SettingsPage.Desktop => "taskbar",
+            SettingsPage.Users => "otherusers",
+            _ => string.Empty
+        };
+        Win32.EarnTheForeground();
+        try
+        {
+            using var proc = Process.Start(new ProcessStartInfo("ms-settings:" + name) { UseShellExecute = true });
+            return Task.FromResult(new ToolExecResult(true, "Opened Settings"));
+        }
+        catch (Exception ex)
+        {
+            return Task.FromResult(new ToolExecResult(false, $"Could not open 'Settings': {ex.Message}"));
+        }
+    }
+
+    public Task<bool> ShowInFolderAsync(string path, CancellationToken ct = default)
+    {
+        if (path.Contains('"')) return Task.FromResult(false);
+        try
+        {
+            string explorer = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "explorer.exe");
+            using var shown = Process.Start(new ProcessStartInfo(explorer, $"/select,\"{path}\"") { UseShellExecute = false });
+            return Task.FromResult(shown is not null);
+        }
+        catch
+        {
+            return Task.FromResult(false);
+        }
+    }
+
     public void OpenUrlExternal(string url)
     {
         if (!TryNormalizeHttpUrl(url, out string normalized, out _)) return;
@@ -846,6 +915,22 @@ public sealed class WindowsSystemToolsEngine : ISystemToolsEngine, IDisposable
         }
         catch
         {
+        }
+    }
+
+    /// <summary>The sound is off or all the way down, or there is nothing to play it.</summary>
+    public static bool IsSoundOff()
+    {
+        try
+        {
+            using var enumerator = new MMDeviceEnumerator();
+            if (!enumerator.HasDefaultAudioEndpoint(DataFlow.Render, Role.Multimedia)) return true;
+            using var output = enumerator.GetDefaultAudioEndpoint(DataFlow.Render, Role.Multimedia);
+            return output.AudioEndpointVolume.Mute || output.AudioEndpointVolume.MasterVolumeLevelScalar < 0.01f;
+        }
+        catch
+        {
+            return false;
         }
     }
 
@@ -1502,6 +1587,9 @@ public sealed class WindowsSystemToolsEngine : ISystemToolsEngine, IDisposable
             return true;
         }
     }
+
+    public IReadOnlyList<string> InstalledAppNames() =>
+        [.. InstalledApps().Select(static a => a.Name.Trim()).Where(static n => !n.Contains("uninstall", StringComparison.OrdinalIgnoreCase))];
 
     /// <summary>The apps in the Start menu, by name and AppUserModelID.</summary>
     private List<(string Name, string Id)> InstalledApps(bool fresh = false)

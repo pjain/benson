@@ -36,6 +36,10 @@ public struct SafetyRisk: Sendable, Equatable {
     public var plain: PlainWords?
     /// The question is whether to open this site at all, so one yes is enough for it.
     public var site: String?
+    /// Easy to take back: a window or an app that closes or comes forward. With Voice ID on, a quick "yes" will do.
+    public var isMinor = false
+    /// The step met one of Benson's own windows. It is never done, but the task is not unsafe and goes on.
+    public var isOwnWindow = false
 
     public init(
         reason: String,
@@ -80,6 +84,8 @@ public struct SafetyRisk: Sendable, Equatable {
         moved.isSensitive = isSensitive
         moved.plain = plain
         moved.site = site
+        moved.isMinor = isMinor
+        moved.isOwnWindow = isOwnWindow
         return moved
     }
 }
@@ -132,6 +138,13 @@ public struct SafetyOutboundContext: Sendable, Equatable {
     public var clipboardIsFromBefore: Bool = false
     /// The user's command is about what they copied.
     public var speaksOfClipboard: Bool = false
+    /// The same command is planned already, or was until a moment ago (`LocalScheduler.isPlannedAlready`).
+    public var isPlannedAlready: Bool = false
+    /// What runs later is the user's command again, and under the rules for one that nobody vouches for. What the model writes
+    /// down for then is only a note to itself.
+    public var laterRunsOwnWords: Bool = false
+    /// The names of the mini apps this step would delete, when the user kept one of them.
+    public var miniAppsToDelete: [String] = []
 
     public init(
         recentTypedText: String = "",
@@ -200,6 +213,9 @@ public struct SafetyOutboundContext: Sendable, Equatable {
 public final class SafetyGate {
     /// The summary of a block for a window of macOS or of Benson itself.
     nonisolated static let protectedTarget = "Blocked protected UI target"
+    /// Told to the model for a step that met one of Benson's own windows.
+    nonisolated static let ownWindowDetail = "not done: that is one of Benson's own windows, and you never press or type in those. "
+        + "If it was meant for another app, bring that to the front first with `focus_window` or `open_app`. If they want Benson itself changed, only they can do that, in its settings"
 
     public static let shared = SafetyGate()
 
@@ -357,11 +373,8 @@ public final class SafetyGate {
             let program = ws.first ?? ""
             let isSafe = !matchesDangerousShellPattern(norm: norm, rawLow: part.lowercased())
             let isPlain = isSafe && !part.unicodeScalars.contains { Self.shellSigns.contains($0) }
-            // Only what comes through the pipe: a file named after it would be read. `grep` takes the words to look for.
-            if isPiped, let options = pickers[program] {
-                let rest = part.split(separator: " ").dropFirst().map { $0.trimmingCharacters(in: CharacterSet(charactersIn: "\"'")) }
-                return isPlain && rest.allSatisfy { !$0.hasPrefix("-") || $0.dropFirst().allSatisfy { $0.isNumber || options.contains($0) } }
-                    && rest.count { !$0.hasPrefix("-") && !(["grep", "head", "tail"].contains(program) && Int($0) != nil) } <= (program == "grep" ? 1 : 0)
+            if isPiped, pickers[program] != nil {
+                return isPlain && onlyPicks([program] + part.split(separator: " ").dropFirst().map { $0.trimmingCharacters(in: CharacterSet(charactersIn: "\"'")) })
             }
             if program == "find" {
                 // A star in quotes is for `find` itself; a bare one is filled in by the shell, with any name there is.
@@ -376,6 +389,15 @@ public final class SafetyGate {
                 && (program == "which" || isSafe)
                 && !part.unicodeScalars.contains { Self.shellSigns.contains($0) }
         }
+    }
+
+    /// Whether a program behind a pipe only picks from what comes through it: a file named after it would be read. `grep` takes
+    /// the words to look for.
+    nonisolated static func onlyPicks(_ words: [String]) -> Bool {
+        guard let program = words.first, let options = pickers[program] else { return false }
+        let rest = words.dropFirst()
+        return rest.allSatisfy { !$0.hasPrefix("-") || $0.dropFirst().allSatisfy { $0.isNumber || options.contains($0) } }
+            && rest.count { !$0.hasPrefix("-") && !(["grep", "head", "tail"].contains(program) && Int($0) != nil) } <= (program == "grep" ? 1 : 0)
     }
 
     /// `screencapture` into a new file in a folder of the user's own, and the `mkdir` a model likes to put before it: a
@@ -474,8 +496,9 @@ public final class SafetyGate {
         return ofName.contains { said.contains($0.lowercased()) }
     }
 
-    /// Cmd+Q: what it does is settled by whether the user asked to close the app in front.
+    /// Cmd+Q, or "Quit" in the app's menu: the same as closing the app in front.
     nonisolated static func quitsApp(_ step: ActionStep) -> Bool {
+        if step.op == "ax_menu" { return MenuPath.lastItem(of: step.target ?? step.label ?? "").lowercased().hasPrefix("quit ") }
         let keys = (step.keys ?? []).map { $0.lowercased() }
         return step.op == "hotkey" && keys.contains("q") && (keys.contains("cmd") || keys.contains("command"))
     }
@@ -511,11 +534,8 @@ public final class SafetyGate {
         "ftp", "ftps", "sftp", "ssh", "ws", "wss", "http", "https", "chrome", "edge", "brave", "view-source", "cmd"
     ]
 
-    private nonisolated static let builtInSystemSecurityOrSelfNames: Set<String> = [
-        "benson", "jarvis",
-        "com.kenveroworks.benson", "com.jarvis.desktop",
-        "keychain access", "securityagent"
-    ]
+    private nonisolated static let ownNames: Set<String> = ["benson", "jarvis", "com.kenveroworks.benson", "com.jarvis.desktop"]
+    private nonisolated static let builtInSystemSecurityOrSelfNames: Set<String> = ownNames.union(["keychain access", "securityagent"])
 
     /// The shared Privacy Shield list (`Resources/Shared/privacy-apps.json`), matched here against
     /// app paths and names as typed in `open_app` and friends.
@@ -551,8 +571,11 @@ public final class SafetyGate {
         } else if !["type_text", "ax_set_value", "replace_selection"].contains(action.op) {
             risk.plain = CommandFacts.words(for: action, runsNext: outbound.runsNext)
         }
+        risk.isMinor = minorSteps.contains(action.op) && risk.message == nil && risk.control == nil && !risk.isSensitive && outbound.runsNext.isEmpty
         return risk
     }
+
+    private nonisolated static let minorSteps: Set<String> = ["close_app", "close_tab", "open_app", "switch_tab", "focus_window", "arrange_window"]
 
     private nonisolated static func judge(
         _ action: ActionStep,
@@ -601,12 +624,14 @@ public final class SafetyGate {
         ]
         if uiOps.contains(action.op) {
             if isSystemSecurityOrSelf(appName: effectiveApp, bundleID: effectiveBundle) {
-                return SafetyRisk(
+                var risk = SafetyRisk(
                     reason: "Blocked interacting with Benson settings or macOS security dialog",
                     summary: Self.protectedTarget,
                     preview: effectiveBundle.isEmpty ? effectiveApp : effectiveBundle,
                     hardBlocked: true
                 )
+                risk.isOwnWindow = isSelf(appName: effectiveApp, bundleID: effectiveBundle)
+                return risk
             }
             if privacyShieldEnabled && isPrivacyProtected(appName: effectiveApp, bundleID: effectiveBundle, excludedAppNames: excludedAppNames) {
                 // A browser hidden for the site in its front tab says what kind of site it is.
@@ -626,7 +651,7 @@ public final class SafetyGate {
         switch action.op {
         case "shell":
             let cmd = (action.command ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            return evaluateShellLikeText(cmd, sourceLabel: "shell", webTainted: webTainted)
+            return evaluateShellLikeText(cmd, sourceLabel: "shell", webTainted: webTainted, said: outbound.userCommand)
 
         case "applescript":
             let raw = action.script ?? ""
@@ -689,7 +714,7 @@ public final class SafetyGate {
             )
             // Watching harms nothing, and each step of what follows is judged when it runs. But that command then counts as
             // the user's own, so after web content it has to come from them.
-            let followsUnasked = !thenCmd.isEmpty && webTainted && !LocalScheduler.commandAsksForLater(outbound.userCommand)
+            let followsUnasked = !thenCmd.isEmpty && webTainted && !outbound.laterRunsOwnWords && !LocalScheduler.commandAsksForLater(outbound.userCommand)
             if followsUnasked || riskyCondition {
                 let preview = !thenCmd.isEmpty ? thenCmd : condition
                 let reason = followsUnasked
@@ -726,7 +751,8 @@ public final class SafetyGate {
                     hardBlocked: true
                 )
             }
-            if !later.isEmpty, webTainted, !LocalScheduler.commandAsksForLater(outbound.userCommand) {
+            if !later.isEmpty, webTainted, !outbound.isPlannedAlready, !LocalScheduler.commandAsksForLater(outbound.userCommand),
+               !LocalScheduler.namesTheTime(outbound.userCommand, delaySeconds: action.delay_s, at: action.at) {
                 return SafetyRisk(
                     reason: "Scheduling was requested after web or message content",
                     summary: "Schedule: \(later.prefix(48))",
@@ -736,6 +762,16 @@ public final class SafetyGate {
                     ignoresGlobalToggle: true
                 )
             }
+
+        case "mini_app":
+            let names = outbound.miniAppsToDelete
+            guard !names.isEmpty else { return nil }
+            return SafetyRisk(
+                reason: "Irreversible delete",
+                summary: names.count == 1 ? "Delete the mini app \"\(names[0])\"" : "Delete \(names.count) mini apps",
+                preview: names.joined(separator: ", "),
+                ignoresGlobalToggle: webTainted
+            )
 
         case "open_app", "arrange_window":
             let rawTarget = action.target ?? ""
@@ -885,7 +921,7 @@ public final class SafetyGate {
                 )
             }
             if webTainted && hasCmd && keyList.contains("q"),
-               !AppCloseRequest.asks(outbound.userCommand, toClose: frontmostApp, frontApp: frontmostApp) {
+               AppCloseRequest.needsYes(outbound.userCommand, toClose: frontmostApp, frontApp: frontmostApp) {
                 return SafetyRisk(
                     reason: "Quitting application after web content requires confirmation",
                     summary: "Press Cmd+Q",
@@ -1191,6 +1227,17 @@ public final class SafetyGate {
                     )
                 }
             }
+            // Closing an app is no question, so this is: what was not saved is gone, and so is what still runs in a terminal.
+            if let button = candidates.first(where: DialogConsequencePolicy.losesWork), !DialogConsequencePolicy.commandLosesWork(outbound.userCommand, button: button) {
+                return SafetyRisk(
+                    reason: "What was not saved, or is still running, would be lost",
+                    summary: "Click \"\(button.prefix(40))\"",
+                    preview: button,
+                    canAlwaysAllow: false,
+                    ignoresGlobalToggle: webTainted,
+                    control: button
+                )
+            }
             // "OK" says nothing about what it does; the dialog around it does. The name the app gives the button
             // comes first: a step labelled "OK" that lands on "Cancel" agrees to nothing.
             if let button = candidates.first(where: DialogConsequencePolicy.isBareAssent),
@@ -1208,6 +1255,7 @@ public final class SafetyGate {
                 "delete", "erase", "empty", "quit", "reset", "clear", "remove", "uninstall",
                 "export", "send", "share", "print", "run", "script", "install", "log out", "sign out", "revert"
             ]
+            let onlyQuits = quitsApp(action) && !AppCloseRequest.needsYes(outbound.userCommand, toClose: effectiveApp, frontApp: effectiveApp)
             for rawCandidate in candidates {
                 let low = stripFormatCharacters(rawCandidate).lowercased()
                 let matchedUnambiguous = unambiguousDangerousUIPhrases.contains { containsWholePhrase($0, in: low) }
@@ -1227,7 +1275,7 @@ public final class SafetyGate {
                         control: MenuPath.lastItem(of: rawCandidate)
                     )
                 }
-                if webTainted && webTaintDestructiveMenuWords.contains(where: { containsWholePhrase($0, in: low) }) {
+                if webTainted && webTaintDestructiveMenuWords.contains(where: { !(onlyQuits && $0 == "quit") && containsWholePhrase($0, in: low) }) {
                     return SafetyRisk(
                         reason: "Destructive or outbound menu command requested in web-tainted session",
                         summary: "Menu \"\(rawCandidate.prefix(40))\"",
@@ -1357,7 +1405,7 @@ public final class SafetyGate {
             // Its windows are closed and nothing in them is lost. Benson itself is never closed, whatever the answer.
             if ["finder", "benson", "jarvis"].contains(plainAppName(app).lowercased()) { break }
             if webTainted || !outbound.userCommand.isEmpty,
-               !AppCloseRequest.asks(outbound.userCommand, toClose: app, frontApp: frontmostApp) {
+               AppCloseRequest.needsYes(outbound.userCommand, toClose: app, frontApp: frontmostApp) {
                 return SafetyRisk(
                     reason: webTainted ? "Closing an app was requested after web content" : "You did not ask to close this app",
                     summary: "Close \(app.prefix(40))",
@@ -1843,6 +1891,13 @@ public final class SafetyGate {
         return false
     }
 
+    /// Benson itself, and surely no window of macOS: with a bundle ID, only that counts.
+    private nonisolated static func isSelf(appName: String, bundleID: String) -> Bool {
+        let bundle = bundleID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if bundle.isEmpty { return ownNames.contains(normalizedAppBase(appName)) }
+        return bundle == Bundle.main.bundleIdentifier?.lowercased() || ownNames.contains { matchesPolicyToken(bundle, token: $0) }
+    }
+
     private nonisolated static func isPrivacyProtected(
         appName: String,
         bundleID: String,
@@ -2002,7 +2057,8 @@ public final class SafetyGate {
         guard webTainted || isDangerous else { return nil }
         let risk = SafetyRisk(
             reason: "Sends this to an assistant that can act on your Mac.",
-            summary: TerminalInputPolicy.foregroundProgram(windowTitle: outbound.windowTitle).sending(in: app),
+            summary: TerminalInputPolicy.foregroundProgram(windowTitle: outbound.windowTitle)
+                .sending(in: app, folder: TerminalInputPolicy.folder(windowTitle: outbound.windowTitle)),
             preview: prompt,
             canAlwaysAllow: false,
             fullPayload: "return|\(prompt)",
@@ -2050,7 +2106,8 @@ public final class SafetyGate {
         sourceLabel: String,
         webTainted: Bool,
         requireReadOnlyAllowlist: Bool = true,
-        sentencePunctuationIsSafe: Bool = false
+        sentencePunctuationIsSafe: Bool = false,
+        said: String = ""
     ) -> SafetyRisk? {
         let hasNewlineScalar = cmd.unicodeScalars.contains(where: { $0.value == 0x0A || $0.value == 0x0D })
         let trimmed = cmd.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -2078,7 +2135,7 @@ public final class SafetyGate {
             )
         }
         // A command that only looks something up harms nothing, whoever thought of it.
-        if requireReadOnlyAllowlist, onlyLooksUp(cmd) { return nil }
+        if requireReadOnlyAllowlist, onlyLooksUp(cmd) || OwnFilesCommand.opensADocument(cmd) || OwnFilesCommand.searches(cmd, forWhatWasSaid: said) { return nil }
         if webTainted {
             return SafetyRisk(
                 reason: "Command requested in web-tainted session (prompt-injection guard)",
@@ -2196,7 +2253,8 @@ public final class SafetyGate {
             isMessage: risk.message != nil,
             isSensitive: risk.isSensitive,
             plain: risk.plain,
-            question: risk.message == nil ? nil : ownQuestion
+            question: risk.message == nil ? nil : ownQuestion,
+            isMinor: risk.isMinor
         )
         if risk.message != nil { ownQuestion = nil }
         SoundCuePlayer.shared.play(.confirm)
@@ -2306,6 +2364,12 @@ public final class SafetyGate {
         allowedChoice = nil
         turnedDown = []
         ownQuestion = nil
+    }
+
+    /// The user's own yes or no, which the card shows. When a question ends in another way, its card just goes.
+    public func answer(approved: Bool) {
+        if !approved, confirmationContinuation != nil { AppState.shared.showNo() }
+        resolveConfirmation(approved: approved)
     }
 
     public func resolveConfirmation(approved: Bool, always: Bool = false) {

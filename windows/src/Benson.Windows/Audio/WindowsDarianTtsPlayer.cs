@@ -33,7 +33,8 @@ public sealed class WindowsDarianTtsPlayer : ITtsPlayer
 
     private readonly object _lock = new();
     private readonly Queue<string> _pendingSentences = new();
-    private readonly StreamingSentenceChunker _replyChunker = new();
+    private readonly StreamedReply _reply = new();
+    private readonly MicrophoneGate _microphone = new();
     private readonly ReplySpeaker _speaker;
     private readonly ParadeeVoice _paradee;
 
@@ -44,10 +45,7 @@ public sealed class WindowsDarianTtsPlayer : ITtsPlayer
     private bool _workerRunning;
     private bool _isSynthesizing;
     private bool _isPlaying;
-    private bool _isStreamingReply;
-    private int _spokenCharsThisReply;
     private bool _forceSystemVoiceForReply;
-    private bool _speechSessionActive;
     private bool _micCurrentlyGated;
     private DarianVoiceChoice _queueVoice = DarianVoiceChoice.Off;
     private Action<bool>? _activeSetMicMuted;
@@ -100,15 +98,10 @@ public sealed class WindowsDarianTtsPlayer : ITtsPlayer
             gen = ++_generation;
             _queueVoice = voice;
             _activeSetMicMuted = setMicMuted;
-            _isStreamingReply = false;
+            _reply.Forget();
             _forceSystemVoiceForReply = false;
-            _spokenCharsThisReply = 0;
             _pendingSentences.Clear();
-            foreach (var sentence in sentences)
-            {
-                _pendingSentences.Enqueue(sentence);
-                _spokenCharsThisReply += sentence.Length;
-            }
+            foreach (var sentence in sentences) _pendingSentences.Enqueue(sentence);
             token = EnsureSessionCtsLocked();
             _workerRunning = true;
             _isSynthesizing = true;
@@ -131,36 +124,31 @@ public sealed class WindowsDarianTtsPlayer : ITtsPlayer
         bool startFresh;
         lock (_lock)
         {
-            if (_disposed) return;
-            startFresh = !_isStreamingReply;
+            if (_disposed || _reply.WasSilenced(snapshot)) return;
+            startFresh = !_reply.IsBeingWritten;
         }
 
         if (startFresh)
         {
-            StopInternal(unmuteImmediately: false, skipEchoTail: false);
+            // Until the first sentence is complete nobody speaks, so the microphone opens meanwhile.
+            StopInternal(unmuteImmediately: true, skipEchoTail: false);
             lock (_lock)
             {
                 if (_disposed) return;
-                _generation++;
-                _isStreamingReply = true;
-                _replyChunker.Reset();
-                _spokenCharsThisReply = 0;
-                _forceSystemVoiceForReply = false;
-                _queueVoice = voice;
-                    _activeSetMicMuted = setMicMuted;
-                }
+                _reply.Begin();
+            }
         }
 
         IReadOnlyList<string> ready;
         lock (_lock)
         {
-            if (_disposed || !_isStreamingReply) return;
+            if (_disposed || !_reply.IsBeingWritten) return;
             _queueVoice = voice;
             if (setMicMuted is not null) _activeSetMicMuted = setMicMuted;
-            ready = _replyChunker.Feed(snapshot);
+            ready = _reply.Grow(snapshot);
         }
 
-        EnqueueRawSentences(ready);
+        EnqueueSentences(ready);
     }
 
     /// <summary>
@@ -174,45 +162,20 @@ public sealed class WindowsDarianTtsPlayer : ITtsPlayer
     {
         if (voice == DarianVoiceChoice.Off) return;
 
-        bool wasStreaming;
-        IReadOnlyList<string> remaining = [];
+        IReadOnlyList<string>? remaining;
         lock (_lock)
         {
             if (_disposed) return;
-            wasStreaming = _isStreamingReply;
-            if (wasStreaming)
+            remaining = _reply.Finish(finalText);
+            if (remaining is { Count: > 0 })
             {
-                _isStreamingReply = false;
                 _queueVoice = voice;
-                    if (setMicMuted is not null) _activeSetMicMuted = setMicMuted;
-                    remaining = _replyChunker.Finish(finalText);
+                if (setMicMuted is not null) _activeSetMicMuted = setMicMuted;
             }
         }
 
-        if (!wasStreaming)
-        {
-            Speak(finalText, voice, setMicMuted);
-            return;
-        }
-
-        if (remaining.Count > 0)
-        {
-            EnqueueRawSentences(remaining);
-            return;
-        }
-
-        // Stream ended with no additional sentences; if nothing is playing, release any active mic gate.
-        int gen;
-        bool shouldRelease;
-        lock (_lock)
-        {
-            gen = _generation;
-            shouldRelease = !_workerRunning && _pendingSentences.Count == 0 && _micCurrentlyGated;
-        }
-        if (shouldRelease)
-        {
-            ScheduleUnmute(gen, NormalUnmuteTailMs);
-        }
+        if (remaining is null) Speak(finalText, voice, setMicMuted);
+        else EnqueueSentences(remaining);
     }
 
     /// <summary>
@@ -220,20 +183,16 @@ public sealed class WindowsDarianTtsPlayer : ITtsPlayer
     /// </summary>
     public void EndStreamingReplySilently()
     {
-        lock (_lock)
-        {
-            _isStreamingReply = false;
-            _replyChunker.Reset();
-        }
+        lock (_lock) _reply.Forget();
     }
 
     public void Stop() => StopInternal(unmuteImmediately: true, skipEchoTail: false);
 
     public void Stop(bool skipEchoTail) => StopInternal(unmuteImmediately: true, skipEchoTail: skipEchoTail);
 
-    private void EnqueueRawSentences(IReadOnlyList<string> rawSentences)
+    private void EnqueueSentences(IReadOnlyList<string> sentences)
     {
-        if (rawSentences.Count == 0) return;
+        if (sentences.Count == 0) return;
 
         int gen;
         bool shouldStartWorker = false;
@@ -244,17 +203,7 @@ public sealed class WindowsDarianTtsPlayer : ITtsPlayer
         lock (_lock)
         {
             if (_disposed || _queueVoice == DarianVoiceChoice.Off) return;
-            int added = 0;
-            for (int i = 0; i < rawSentences.Count; i++)
-            {
-                if (_spokenCharsThisReply >= StreamingSentenceChunker.MaxSpokenCharsPerReply) break;
-                string cleaned = DarianTextSanitizer.SanitizeForSpeech(rawSentences[i]);
-                if (cleaned.Length == 0) continue;
-                _spokenCharsThisReply += cleaned.Length;
-                _pendingSentences.Enqueue(cleaned);
-                added++;
-            }
-            if (added == 0) return;
+            foreach (string sentence in sentences) _pendingSentences.Enqueue(sentence);
 
             // Cancel any pending post-sentence unmute timer so the mic stays gated continuously.
             cancelPendingUnmute = _unmuteCts;
@@ -302,29 +251,17 @@ public sealed class WindowsDarianTtsPlayer : ITtsPlayer
             if (_disposed || _generation != expectedGen) return;
             oldUnmute = _unmuteCts;
             _unmuteCts = null;
-            if (_speechSessionActive)
+            if (setMicMuted is not null)
             {
-                goto CancelUnmuteOnly;
+                _micCurrentlyGated = true;
+                _microphone.Want(closed: true);
             }
-            _speechSessionActive = true;
         }
 
         try { oldUnmute?.Cancel(); } catch { }
         try { oldUnmute?.Dispose(); } catch { }
-
-        try { setMicMuted?.Invoke(true); }
-        catch { }
-
-        lock (_lock)
-        {
-            if (_generation != expectedGen || _disposed) return;
-            _micCurrentlyGated = setMicMuted is not null;
-        }
-        return;
-
-    CancelUnmuteOnly:
-        try { oldUnmute?.Cancel(); } catch { }
-        try { oldUnmute?.Dispose(); } catch { }
+        // Also in the echo of the sentence before: what was recorded of that is forgotten, because Benson speaks again.
+        _microphone.Apply(setMicMuted);
     }
 
     private void StartQueueWorker(int gen, CancellationToken ct)
@@ -334,7 +271,7 @@ public sealed class WindowsDarianTtsPlayer : ITtsPlayer
 
     private async Task RunSentenceQueueAsync(int gen, CancellationToken ct)
     {
-        bool playedAnyAudio = false;
+        bool playedAnyAudio = false, isDone = false;
         try
         {
             while (!ct.IsCancellationRequested)
@@ -348,9 +285,11 @@ public sealed class WindowsDarianTtsPlayer : ITtsPlayer
                     if (_disposed || _generation != gen) return;
                     if (_pendingSentences.Count == 0)
                     {
+                        // A sentence that comes from here on has a worker of its own.
                         _workerRunning = false;
                         _isSynthesizing = false;
                         _isPlaying = false;
+                        isDone = true;
                         break;
                     }
                     sentence = _pendingSentences.Dequeue();
@@ -388,26 +327,20 @@ public sealed class WindowsDarianTtsPlayer : ITtsPlayer
         }
         finally
         {
-            bool shouldUnmute = false;
+            bool isCurrent;
             lock (_lock)
             {
-                if (_generation == gen)
+                isCurrent = _generation == gen;
+                if (isCurrent && !isDone)
                 {
+                    _pendingSentences.Clear();
                     _workerRunning = false;
                     _isSynthesizing = false;
                     _isPlaying = false;
-                    if (_pendingSentences.Count == 0 && _micCurrentlyGated)
-                    {
-                        shouldUnmute = true;
-                    }
                 }
             }
 
-            if (shouldUnmute)
-            {
-                int tailMs = playedAnyAudio ? NormalUnmuteTailMs : 0;
-                ScheduleUnmute(gen, tailMs);
-            }
+            if (isCurrent) ScheduleUnmute(gen, playedAnyAudio ? NormalUnmuteTailMs : 0);
         }
     }
 
@@ -504,6 +437,7 @@ public sealed class WindowsDarianTtsPlayer : ITtsPlayer
 
     public void GiveWay()
     {
+        lock (_lock) _reply.Silence();
         StopInternal(unmuteImmediately: false, skipEchoTail: true);
         int gen;
         lock (_lock) gen = _generation;
@@ -533,11 +467,9 @@ public sealed class WindowsDarianTtsPlayer : ITtsPlayer
             _workerRunning = false;
             _isSynthesizing = false;
             _isPlaying = false;
-            _isStreamingReply = false;
-            _spokenCharsThisReply = 0;
+            _reply.End();
             _forceSystemVoiceForReply = false;
             _pendingSentences.Clear();
-            _replyChunker.Reset();
 
             synthCts = _synthCts; _synthCts = null;
             unmuteCts = _unmuteCts; _unmuteCts = null;
@@ -567,9 +499,9 @@ public sealed class WindowsDarianTtsPlayer : ITtsPlayer
         {
             oldCts = _unmuteCts;
             _unmuteCts = null;
-            if (!_micCurrentlyGated)
+            // Whoever speaks opens it when that is over.
+            if (!_micCurrentlyGated || _workerRunning)
             {
-                _speechSessionActive = false;
                 oldCts?.Cancel();
                 oldCts?.Dispose();
                 return;
@@ -614,19 +546,13 @@ public sealed class WindowsDarianTtsPlayer : ITtsPlayer
 
         lock (_lock)
         {
-            if (!_micCurrentlyGated)
-            {
-                _speechSessionActive = false;
-                return;
-            }
-            if (!_disposed && _generation != expectedGen) return;
+            if (!_micCurrentlyGated || _workerRunning || (!_disposed && _generation != expectedGen)) return;
             _micCurrentlyGated = false;
-            _speechSessionActive = false;
+            _microphone.Want(closed: false);
             setMuted = _activeSetMicMuted;
-            _activeSetMicMuted = null;
         }
 
-        try { setMuted?.Invoke(false); } catch { }
+        _microphone.Apply(setMuted);
     }
 
     private async Task<byte[]?> SynthesizeWithDarianAsync(string binaryPath, string text, int gen, CancellationToken ct)

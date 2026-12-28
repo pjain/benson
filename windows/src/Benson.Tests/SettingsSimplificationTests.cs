@@ -157,7 +157,7 @@ public sealed class SettingsSimplificationTests
         Assert.That(state.WakeWord, Is.EqualTo("hey benson"));
         Assert.That(state.VoiceReplyChoice, Is.EqualTo(DarianVoiceChoice.Clear));
         Assert.That(state.AllowShellCommands, Is.False, "Terminal and script commands keeps its own saved value");
-        Assert.That(state.CommandBarHotkey, Is.EqualTo(CommandBarHotkey.AltSpace), "an unknown hotkey reads as the default");
+        Assert.That(state.TalkKeys, Is.EqualTo(KeyCombo.AltSpace), "an unknown shortcut reads as the usual one");
 
         // Automatic behaviour ignores what was saved.
         Assert.That(state.ReasoningEffort, Is.EqualTo(ReasoningEffortLevel.High));
@@ -229,6 +229,24 @@ public sealed class SettingsSimplificationTests
         var loaded = SettingsStore.Load(WriteSettings(json));
         Assert.That(loaded.ReasoningEffort, Is.EqualTo(ReasoningEffortLevel.Medium), "Balanced until someone chooses");
         Assert.That(loaded.RequireVoiceConfirmation, Is.True);
+    }
+
+    /// <summary>Off once for everyone who has them from before, and on again for whoever turns them on after that.</summary>
+    [TestCase("{}")]
+    [TestCase("{\"EnableChimes\": true}")]
+    [TestCase("{\"EnableChimes\": true, \"SettingsVersion\": 1}")]
+    [TestCase("{")]
+    [TestCase(null, Description = "nothing saved yet")]
+    public void ChimesAreOffUntilSomeoneTurnsThemOn(string? saved)
+    {
+        string path = saved is null ? Path.Combine(_dir, "chimes.json") : WriteSettings(saved);
+        Assert.That(new AppSettings().EnableChimes, Is.False);
+        Assert.That(SettingsStore.Load(path).EnableChimes, Is.False);
+        var state = StateFrom(path);
+        Assert.That(state.EnableChimes, Is.False);
+        state.EnableChimes = true;
+        Assert.That(SettingsStore.Load(path).EnableChimes, Is.True);
+        Assert.That(StateFrom(path).EnableChimes, Is.True, "turned on after that, they stay on");
     }
 
     [Test]

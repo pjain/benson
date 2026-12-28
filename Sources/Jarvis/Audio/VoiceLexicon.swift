@@ -64,11 +64,8 @@ public struct VoiceLexicon: Codable, Equatable, Sendable {
     public struct Endpoint: Codable, Equatable, Sendable {
         public var earlybird: EngineEndpoint
         public var apple: EngineEndpoint
-        /// Silence after a sentence that ends in a continuation word ("and", "of", "um").
-        public var trailingContinuationMs: Int
         /// Silence after a pure live-scroll utterance.
         public var pureScrollMs: Int
-        public var steeringTrailingMs: Int
         public var steeringShortMs: Int
         public var steeringMs: Int
         /// Pause length that starts turn-1 perception warmup.
@@ -103,8 +100,6 @@ public struct VoiceLexicon: Codable, Equatable, Sendable {
         public var sleepExact: [String]
         /// One-word open-mic noise that never becomes a command on its own.
         public var filler: [String]
-        /// Sentence-final words that mean the speaker is still mid-thought.
-        public var continuation: [String]
         /// One-word replies accepted while Benson's own question is on screen.
         public var shortAnswers: [String]
     }
@@ -135,7 +130,6 @@ public struct VoiceLexicon: Codable, Equatable, Sendable {
         public let denyWords: Set<String>
         public let yesWords: Set<String>
         public let fillerWords: Set<String>
-        public let continuationWords: Set<String>
         public let shortAnswerWords: Set<String>
         public let sleepExact: Set<String>
         public let fuzzyBlockedWords: Set<String>
@@ -174,7 +168,6 @@ public struct VoiceLexicon: Codable, Equatable, Sendable {
             self.denyWords = deny
             self.yesWords = yes
             self.fillerWords = Set(lexicon.english.filler)
-            self.continuationWords = Set(lexicon.english.continuation)
             self.shortAnswerWords = Set(lexicon.english.shortAnswers)
             self.sleepExact = Set(lexicon.english.sleepExact)
             self.fuzzyBlockedWords = Set(lexicon.wake.fuzzyBlockedWords)
@@ -362,12 +355,10 @@ public struct VoiceLexicon: Codable, Equatable, Sendable {
                 minSinceTextMs: 160,
                 speculativeDraftMs: 180
             ),
-            trailingContinuationMs: 2200,
             pureScrollMs: 240,
-            steeringTrailingMs: 1800,
             steeringShortMs: 620,
             steeringMs: 440,
-            perceptionWarmupMs: 130,
+            perceptionWarmupMs: 90,
             fallbackCompleteMs: 850,
             fallbackShortMs: 1100,
             fallbackTrailingMs: 2500,
@@ -400,26 +391,18 @@ public struct VoiceLexicon: Codable, Equatable, Sendable {
                 "stop listening", "pause listening", "quit listening", "turn off listening",
                 "don't listen", "do not listen", "no more listening",
                 "go to sleep", "go sleep", "sleep now", "sleep mode",
-                "go dormant", "go on standby", "go standby", "mute yourself"
+                "go dormant", "go on standby", "go standby"
             ],
             sleepExact: [
                 "stop listening", "pause listening", "quit listening", "turn off listening",
                 "don't listen", "do not listen", "no more listening",
                 "sleep", "go to sleep", "go sleep", "sleep mode",
                 "dormant", "go dormant", "standby", "go standby", "go on standby",
-                "mute yourself", "be quiet"
+                "be quiet"
             ],
             filler: [
                 "um", "umm", "uh", "uhh", "er", "erm", "hm", "hmm", "ah", "oh", "or", "and", "the", "a",
                 "ok", "okay", "yeah", "yep", "yes", "no", "nah", "hey", "hi", "yo", "so", "like", "well", "huh"
-            ],
-            continuation: [
-                "about", "and", "or", "to", "for", "with", "the", "a", "an",
-                "in", "on", "of", "which", "saying", "where", "from", "into", "like", "my",
-                "your", "our", "his", "her", "their", "then", "but", "so", "if", "at", "by",
-                "best", "top", "latest", "newest", "new", "first", "second", "last", "next", "most",
-                "some", "any", "good", "great", "cheapest", "fastest", "nearest",
-                "uh", "um", "umm", "er", "erm", "hmm"
             ],
             shortAnswers: [
                 "yes", "no", "yeah", "yep", "yup", "nope", "nah", "ok", "okay", "sure", "correct", "right",

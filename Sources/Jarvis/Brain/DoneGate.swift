@@ -46,7 +46,8 @@ struct DoneGate {
     /// - Parameters:
     ///   - seen: The screen the model had when it wrote its steps.
     ///   - now: The screen after them, once it came to rest.
-    ///   - arrivedOnly: The last step only went somewhere (opened an app or a page), so buttons there are to be expected.
+    ///   - arrivedOnly: The last step only went somewhere (opened an app or a page, or closed what was in front), so buttons and
+    ///     questions there are to be expected. A dialog still counts.
     mutating func stillOpen(seen: ScreenDigest, now: ScreenDigest, arrivedOnly: Bool) -> String? {
         guard !now.isEmpty else { return nil }
         let change = ScreenChange.between(seen, now), new = Set(change.newText)
@@ -68,10 +69,11 @@ struct DoneGate {
         func news(_ which: (ScreenDigest.Item) -> Bool) -> [ScreenDigest.Item] {
             arrivedOnly ? [] : change.appeared.filter { which($0) && !Self.trimmed($0.title).isEmpty && $0.title != "(unlabeled)" && !isTold($0) && !known.contains($0.name) }
         }
-        let choices = news { TargetResolver.holdsAChoice(role: $0.role, value: $0.value) && !Self.isButton($0) && $0.isEnabled }
+        // A tab leads to another page and answers nothing: "What's happening?" stands above the tabs of a feed.
+        let choices = news { TargetResolver.holdsAChoice(role: $0.role, value: $0.value) && !TargetResolver.isTab(role: $0.role) && !Self.isButton($0) && $0.isEnabled }
         let answers = choices + newButtons
         let waits = choices.isEmpty ? nil : news { Self.isButton($0) && !$0.isEnabled }.first?.title
-        if !answers.isEmpty, let asked = newWords.last(where: { !isTold($0) && Self.isQuestion($0.title) }) {
+        if !arrivedOnly, !answers.isEmpty, let asked = newWords.last(where: { !isTold($0) && Self.isQuestion($0.title) }) {
             let says = "\(Self.trimmed(asked.title)) [\(answers.prefix(4).map(\.title).joined(separator: ", "))]"
             if raised.insert("question|" + says).inserted {
                 if let waits { raised.insert("waits|" + waits) }

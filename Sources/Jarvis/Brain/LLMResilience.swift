@@ -306,6 +306,10 @@ public enum LLMErrorKind: String, Sendable, Equatable {
     /// OpenRouter has no provider for the model that fits the routing (no-retention providers only, or the
     /// account's own privacy settings).
     case noMatchingProvider
+    /// The three ways the ChatGPT plan says no (`ChatGPTPlanError`).
+    case signInNeeded
+    case planLimit
+    case planNotAllowed
     case rateLimited
     case overloaded
     case serverError
@@ -421,6 +425,13 @@ public enum LLMErrorClassifier {
                 }
             }
         }
+        if let plan = error as? ChatGPTPlanError {
+            switch plan {
+            case .signInNeeded: return .signInNeeded
+            case .limitReached: return .planLimit
+            case .notAllowed: return .planNotAllowed
+            }
+        }
         if error is DecodingError {
             return .invalidOutput
         }
@@ -457,7 +468,7 @@ public enum LLMErrorClassifier {
         case .missingKey:
             return LLMErrorPresentation(
                 kind: kind,
-                message: "No API key saved. Add one in Benson's settings.",
+                message: "No API key saved. Add one in \(AssistantName.current)'s settings.",
                 actionLabel: "Add Key",
                 action: .openSettings
             )
@@ -496,24 +507,43 @@ public enum LLMErrorClassifier {
                 actionLabel: "Open Settings",
                 action: .openSettings
             )
+        case .signInNeeded:
+            return LLMErrorPresentation(
+                kind: kind,
+                message: "Benson is no longer signed in to ChatGPT. Sign in again in Settings.",
+                actionLabel: "Sign In",
+                action: .openSettings
+            )
+        case .planLimit:
+            return LLMErrorPresentation(
+                kind: kind,
+                message: "You reached a ChatGPT usage limit: your plan's, or the one you set for Benson. See which in your ChatGPT settings."
+            )
+        case .planNotAllowed:
+            return LLMErrorPresentation(
+                kind: kind,
+                message: "This ChatGPT account does not let Benson use its plan. It needs ChatGPT Plus or Pro, and a workspace may turn it off. Pick another provider in Settings.",
+                actionLabel: "Open Settings",
+                action: .openSettings
+            )
         case .rateLimited:
             return LLMErrorPresentation(
                 kind: kind,
-                message: "\(name) is rate limiting your key. Benson already retried, so wait a few seconds and try again.",
+                message: "\(name) is rate limiting your key. \(AssistantName.current) already retried, so wait a few seconds and try again.",
                 actionLabel: retryLabel,
                 action: .retry
             )
         case .overloaded:
             return LLMErrorPresentation(
                 kind: kind,
-                message: "\(name) is overloaded right now. Benson already retried, so try again in a moment.",
+                message: "\(name) is overloaded right now. \(AssistantName.current) already retried, so try again in a moment.",
                 actionLabel: retryLabel,
                 action: .retry
             )
         case .serverError:
             return LLMErrorPresentation(
                 kind: kind,
-                message: "\(name) had a server error. Benson already retried, so try again in a moment.",
+                message: "\(name) had a server error. \(AssistantName.current) already retried, so try again in a moment.",
                 actionLabel: retryLabel,
                 action: .retry
             )
@@ -534,7 +564,7 @@ public enum LLMErrorClassifier {
         case .network:
             return LLMErrorPresentation(
                 kind: kind,
-                message: "Benson could not reach \(name). Check your connection and try again.",
+                message: "\(AssistantName.current) could not reach \(name). Check your connection and try again.",
                 actionLabel: retryLabel,
                 action: .retry
             )
@@ -578,7 +608,7 @@ public enum LLMErrorClassifier {
         case .invalidOutput:
             return LLMErrorPresentation(
                 kind: kind,
-                message: "The model sent a reply Benson could not read. Try again.",
+                message: "The model sent a reply \(AssistantName.current) could not read. Try again.",
                 actionLabel: retryLabel,
                 action: .retry
             )

@@ -49,3 +49,58 @@ enum SpokenAnswer {
         return said.dropFirst().allSatisfy { around.contains($0) || $0 == first }
     }
 }
+
+/// When what is said at a question is heard, and when it counts. A short pause is enough to hear it, so that a yes shows at
+/// once; it counts after a longer one, when nothing has followed it.
+struct AnswerPause {
+    enum Step { case wait, hear, wentOn, count, countYes }
+
+    static let hearMs = 100
+    static let countMs = 350
+    /// A click or a breath is shorter than any word.
+    static let shortestWordSeconds = 0.15
+
+    /// When the speech began that is not answered yet.
+    private(set) var began: CFAbsoluteTime?
+    private(set) var isQuiet = false
+    /// The last loud moment that is answered, or came before the question.
+    private var done: CFAbsoluteTime
+    private var wentOnAt: CFAbsoluteTime?
+    private var heard: (upTo: CFAbsoluteTime, live: String, isYes: Bool)?
+
+    init(after loudAt: CFAbsoluteTime) { done = loudAt }
+
+    /// `loudAt`: when something was last loud enough for speech. `live`: the live words so far.
+    mutating func next(now: CFAbsoluteTime, loudAt: CFAbsoluteTime, live: String) -> Step {
+        // A new session of the recognizer sets that clock back.
+        let loudAt = max(loudAt, heard?.upTo ?? done), silenceMs = Int(((now - loudAt) * 1000).rounded())
+        isQuiet = silenceMs > 1_000
+        guard loudAt > done else { return .wait }
+        began = began ?? now
+        if let last = heard {
+            if last.upTo != loudAt || last.live != live {
+                heard = nil
+                if last.upTo != loudAt { wentOnAt = now }
+            } else {
+                guard silenceMs >= Self.countMs else { return .wait }
+                skip(to: loudAt)
+                return last.isYes ? .countYes : .count
+            }
+        }
+        if silenceMs >= Self.hearMs {
+            heard = (loudAt, live, false)
+            wentOnAt = nil
+            return .hear
+        }
+        if let since = wentOnAt, loudAt - since > Self.shortestWordSeconds {
+            wentOnAt = nil
+            return .wentOn
+        }
+        return .wait
+    }
+
+    /// What was heard at the pause is a clear yes.
+    mutating func isYes() { heard?.isYes = true }
+
+    mutating func skip(to loudAt: CFAbsoluteTime) { self = AnswerPause(after: max(loudAt, done)) }
+}

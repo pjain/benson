@@ -26,7 +26,7 @@ enum LocalModelKind: String, CaseIterable, Identifiable, Sendable {
         case .parakeetV2: return "Accurate English speech recognition."
         case .parakeetUltra: return "Accurate speech recognition in 25 languages."
         case .silero: return "Silero VAD. Tells speech from keyboard clicks and noise."
-        case .voiceID: return "Recognizes your voice so Benson only acts on you."
+        case .voiceID: return "Recognizes your voice so \(AssistantName.current) only acts on you."
         case .echoCancellation: return "LocalVQE. Hears you over media from the speakers."
         }
     }

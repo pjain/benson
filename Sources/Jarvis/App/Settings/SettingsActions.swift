@@ -44,6 +44,7 @@ enum SettingsActions {
             hasOpenAIKey: appState.hasOpenAIKey,
             hasCustomKey: appState.hasCustomKey,
             hasOpenRouterKey: appState.hasOpenRouterKey,
+            hasChatGPTSignIn: appState.hasChatGPTSignIn,
             customBaseURL: appState.customBaseURL,
             customModelID: appState.customModelID,
             hasAccessibility: appState.permissions.accessibility,
@@ -59,6 +60,7 @@ enum SettingsActions {
             hasOpenAIKey: appState.hasOpenAIKey,
             hasCustomKey: appState.hasCustomKey,
             hasOpenRouterKey: appState.hasOpenRouterKey,
+            hasChatGPTSignIn: appState.hasChatGPTSignIn,
             customBaseURL: appState.customBaseURL,
             customModelID: appState.customModelID,
             hasAccessibility: true,
@@ -211,7 +213,7 @@ enum SettingsActions {
                 appState.micFailureNote = nil
                 WakeAndSTTManager.shared.startListening()
             case .notDetermined:
-                appState.micFailureNote = "Microphone access is needed before Benson can listen."
+                appState.micFailureNote = "Microphone access is needed before \(AssistantName.current) can listen."
                 Task { @MainActor in
                     let perms = await WakeAndSTTManager.shared.requestPermissions()
                     refreshPermissions(appState)

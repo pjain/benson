@@ -13,7 +13,7 @@ internal sealed class WritingModel : IDisposable
     /// <param name="IsCut">The answer ends after this, because it is longer than one may be.</param>
     internal readonly record struct Piece(int AfterMs, string? Text, bool IsCut = false);
 
-    private readonly HttpListener _listener = new();
+    private readonly HttpListener _listener;
     private readonly Func<int, Piece[]> _answer;
     private readonly ConcurrentDictionary<int, string> _asked = new();
     private readonly CancellationTokenSource _closed = new();
@@ -23,14 +23,31 @@ internal sealed class WritingModel : IDisposable
     public WritingModel(Func<int, Piece[]> answer)
     {
         _answer = answer;
-        var probe = new System.Net.Sockets.TcpListener(IPAddress.Loopback, 0);
-        probe.Start();
-        int port = ((IPEndPoint)probe.LocalEndpoint).Port;
-        probe.Stop();
-        BaseUrl = $"http://127.0.0.1:{port}/v1";
-        _listener.Prefixes.Add($"http://127.0.0.1:{port}/");
-        _listener.Start();
+        (_listener, BaseUrl) = Open();
         _ = Task.Run(ListenAsync);
+    }
+
+    /// <summary>
+    /// A server on a port of this computer that nobody uses. The test runs share the ports: another one can take the port
+    /// between finding it and opening it, and then the next one is tried.
+    /// </summary>
+    internal static (HttpListener Server, string BaseUrl) Open()
+    {
+        for (int attempt = 1; ; attempt++)
+        {
+            var probe = new System.Net.Sockets.TcpListener(IPAddress.Loopback, 0);
+            probe.Start();
+            int port = ((IPEndPoint)probe.LocalEndpoint).Port;
+            probe.Stop();
+            var server = new HttpListener();
+            server.Prefixes.Add($"http://127.0.0.1:{port}/");
+            try
+            {
+                server.Start();
+                return (server, $"http://127.0.0.1:{port}/v1");
+            }
+            catch (HttpListenerException) when (attempt < 20) { }
+        }
     }
 
     public string BaseUrl { get; }

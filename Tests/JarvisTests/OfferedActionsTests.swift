@@ -97,6 +97,19 @@ final class OfferedActionsTests: XCTestCase {
         guard case .nothing = SkillStepBuilder.build(ActionStep(op: "new_session")) else { return XCTFail("a step of a skill") }
     }
 
+    // MARK: Muting itself, asked for in any words
+
+    func testMutingItselfIsNotTheSoundOfTheMac() throws {
+        XCTAssertTrue(try operations(JarvisPrompts.executeBatchJSONSchema).contains("mute_self"))
+        XCTAssertNil(SafetyGate.evaluateRisk(for: ActionStep(op: "mute_self"), frontmostApp: "Finder", frontmostBundleID: "com.apple.finder"))
+        guard case .nothing = SkillStepBuilder.build(ActionStep(op: "mute_self")) else { return XCTFail("a step of a skill") }
+        // No list decides it: going to sleep would end the task, and Benson would still listen for its name.
+        for words in ["mute yourself", "benson, mute yourself", "mute your microphone for a bit"] {
+            XCTAssertFalse(WakeAndSTTManager.isDirectSleepCommand(words, wakeWord: "benson"), words)
+        }
+        XCTAssertTrue(WakeAndSTTManager.isDirectSleepCommand("benson, stop listening", wakeWord: "benson"))
+    }
+
     // MARK: The name of a step in its own text
 
     func testTheNameOfTheStepIsNotTyped() throws {

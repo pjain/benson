@@ -224,6 +224,50 @@ final class ConfirmCardTests: XCTestCase {
         XCTAssertLessThan(long, 390, "must fit under RestingTypeBarLayout.pillTallestPanelHeight")
     }
 
+    // MARK: The card shows that it is listening
+
+    @MainActor
+    func testWhatIsSaidShowsOnTheCardWithoutMovingIt() {
+        let state = AppState.shared, wasOn = state.isWakeListeningEnabled
+        defer {
+            LiveCaptionState.shared.clear()
+            VoiceMeterState.shared.update(0)
+            state.isMuted = false
+            state.isWakeListeningEnabled = wasOn
+        }
+        for isMessage in [false, true] {
+            let copy = ConfirmCopy(summary: isMessage ? "Send to Messages: Anna" : "Move notes.txt to the Trash", reason: "Deleting a file",
+                                   preview: "notes.txt", isMessage: isMessage)
+            LiveCaptionState.shared.clear()
+            VoiceMeterState.shared.update(0)
+            let quiet = ConfirmCard.height(copy: copy, canSay: true, canAlwaysAllow: false)
+            LiveCaptionState.shared.update(confirmed: "show me what is in it before you do", uncertain: "anything with it please")
+            VoiceMeterState.shared.update(0.8)
+            XCTAssertEqual(ConfirmCard.height(copy: copy, canSay: true, canAlwaysAllow: false), quiet, "the buttons stay where they are")
+        }
+        // A card that cannot hear does not say that it can.
+        state.isWakeListeningEnabled = true
+        XCTAssertTrue(state.hearsAnswers)
+        state.isMuted = true
+        XCTAssertFalse(state.hearsAnswers)
+    }
+
+    @MainActor
+    func testTheWaveMovesWithTheVoiceAndRestsWithoutIt() {
+        let meter = VoiceMeterState.shared
+        defer { meter.update(0) }
+        meter.update(0)
+        XCTAssertEqual(meter.recent, [0, 0, 0])
+        for level: Float in [0.1, 0.4, 0.2] { meter.update(level) }
+        XCTAssertEqual(meter.recent, [0.2, 0.4, 0.1], "the newest first, so that the wave runs outwards")
+        // Speech at a desk (0.1 to 0.3) is easy to see, a shout stays inside the line, and silence is a row of dots.
+        XCTAssertGreaterThan(VoiceWave.barHeight(1, level: 0.12), 7)
+        XCTAssertLessThanOrEqual(VoiceWave.barHeight(1, level: 1), VoiceWave.height)
+        XCTAssertEqual(VoiceWave.barHeight(1, level: 0), 3)
+        meter.update(0)
+        XCTAssertEqual(meter.recent, [0, 0, 0])
+    }
+
     /// Opening an app harms nothing, whoever asked for it. What is typed there is judged by itself.
     func testATerminalOpensWithoutAQuestion() {
         func asks(_ command: String, _ app: String = "Terminal", op: String = "open_app") -> Bool {

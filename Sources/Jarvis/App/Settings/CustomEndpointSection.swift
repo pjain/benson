@@ -25,11 +25,11 @@ struct CustomEndpointSection: View {
 
     private var customEndpointWarning: String? {
         if isGeminiCustomEndpoint {
-            return "Experimental. Auto uses 0-1000 coordinates for Gemini. Benson is tuned best for Claude Haiku 5.5."
+            return "Experimental. Auto uses 0-1000 coordinates for Gemini. Recommended: OpenRouter with DeepSeek V4.1 Flash."
         }
         let lowModel = appState.customModelID.lowercased()
         if !lowModel.contains("haiku-5-5") && !lowModel.contains("haiku-5.5") {
-            return "Experimental. Benson is tuned for Claude Haiku 5.5 (or use the OpenRouter provider)."
+            return "Experimental. Recommended: OpenRouter with DeepSeek V4.1 Flash."
         }
         return nil
     }
@@ -83,7 +83,7 @@ struct CustomEndpointSection: View {
                         .accessibilityLabel("Base URL")
                 }
 
-                SettingsRow(title: "Model ID", detail: "Pick a vision model, because Benson sends screenshots.") {
+                SettingsRow(title: "Model ID", detail: "Pick a vision model, because \(AssistantName.current) sends screenshots.") {
                     TextField("Model ID", text: $appState.customModelID, prompt: Text("qwen3.5:9b"))
                         .textFieldStyle(.roundedBorder)
                         .labelsHidden()
@@ -131,7 +131,7 @@ struct CustomEndpointSection: View {
                                         appState.customModelID = model
                                         endpointStatusNote = "Selected model: \(model)"
                                     }
-                                    .help("Benson sends screenshots, so pick a vision model (for example Qwen-VL, GLM-4V or Pixtral).")
+                                    .help("\(AssistantName.current) sends screenshots, so pick a vision model (for example Qwen-VL, GLM-4V or Pixtral).")
                                     .buttonStyle(.bordered)
                                     .controlSize(.small)
                                     .tint(model == appState.customModelID ? Color.accentColor : nil)

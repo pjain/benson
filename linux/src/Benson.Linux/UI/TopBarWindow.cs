@@ -1,38 +1,36 @@
 using System.ComponentModel;
 using Avalonia;
+using Avalonia.Animation;
 using Avalonia.Controls;
 using Avalonia.Input;
+using Avalonia.Interactivity;
 using Avalonia.Layout;
 using Avalonia.Media;
+using Avalonia.Media.Transformation;
 using Avalonia.Threading;
 using Benson.Core.Brain;
 using Benson.Core.Models;
+using Benson.Core.Networking;
 using Benson.Core.Security;
 using Benson.Core.State;
+using Benson.Core.Updates;
 
 namespace Benson.Linux.UI;
 
 /// <summary>
-/// The one floating bar at the top of the screen, as on Mac and Windows: resting "Ask Benson" bar with
+/// The one floating bar at the top of the screen, as on Mac and Windows: resting "Ask Benson…" bar with
 /// Benson's mark, inline typing and steering, the working status with Stop, Resume and Dismiss, the
 /// Undo chip, guide steps, and the SafetyGate confirmation card. It names the action, never your words.
 /// </summary>
 internal sealed class TopBarWindow : Window
 {
-    private const double ReadyWidth = 276;
+    private const double ReadyWidth = StatusPillPolicy.BarWidth;
     private const double TypingWidth = 456;
     private const double MarkSize = 30;
+    private const double BarHeight = 36;
+    /// <summary>Room in the window around the bar.</summary>
+    private const double AboveBar = 4, BelowBar = 10, SideRoom = 10;
     private const int MaxHistory = 30;
-
-    private static readonly string[] Placeholders =
-    [
-        "Try: \"Open my calendar and show me tomorrow\"",
-        "Try: \"Summarize what is on my screen\"",
-        "Try: \"Tile this window to the left half\"",
-        "Try: \"Remind me in 10 minutes to check the build\"",
-        "Try: \"Find the download button and circle it\"",
-        "Try: \"Read this page and list the key points\""
-    ];
 
     private readonly AppState _state;
     private readonly GuideModeController _guide;
@@ -46,14 +44,25 @@ internal sealed class TopBarWindow : Window
     private readonly Action _onVoiceTap;
     private readonly Action _onEndOpenSession;
     private readonly Action _onTypingShown;
+    private readonly Action _onStopWatching;
 
     private readonly StackPanel _root;
+    private readonly TopBarPlacer _placer;
+    private readonly bool _isPointerKnown;
+    /// <summary>With more than one display, an idle bar goes along when the user turns to a window on another one.</summary>
+    private readonly DispatcherTimer _followTimer;
+    private nuint _frontWindow;
+    private bool _opensAbove;
     private readonly Border _readyBar;
     private readonly Border _micButton;
     private readonly BensonMarkView _readyMark = new(MarkSize);
+    private readonly Control _mutedGlyph = MutedGlyph();
     private readonly TextBlock _readyPrompt;
+    private readonly HeardLine _readyLine, _statusLine;
     private readonly Border _hotkeyChip;
     private readonly TextBlock _hotkeyText;
+    /// <summary>The x beside what Benson keeps an eye on.</summary>
+    private readonly Button _stopWatching;
 
     private readonly Border _typingBar;
     private readonly TextBox _input;
@@ -61,6 +70,11 @@ internal sealed class TopBarWindow : Window
 
     private readonly Border _workingBar;
     private readonly BensonMarkView _workingMark = new(MarkSize);
+    /// <summary>In place of the mark while it works muted: the task goes on, but nothing is heard. A click unmutes.</summary>
+    private readonly Border _workingMuted = new()
+    {
+        Background = Brushes.Transparent, Width = MarkSize, Height = MarkSize, Child = MutedGlyph(), Cursor = new Cursor(StandardCursorType.Hand), IsVisible = false
+    };
     private readonly TextBlock _statusText;
     private readonly Button _resume;
     private readonly Button _stop;
@@ -68,21 +82,39 @@ internal sealed class TopBarWindow : Window
 
     private readonly Border _undoChip;
     private readonly TextBlock _undoText;
+    private readonly StackPanel _undoRow;
+    private readonly TickView _undoTick = new(cornerRadius: 12, isSmall: true) { Width = 44, Height = 24 };
+    private readonly ScaleTransform _undoLineSize = new(1, 1);
+    private readonly Border _undoLine;
+    private readonly DispatcherTimer _undoLineTimer;
 
     private readonly Border _guideBar;
     private readonly TextBlock _guideText;
 
     private readonly Border _confirmCard;
+    /// <summary>Below the card: what Benson answers to a question about it.</summary>
+    private readonly Border _cardReply;
+    private readonly TextBlock _cardReplyText;
+    private readonly StackPanel _confirmArea;
+    private readonly UpdateCardView _updateCard;
     private readonly TextBlock _confirmTitle;
     private readonly TextBlock _confirmMessage;
     private readonly Border _confirmDetailBox;
-    /// <summary>"Show the command": most people cannot read it, so it is one click away.</summary>
-    private readonly Button _confirmShowDetail;
-    private bool _showsDetail;
     private readonly TextBlock _confirmDetail;
     private readonly TextBlock _confirmHint;
     private readonly Button _confirmDeny;
     private readonly Button _confirmAllow;
+    private readonly TickView _confirmTick = new(cornerRadius: 19);
+    private readonly TickView _confirmCross = new(cornerRadius: 19, isCross: true);
+    private readonly Grid _confirmButtons;
+    // An ordinary message has the look and the width of the bar: where it goes on the left, two small buttons on the right.
+    private readonly Grid _lightRow;
+    private readonly TextBlock _lightPlace;
+    private readonly Button _lightDeny;
+    private readonly Button _lightAllow;
+    private readonly TickView _lightTick = new(cornerRadius: 13, isSmall: true);
+    private readonly TickView _lightCross = new(cornerRadius: 13, isSmall: true, isCross: true);
+    private QuestionAnswer _shownAnswer;
     /// <summary>The question about a message that the text bar was opened for.</summary>
     private PendingConfirmation? _answering;
 
@@ -101,6 +133,9 @@ internal sealed class TopBarWindow : Window
     private bool _ready;
 
     public bool IsTypingMode => _typing;
+    /// <summary>Behind the card about an update. Set by the app.</summary>
+    public UpdateNews? News { get; set; }
+    public bool IsPointerOnUpdateCard => IsVisible && _updateCard.IsPointerOver;
 
     public TopBarWindow(
         AppState state,
@@ -114,7 +149,9 @@ internal sealed class TopBarWindow : Window
         Action<string> onSteer,
         Action onVoiceTap,
         Action onEndOpenSession,
-        Action onTypingShown)
+        Action onTypingShown,
+        Action onStopWatching,
+        bool isPointerKnown = true)
     {
         _state = state;
         _guide = guide;
@@ -128,6 +165,9 @@ internal sealed class TopBarWindow : Window
         _onVoiceTap = onVoiceTap;
         _onEndOpenSession = onEndOpenSession;
         _onTypingShown = onTypingShown;
+        _onStopWatching = onStopWatching;
+        _placer = new TopBarPlacer(state);
+        _isPointerKnown = isPointerKnown;
 
         Title = "Benson";
         SystemDecorations = SystemDecorations.None;
@@ -145,19 +185,17 @@ internal sealed class TopBarWindow : Window
         {
             Background = Brushes.Transparent,
             VerticalAlignment = VerticalAlignment.Center,
-            Child = _readyMark,
+            Child = new Panel { Children = { _readyMark, _mutedGlyph } },
             Cursor = new Cursor(StandardCursorType.Hand)
         };
         _micButton.PointerEntered += (_, _) => UpdateReadyMarkStrength();
         _micButton.PointerExited += (_, _) => UpdateReadyMarkStrength();
-        ToolTip.SetTip(_micButton, "Click to speak to Benson");
-        _micButton.PointerPressed += (_, e) =>
+        OnClick(_micButton, () =>
         {
-            e.Handled = true;
-            if (_state.IsSessionAwake && !_hasRunningTask()) _onEndOpenSession();
+            if (_state.IsSessionAwake && !_state.IsMuted && !_hasRunningTask()) _onEndOpenSession();
             else _onVoiceTap();
-        };
-        _readyPrompt = UiKit.Text("Ask Benson...", 12.5, UiKit.Muted);
+        });
+        _readyPrompt = UiKit.Text(string.Empty, 12.5, UiKit.Muted);
         _readyPrompt.Margin = new Thickness(9, 0, 0, 0);
         _hotkeyText = UiKit.Text(string.Empty, 10.5, UiKit.Muted);
         _hotkeyChip = new Border
@@ -168,20 +206,20 @@ internal sealed class TopBarWindow : Window
             Child = _hotkeyText,
             VerticalAlignment = VerticalAlignment.Center
         };
-        var readyGrid = new Grid { ColumnDefinitions = new ColumnDefinitions("Auto,*,Auto") };
+        _stopWatching = StopWatchingButton();
+        var readyGrid = new Grid { ColumnDefinitions = new ColumnDefinitions("Auto,*,Auto,Auto") };
         readyGrid.Children.Add(_micButton);
-        Grid.SetColumn(_readyPrompt, 1);
-        readyGrid.Children.Add(_readyPrompt);
+        _readyLine = new HeardLine(_readyPrompt, _state.LiveCaption);
+        Grid.SetColumn(_readyLine, 1);
+        readyGrid.Children.Add(_readyLine);
         Grid.SetColumn(_hotkeyChip, 2);
         readyGrid.Children.Add(_hotkeyChip);
+        Grid.SetColumn(_stopWatching, 3);
+        readyGrid.Children.Add(_stopWatching);
         _readyBar = Capsule(readyGrid, ReadyWidth, 36);
         FitMark(_readyBar);
         _readyBar.Cursor = new Cursor(StandardCursorType.Ibeam);
-        _readyBar.PointerPressed += (_, e) =>
-        {
-            if (e.Handled) return;
-            EnterTypingMode();
-        };
+        OnClick(_readyBar, EnterTypingMode);
 
         // Typing bar
         _input = new TextBox
@@ -192,7 +230,7 @@ internal sealed class TopBarWindow : Window
             CaretBrush = UiKit.White,
             FontSize = 14,
             VerticalContentAlignment = VerticalAlignment.Center,
-            Watermark = Placeholders[0],
+            Watermark = ThingsToTry.Placeholder(0, AssistantName.Current),
             AcceptsReturn = false,
             MaxLength = 4000
         };
@@ -213,18 +251,23 @@ internal sealed class TopBarWindow : Window
         // Working bar
         _statusText = UiKit.Text("Working", 13, UiKit.White, FontWeight.Medium);
         _statusText.Margin = new Thickness(9, 0, 6, 0);
-        _statusText.PointerPressed += (_, _) =>
+        OnClick(_statusText, () =>
         {
             if (_state.PendingConfirmation is { IsMessage: true } ||
                 (_hasRunningTask() && _state.Phase is JarvisPhase.Thinking or JarvisPhase.Acting)) EnterTypingMode();
-        };
+        });
         _resume = UiKit.Button("Resume", () => _onResume(), primary: true);
-        _stop = UiKit.Button("Stop", () => _onStop(), destructive: true, tip: "Stop Benson now");
+        _stop = UiKit.Button("Stop", () => _onStop(), destructive: true);
         _dismiss = UiKit.Button("Dismiss", () => _state.DismissErrorPill());
         var workingGrid = new Grid { ColumnDefinitions = new ColumnDefinitions("Auto,*,Auto,Auto,Auto") };
         workingGrid.Children.Add(_workingMark);
-        Grid.SetColumn(_statusText, 1);
-        workingGrid.Children.Add(_statusText);
+        workingGrid.Children.Add(_workingMuted);
+        ToolTip.SetTip(_workingMuted, StatusPillPolicy.MicrophoneHint(isOpenMic: false, isMuted: true, isListeningEnabled: true, isPausedForLock: false));
+        Avalonia.Automation.AutomationProperties.SetName(_workingMuted, "Microphone muted");
+        OnClick(_workingMuted, () => _onVoiceTap());
+        _statusLine = new HeardLine(_statusText, _state.LiveCaption);
+        Grid.SetColumn(_statusLine, 1);
+        workingGrid.Children.Add(_statusLine);
         Grid.SetColumn(_resume, 2);
         _resume.Margin = new Thickness(4, 0, 0, 0);
         workingGrid.Children.Add(_resume);
@@ -239,14 +282,34 @@ internal sealed class TopBarWindow : Window
 
         // Undo chip
         _undoText = UiKit.Text("Undo", 12.5);
-        _undoChip = Capsule(new StackPanel
+        _undoText.MaxWidth = 200;
+        _undoRow = new StackPanel
         {
             Orientation = Orientation.Horizontal,
+            VerticalAlignment = VerticalAlignment.Center,
+            Margin = new Thickness(6, 4, 8, 4),
             Spacing = 8,
             Children = { UiKit.Text("Undo", 12.5, UiKit.Accent, FontWeight.SemiBold), _undoText }
-        }, ReadyWidth, 34);
+        };
+        // On the straight part of the bar's lower edge, between its round ends.
+        _undoLine = new Border
+        {
+            Height = 1.5,
+            Margin = new Thickness(17, 0),
+            Background = UiKit.Hex("#8CFFFFFF"),
+            VerticalAlignment = VerticalAlignment.Bottom,
+            RenderTransform = _undoLineSize,
+            RenderTransformOrigin = RelativePoint.TopLeft,
+            IsHitTestVisible = false
+        };
+        _undoLineTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1.0 / 30) };
+        _undoLineTimer.Tick += (_, _) => UpdateUndoLine();
+        _undoChip = Capsule(new Grid { Children = { _undoRow, _undoTick, _undoLine } }, ReadyWidth, 34);
+        _undoChip.Padding = new Thickness(0);
         _undoChip.Cursor = new Cursor(StandardCursorType.Hand);
-        _undoChip.PointerPressed += (_, _) => _onUndo();
+        OnClick(_undoChip, _onUndo);
+        _undoChip.PointerEntered += (_, _) => _state.SetUndoHoverPaused(true);
+        _undoChip.PointerExited += (_, _) => _state.SetUndoHoverPaused(false);
 
         // Guide bar
         _guideText = UiKit.Text("Step 1", 12.5);
@@ -270,26 +333,30 @@ internal sealed class TopBarWindow : Window
             Margin = new Thickness(0, 14, 0, 0),
             Child = new ScrollViewer { MaxHeight = 104, Content = _confirmDetail }
         };
-        _confirmShowDetail = UiKit.Button(string.Empty, () =>
-        {
-            _showsDetail = !_showsDetail;
-            if (_lastConfirmation is { } asked) FillConfirmCard(asked);
-        });
-        _confirmShowDetail.Background = Brushes.Transparent;
-        _confirmShowDetail.BorderThickness = new Thickness(0);
-        _confirmShowDetail.Foreground = UiKit.Hex("#8CFFFFFF");
-        _confirmShowDetail.FontSize = 12;
-        _confirmShowDetail.Padding = new Thickness(0, 4);
-        _confirmShowDetail.Margin = new Thickness(0, 8, 0, 0);
-        _confirmShowDetail.HorizontalAlignment = HorizontalAlignment.Left;
-        var confirmButtons = ConfirmButtons(
+        _confirmButtons = ConfirmButtons(
             _confirmDeny = ConfirmButton("Deny", "#24FFFFFF", () => _onResolveConfirmation(false)),
-            _confirmAllow = ConfirmButton("Allow", "#FF0A6EED", () =>
-            {
-                // A click right as the card appears is ignored, so a stray click never approves a risky action.
-                if ((DateTime.UtcNow - _confirmShownAt).TotalMilliseconds >= 300) _onResolveConfirmation(true);
-            }));
-        _confirmHint = UiKit.Text(string.Empty, 12, UiKit.Hex("#8CFFFFFF"));
+            _confirmAllow = ConfirmButton("Allow", "#FF0A6EED", AllowIfReady));
+        (_confirmTick.Margin, _confirmCross.Margin) = (_confirmAllow.Margin, _confirmDeny.Margin);
+        Grid.SetColumn(_confirmTick, 1);
+        _confirmButtons.Children.AddRange([_confirmTick, _confirmCross]);
+        _lightPlace = UiKit.Text(string.Empty, 11, UiKit.Hex("#80FFFFFF"));
+        _lightPlace.TextTrimming = TextTrimming.CharacterEllipsis;
+        _lightPlace.VerticalAlignment = VerticalAlignment.Center;
+        _lightDeny = ConfirmButton("Not now", "#24FFFFFF", () => _onResolveConfirmation(false), isSmall: true);
+        _lightAllow = ConfirmButton("Send", "#FF0A6EED", AllowIfReady, isSmall: true);
+        Grid.SetColumn(_lightDeny, 1);
+        Grid.SetColumn(_lightAllow, 2);
+        Grid.SetColumn(_lightTick, 2);
+        Grid.SetColumn(_lightCross, 1);
+        _lightRow = new Grid
+        {
+            ColumnDefinitions = new ColumnDefinitions("*,Auto,Auto"),
+            ColumnSpacing = 6,
+            Margin = new Thickness(0, 10, 0, 0),
+            Children = { _lightPlace, _lightDeny, _lightAllow, _lightTick, _lightCross }
+        };
+        _confirmHint = UiKit.Text(string.Empty, 12, UiKit.Hex("#8CFFFFFF"), wrap: true);
+        _confirmHint.TextAlignment = TextAlignment.Center;
         _confirmHint.HorizontalAlignment = HorizontalAlignment.Center;
         _confirmHint.Margin = new Thickness(0, 13, 0, 0);
         _confirmCard = new Border
@@ -300,18 +367,43 @@ internal sealed class TopBarWindow : Window
             BorderThickness = new Thickness(1),
             CornerRadius = new CornerRadius(26),
             Padding = new Thickness(19),
-            Margin = new Thickness(0, 6, 0, 0),
-            Child = new StackPanel { Children = { _confirmTitle, _confirmMessage, _confirmShowDetail, _confirmDetailBox, confirmButtons, _confirmHint } }
+            Child = new StackPanel { Children = { _confirmTitle, _confirmMessage, _confirmDetailBox, _confirmButtons, _lightRow, _confirmHint } }
         };
+        _cardReplyText = UiKit.Text(string.Empty, 13.8, UiKit.Hex("#FFFFFFFF"), wrap: true);
+        _cardReplyText.FontWeight = FontWeight.Medium;
+        _cardReplyText.LineHeight = 19;
+        _cardReplyText.MaxLines = 7;
+        _cardReplyText.TextTrimming = TextTrimming.WordEllipsis;
+        _cardReply = new Border
+        {
+            Background = UiKit.Black,
+            BorderBrush = UiKit.Hex("#14FFFFFF"),
+            BorderThickness = new Thickness(1),
+            CornerRadius = new CornerRadius(18),
+            Padding = new Thickness(16, 12),
+            Margin = new Thickness(0, 8, 0, 0),
+            IsVisible = false,
+            Child = _cardReplyText
+        };
+        _confirmArea = new StackPanel
+        {
+            Margin = new Thickness(0, 6, 0, 0),
+            RenderTransformOrigin = new RelativePoint(0.5, 0, RelativeUnit.Relative),
+            Children = { _confirmCard, _cardReply }
+        };
+        _updateCard = new UpdateCardView(yes => News?.Answer(yes), () => News?.OpenPage());
 
         _root = new StackPanel
         {
             Orientation = Orientation.Vertical,
             HorizontalAlignment = HorizontalAlignment.Center,
-            Margin = new Thickness(10, 4, 10, 10),
-            Children = { _readyBar, _typingBar, _workingBar, _guideBar, _undoChip, _confirmCard }
+            Margin = new Thickness(SideRoom, AboveBar, SideRoom, BelowBar),
+            Children = { _readyBar, _typingBar, _workingBar, _guideBar, _undoChip, _confirmArea, _updateCard }
         };
         Content = _root;
+        AddDragging();
+        _followTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(500) };
+        _followTimer.Tick += (_, _) => FollowUser();
 
         _hideTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(220) };
         _hideTimer.Tick += (_, _) =>
@@ -331,8 +423,10 @@ internal sealed class TopBarWindow : Window
 
         _state.PropertyChanged += OnStateChanged;
         _state.VoiceMeter.PropertyChanged += OnVoiceMeter;
+        _state.LiveCaption.Changed += OnHeardWords;
         _guide.StateChanged += () => SyncNow();
         WindowHints.SetWindowType(this, "UTILITY");
+        WindowHints.KeepOnEveryDesktop(this);
         _ready = true;
         SyncCore();
     }
@@ -365,22 +459,47 @@ internal sealed class TopBarWindow : Window
             case nameof(AppState.PendingConfirmation):
             case nameof(AppState.CanUndoLastTask):
             case nameof(AppState.LastTaskUndoSummary):
+            case nameof(AppState.UndoAnswer):
+            case nameof(AppState.AnsweredQuestion):
+            case nameof(AppState.QuestionAnswer):
+            case nameof(AppState.CardTalk):
             case nameof(AppState.IsScreenRecording):
             case nameof(AppState.ScreenRecordingCountdown):
             case nameof(AppState.LiveStatusText):
+            case nameof(AppState.IsNoted):
+            case nameof(AppState.IsHoldingForVoice):
+            case nameof(AppState.LiveStatusTarget):
             case nameof(AppState.ErrorPillLabel):
             case nameof(AppState.PausedByUserTakeover):
             case nameof(AppState.IsSessionAwake):
             case nameof(AppState.IsWakeListeningEnabled):
+            case nameof(AppState.IsMuted):
+            case nameof(AppState.BarNote):
+            case nameof(AppState.ActiveWatcherSummary):
+            case nameof(AppState.UpdateCard):
             case nameof(AppState.ListeningEnabled):
             case nameof(AppState.IsListeningPausedForLock):
             case nameof(AppState.StatusPillPlacement):
+            case nameof(AppState.TopBarSpots):
             case nameof(AppState.AlwaysShowCommandBar):
-            case nameof(AppState.CommandBarHotkey):
+            case nameof(AppState.TalkKeys):
+            case nameof(AppState.WakeWord):
             case nameof(AppState.RequireVoiceConfirmation):
                 SyncNow();
                 break;
         }
+    }
+
+    /// <summary>Raised while the listening part holds its lock, so never waited for.</summary>
+    private void OnHeardWords() => Dispatcher.UIThread.Post(RefreshHeardWords);
+
+    private void RefreshHeardWords()
+    {
+        if (_disposed) return;
+        bool isHearing = _readyLine.Refresh(_readyBar.IsVisible && CurrentMode() == UnifiedBarDisplayMode.ReadyOpenMic);
+        // The user's words and what the bar has to say need the room.
+        _hotkeyChip.IsVisible = !isHearing && !string.IsNullOrEmpty(_hotkeyText.Text) && _state.BarLine is null;
+        _statusLine.Refresh(StatusPillPolicy.ShowsHeardWords(_state));
     }
 
     private void OnVoiceMeter(object? sender, PropertyChangedEventArgs e)
@@ -418,7 +537,9 @@ internal sealed class TopBarWindow : Window
             canUndoLastTask: _state.CanUndoLastTask,
             errorPillLabel: _state.ErrorPillLabel,
             pausedByUserTakeover: _state.PausedByUserTakeover,
-            isGuideActive: _guide.IsActive);
+            isGuideActive: _guide.IsActive,
+            isMuted: _state.IsMuted,
+            note: _state.BarLine);
 
     private void SyncCore()
     {
@@ -429,10 +550,15 @@ internal sealed class TopBarWindow : Window
             _input.Text = string.Empty;
         }
 
+        ShowAnswer(_state.QuestionAnswer);
         var mode = CurrentMode();
         if (mode == UnifiedBarDisplayMode.Hidden)
         {
             _lastConfirmation = null;
+            // A reply opens where the bar would be, and stays there.
+            if (string.IsNullOrEmpty(_state.ReplyText)) PlaceBar();
+            LetGoOfDisplay();
+            _followTimer.Stop();
             if (IsVisible && !_hideTimer.IsEnabled) _hideTimer.Start();
             return;
         }
@@ -452,32 +578,43 @@ internal sealed class TopBarWindow : Window
         _guideBar.IsVisible = guide;
         _workingBar.IsVisible = working && !guide;
         // The question about a message stays below the text bar while it is answered by typing.
-        _confirmCard.IsVisible = (working || _typingBar.IsVisible) && pending is not null;
-        if (_confirmCard.IsVisible) FillConfirmCard(pending!);
+        var question = _state.QuestionOnScreen;
+        _confirmCard.IsVisible = (working || _typingBar.IsVisible) && question is not null;
+        _cardReply.IsVisible = _confirmCard.IsVisible && _state.CardTalk.Words is not null;
+        if (_confirmCard.IsVisible) FillConfirmCard(question!);
+        _updateCard.Show(_typingBar.IsVisible || question is not null ? null : _state.UpdateCard);
 
         var readyLook = (Palette: BensonMark.Palette.Blue, Motion: BensonMark.Motion.Still);
         if (_readyBar.IsVisible)
         {
             bool openMic = mode == UnifiedBarDisplayMode.ReadyOpenMic;
+            _readyPrompt.Text = StatusPillPolicy.ReadyText(AssistantName.Current, _state.IsMuted, _state.BarLine);
+            ToolTip.SetTip(_readyBar, _state.ActiveWatcherSummary);
+            _stopWatching.IsVisible = _state.ActiveWatcherSummary is not null;
+            Avalonia.Automation.AutomationProperties.SetName(_readyBar, $"Ask {AssistantName.Current}");
             _readyBar.BorderBrush = openMic ? UiKit.Hex("#4D5BC7FF") : UiKit.Hex("#1FFFFFFF");
             bool off = !_state.IsWakeListeningEnabled || _state.IsListeningPausedForLock;
             readyLook = (off && !openMic ? BensonMark.Palette.SoftBlue : BensonMark.Palette.Blue, openMic ? BensonMark.Motion.Voice : BensonMark.Motion.Still);
-            ToolTip.SetTip(_micButton, openMic ? "Listening for follow-ups. Click to stop"
-                : _state.IsListeningPausedForLock ? "Listening paused while locked. Click to listen"
-                : off ? "Voice listening is off. Click to listen" : "Click to speak to Benson");
-            string hk = _state.CommandBarHotkey.DisplayName();
-            _hotkeyChip.IsVisible = hk.Length > 0;
-            _hotkeyText.Text = hk;
+            _readyMark.Opacity = _state.IsMuted ? 0 : 1;
+            _mutedGlyph.IsVisible = _state.IsMuted;
+            ToolTip.SetTip(_micButton, StatusPillPolicy.MicrophoneHint(openMic, _state.IsMuted, _state.IsWakeListeningEnabled, _state.IsListeningPausedForLock));
+            Avalonia.Automation.AutomationProperties.SetName(_micButton, _state.IsMuted ? "Microphone muted" : "Microphone");
+            _hotkeyText.Text = _state.TalkKeys?.Name ?? string.Empty;
         }
 
         if (_typingBar.IsVisible)
         {
             _steering = mode == UnifiedBarDisplayMode.TypingSteering;
-            _input.Watermark = _steering ? "Steer Benson..." : Placeholders[_placeholderIndex % Placeholders.Length];
+            Avalonia.Automation.AutomationProperties.SetName(_input, _steering ? $"Steer {AssistantName.Current}" : $"Command for {AssistantName.Current}");
+            _input.Watermark = _steering ? $"Steer {AssistantName.Current}\u2026" : ThingsToTry.Placeholder(_placeholderIndex, AssistantName.Current);
         }
 
         if (_undoChip.IsVisible)
+        {
             _undoText.Text = _state.LastTaskUndoSummary ?? string.Empty;
+            _undoRow.Opacity = _state.UndoAnswer switch { QuestionAnswer.None => 1, QuestionAnswer.Heard => 0.6, _ => 0 };
+            _undoTick.Show(_state.UndoAnswer == QuestionAnswer.Yes, _state.KeepsStill);
+        }
 
         if (guide)
             _guideText.Text = $"Step {_guide.StepProgressLabel}";
@@ -495,51 +632,157 @@ internal sealed class TopBarWindow : Window
             }
             else
             {
-                _lastConfirmation = null;
+                if (question is null) _lastConfirmation = null;
                 _statusText.Text = StatusPillPolicy.ResolvedStatusTitle(phase, _state.LiveStatusText, _state.IsScreenRecording,
-                    _state.ScreenRecordingCountdown, _guide.IsActive, _guide.StepProgressLabel, string.Empty, _state.ErrorPillLabel, _state.PausedByUserTakeover);
+                    _state.ScreenRecordingCountdown, _guide.IsActive, _guide.StepProgressLabel, _state.LiveStatusTarget, _state.ErrorPillLabel, _state.PausedByUserTakeover, _state.IsHoldingForVoice);
                 _statusText.Foreground = error ? UiKit.ErrorText : UiKit.White;
-                _workingBar.BorderBrush = error ? UiKit.ErrorBorder : paused ? UiKit.AmberBorder : UiKit.Hairline;
+                _workingBar.BorderBrush = error ? UiKit.ErrorBorder : paused ? UiKit.AmberBorder : _state.IsNoted ? UiKit.NotedBorder : UiKit.Hairline;
                 _resume.IsVisible = paused;
                 _stop.IsVisible = !error;
                 _dismiss.IsVisible = error;
-                ToolTip.SetTip(_stop, recording ? "Stop screen recording" : paused ? "Cancel paused task" : "Stop Benson now");
+                ToolTip.SetTip(_stop, recording ? "Stop screen recording" : paused ? "Cancel paused task" : $"Stop {AssistantName.Current} now");
             }
         }
 
-        PlaceAtTop();
+        RefreshHeardWords();
+        PlaceBar();
         if (!IsVisible && _dodgeDepth == 0) Show();
+        UpdateUndoLine();
 
         _readyMark.Show(readyLook.Palette, readyLook.Motion);
         UpdateReadyMarkStrength();
         var look = BensonMark.Look(pending is null ? phase : JarvisPhase.Confirming, recording && pending is null, error, paused);
         _workingMark.Show(look.Palette, look.Motion);
         _workingMark.Strength = paused ? 0.75 : 1;
+        _workingMuted.IsVisible = _state.IsMuted && !recording && !error;
+        _workingMark.IsVisible = !_workingMuted.IsVisible;
+    }
+
+    /// <summary>The line under Undo runs out with the time that is left for it.</summary>
+    private void UpdateUndoLine()
+    {
+        bool runs = !_disposed && IsVisible && _undoChip.IsVisible && _state.UndoAnswer == QuestionAnswer.None;
+        _undoLine.IsVisible = runs;
+        _undoLineSize.ScaleX = _state.UndoChipLeft;
+        if (_undoLineTimer.IsEnabled != runs) _undoLineTimer.IsEnabled = runs;
     }
 
     private void FillConfirmCard(PendingConfirmation pending)
     {
         var copy = ConfirmCopy.For(pending);
-        if (!ReferenceEquals(pending, _lastConfirmation)) _showsDetail = false;
+        bool isLight = copy.IsLight;
+        _confirmCard.Width = isLight ? ReadyWidth : 340;
+        _confirmCard.CornerRadius = new CornerRadius(isLight ? 18 : 26);
+        _confirmCard.Padding = isLight ? new Thickness(15, 11) : new Thickness(19);
+        _confirmCard.BorderBrush = UiKit.Hex(isLight ? "#14FFFFFF" : "#21FFFFFF");
+        _confirmTitle.FontSize = isLight ? 13.8 : 17;
+        _confirmTitle.FontWeight = isLight ? FontWeight.Medium : FontWeight.SemiBold;
+        _confirmDetailBox.Margin = new Thickness(0, isLight ? 9 : 14, 0, 0);
+        _confirmDetail.Margin = isLight ? new Thickness(11, 9) : new Thickness(13, 11);
+        ((ScrollViewer)_confirmDetailBox.Child!).MaxHeight = isLight ? 168 : 104;
+        _confirmButtons.IsVisible = !isLight;
+        _lightRow.IsVisible = isLight;
+        _lightPlace.Text = copy.Message;
+        ToolTip.SetTip(_lightPlace, copy.Message);
+        _lightAllow.Content = copy.Allow;
+        _lightDeny.Content = copy.Deny;
+        _confirmHint.FontSize = isLight ? 11 : 12;
         _confirmTitle.Text = copy.Title;
         _confirmMessage.Text = copy.Message;
-        _confirmMessage.IsVisible = copy.Message.Length > 0;
+        _confirmMessage.IsVisible = !isLight && copy.Message.Length > 0;
         _confirmDetail.Text = copy.Detail;
         _confirmDetail.FontFamily = copy.DetailIsCode ? new FontFamily("monospace") : FontFamily.Default;
         _confirmDetail.FontSize = copy.DetailIsCode ? 12 : 13;
-        _confirmShowDetail.IsVisible = copy.ShowDetail is not null;
-        _confirmShowDetail.Content = _showsDetail ? copy.HideDetail : copy.ShowDetail;
-        _confirmDetailBox.IsVisible = copy.Detail.Length > 0 && (_showsDetail || copy.ShowDetail is null);
+        _confirmDetailBox.IsVisible = copy.Detail.Length > 0;
         _confirmAllow.Content = copy.Allow;
         _confirmDeny.Content = copy.Deny;
         // Benson cannot tell here whether a video said it, so a spoken yes needs its name.
         _confirmHint.Text = copy.SpokenAnswers(_state.WakeWord);
         _confirmHint.IsVisible = _state.RequireVoiceConfirmation;
+        _cardReply.Width = _confirmCard.Width;
+        _cardReplyText.Text = _state.CardTalk.Words ?? string.Empty;
+        Avalonia.Automation.AutomationProperties.SetName(_cardReplyText, $"{AssistantName.Current}: {_cardReplyText.Text}");
         if (!ReferenceEquals(pending, _lastConfirmation))
         {
             _lastConfirmation = pending;
             _confirmShownAt = DateTime.UtcNow;
         }
+    }
+
+    /// <summary>
+    /// The button is pressed in while a yes is heard. Then it turns green with a tick, or the other one red with a cross, and
+    /// the card goes. The task goes on meanwhile.
+    /// </summary>
+    private void ShowAnswer(QuestionAnswer answer)
+    {
+        if (answer == _shownAnswer) return;
+        _shownAnswer = answer;
+        bool leaves = answer.IsLeaving();
+        foreach (var tick in new[] { _confirmTick, _lightTick }) tick.Show(answer.IsYes(), _state.KeepsStill);
+        foreach (var cross in new[] { _confirmCross, _lightCross }) cross.Show(answer.IsNo(), _state.KeepsStill);
+        // Pressed in: a yes was heard and is being checked.
+        bool isHeard = answer == QuestionAnswer.Heard;
+        foreach (var button in new[] { _confirmAllow, _lightAllow })
+        {
+            button.Background = UiKit.Hex(isHeard ? "#FF2A84F5" : "#FF0A6EED");
+            button.RenderTransform = TransformOperations.Parse(isHeard && !_state.KeepsStill ? "scale(0.95)" : "scale(1)");
+        }
+        _confirmArea.IsHitTestVisible = !answer.IsYes() && !answer.IsNo();
+        var time = TimeSpan.FromSeconds(AppState.LeaveSeconds);
+        _confirmArea.Transitions = leaves
+            ? [new DoubleTransition { Property = OpacityProperty, Duration = time }, new TransformOperationsTransition { Property = RenderTransformProperty, Duration = time }]
+            : null;
+        _confirmArea.Opacity = leaves ? 0 : 1;
+        _confirmArea.RenderTransform = TransformOperations.Parse(leaves && !_state.KeepsStill ? "scale(0.96)" : "scale(1)");
+    }
+
+    /// <summary>A small x in a larger target.</summary>
+    private Button StopWatchingButton()
+    {
+        var button = UiKit.Button(string.Empty, () => _onStopWatching(), tip: "Stop watching");
+        button.Content = new Border
+        {
+            Width = 20,
+            Height = 20,
+            CornerRadius = new CornerRadius(10),
+            Background = UiKit.Hex("#29FFFFFF"),
+            Child = new Avalonia.Controls.Shapes.Path
+            {
+                Data = Geometry.Parse("M0,0 L7,7 M7,0 L0,7"),
+                Stroke = UiKit.Hex("#DBFFFFFF"),
+                StrokeThickness = 1.6,
+                StrokeLineCap = PenLineCap.Round,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center
+            }
+        };
+        button.Background = Brushes.Transparent;
+        button.CornerRadius = new CornerRadius(14);
+        button.Padding = new Thickness(4);
+        button.Margin = new Thickness(4, 0, -4, 0);
+        button.Focusable = false;
+        button.IsVisible = false;
+        Avalonia.Automation.AutomationProperties.SetName(button, "Stop watching");
+        return button;
+    }
+
+    private static Control MutedGlyph()
+    {
+        Avalonia.Controls.Shapes.Path Line(string data, double thickness) => new()
+        {
+            Data = UiKit.Geo(data), Stroke = UiKit.White, StrokeThickness = thickness, StrokeLineCap = PenLineCap.Round
+        };
+        return new Canvas
+        {
+            Width = 12, Height = 12, IsHitTestVisible = false,
+            HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center,
+            Children =
+            {
+                new Avalonia.Controls.Shapes.Path { Data = UiKit.Geo(BensonMark.MicrophonePath), Fill = UiKit.White },
+                Line(BensonMark.MicrophoneStandPath, 1.2),
+                Line(BensonMark.MutedPath, 1.4)
+            }
+        };
     }
 
     private void UpdateReadyMarkStrength() => _readyMark.Strength = _state.IsSessionAwake || _micButton.IsPointerOver ? 1 : 0.92;
@@ -549,29 +792,112 @@ internal sealed class TopBarWindow : Window
     {
         base.OnPropertyChanged(change);
         // Avalonia raises this from the base constructor too, before this window's fields exist.
-        if (change.Property == ClientSizeProperty && _ready && !_disposed) PlaceAtTop();
+        if (change.Property == ClientSizeProperty && _ready && !_disposed) PlaceBar();
     }
 
-    private void PlaceAtTop()
+    // ---------------- place and dragging ----------------
+
+    private List<TopBarScreen> Displays() =>
+    [
+        .. Screens.All.OrderByDescending(s => s.IsPrimary).Select(s => new TopBarScreen(
+            s.DisplayName ?? $"{s.Bounds.X},{s.Bounds.Y}",
+            new RectD(s.Bounds.X, s.Bounds.Y, s.Bounds.Width, s.Bounds.Height),
+            new RectD(s.WorkingArea.X, s.WorkingArea.Y, s.WorkingArea.Width, s.WorkingArea.Height),
+            s.Scaling))
+    ];
+
+    /// <summary>Puts the window where its bar belongs: on the display in use, at the spot the user chose there.</summary>
+    private void PlaceBar()
     {
-        var screen = Screens.Primary ?? Screens.All.FirstOrDefault();
-        if (screen is null) return;
-        var work = screen.WorkingArea;
-        double scale = screen.Scaling;
-        double expected = (_typing ? TypingWidth : ReadyWidth) + 20;
-        double width = (ClientSize.Width > 1 ? ClientSize.Width : expected) * scale;
-        var frame = new RectD(work.X, work.Y, work.Width, work.Height);
-        var placement = StatusPillPolicy.ParsePlacement(_state.StatusPillPlacement);
-        double x = StatusPillPolicy.PanelOriginX(placement, frame, width, margin: 8 * scale);
-        var target = new PixelPoint((int)Math.Round(x), work.Y + (int)Math.Round(2 * scale));
+        var displays = Displays();
+        if (_placer.Place(displays, _isPointerKnown ? WindowHints.PointerPosition() : null, new SizeD(ReadyWidth, BarHeight)) is not { } place) return;
+        OpenCards(place.OpensAbove);
+        double width = ClientSize.Width > 1 ? ClientSize.Width : (_typing ? TypingWidth : ReadyWidth) + 2 * SideRoom;
+        var corner = TopBarGeometry.WindowOrigin(place, new SizeD(width, ClientSize.Height), width - 2 * SideRoom, AboveBar, BelowBar);
+        var target = new PixelPoint((int)corner.X, (int)corner.Y);
         if (Position != target) Position = target;
+        _followTimer.IsEnabled = _isPointerKnown && displays.Count > 1;
     }
+
+    /// <summary>In the lower half of a display the card is above the bar.</summary>
+    private void OpenCards(bool above)
+    {
+        if (_opensAbove == above) return;
+        _opensAbove = above;
+        foreach (Control card in (Control[])[_confirmArea, _updateCard])
+        {
+            _root.Children.Remove(card);
+            _root.Children.Insert(above ? 0 : _root.Children.Count, card);
+            card.Margin = above ? new Thickness(0, 0, 0, 6) : new Thickness(0, 6, 0, 0);
+        }
+    }
+
+    private void FollowUser()
+    {
+        nuint front = WindowHints.ActiveWindow();
+        if (_disposed || !IsVisible || front == _frontWindow) return;
+        _frontWindow = front;
+        if (_placer.IsDragging || CurrentMode() is not (UnifiedBarDisplayMode.Ready or UnifiedBarDisplayMode.ReadyOpenMic)) return;
+        LetGoOfDisplay();
+        PlaceBar();
+    }
+
+    /// <summary>The bar opens on the display in use next time. Where that is not known it stays where it was put.</summary>
+    private void LetGoOfDisplay()
+    {
+        if (_isPointerKnown) _placer.Release();
+    }
+
+    private void AddDragging()
+    {
+        AddHandler(PointerPressedEvent, (_, e) =>
+        {
+            if (!_typing && !_confirmArea.IsPointerOver && !_updateCard.IsPointerOver && e.GetCurrentPoint(this).Properties.IsLeftButtonPressed) _placer.Press(PointerAt(e));
+        }, RoutingStrategies.Tunnel);
+        AddHandler(PointerMovedEvent, (_, e) =>
+        {
+            if (!_placer.Move(PointerAt(e), Displays())) return;
+            // Takes the press away from the button under the pointer: a drag is never a click.
+            e.Pointer.Capture(this);
+            e.Handled = true;
+            PlaceBar();
+        }, RoutingStrategies.Tunnel);
+        AddHandler(PointerReleasedEvent, (_, e) =>
+        {
+            if (!_placer.Drop()) return;
+            e.Pointer.Capture(null);
+            e.Handled = true;
+        }, RoutingStrategies.Tunnel);
+        PointerCaptureLost += (_, _) => _placer.Drop();
+
+        var toTopCenter = new MenuItem { Header = "Move to top center" };
+        toTopCenter.Click += (_, _) => _state.ResetTopBarPosition();
+        var menu = new ContextMenu { ItemsSource = new[] { toTopCenter } };
+        menu.Opened += (_, _) => toTopCenter.IsEnabled = !_state.IsTopBarAtTopCenter;
+        foreach (var bar in new[] { _readyBar, _workingBar, _guideBar, _undoChip }) bar.ContextMenu = menu;
+    }
+
+    /// <summary>On the display, because the window moves along with the pointer.</summary>
+    private PointD PointerAt(PointerEventArgs e)
+    {
+        if (WindowHints.PointerPosition() is { } known) return known;
+        var at = this.PointToScreen(e.GetPosition(this));
+        return new PointD(at.X, at.Y);
+    }
+
+    /// <summary>A click counts when the button goes up, because a press can also be the start of a drag.</summary>
+    private static void OnClick(Control control, Action click) => control.PointerReleased += (_, e) =>
+    {
+        if (e.InitialPressMouseButton != MouseButton.Left) return;
+        e.Handled = true;
+        click();
+    };
 
     /// <summary>Global rectangle of the bar, for screenshot masking and click dodging.</summary>
     public RectD? ScreenRect()
     {
         if (!IsVisible) return null;
-        double scale = Screens.Primary?.Scaling ?? 1.0;
+        double scale = _state.TopBarPlace?.Screen.Scale ?? 1.0;
         return new RectD(Position.X, Position.Y, ClientSize.Width * scale, ClientSize.Height * scale);
     }
 
@@ -592,7 +918,8 @@ internal sealed class TopBarWindow : Window
                 _input.Text = string.Empty;
                 _historyIndex = null;
                 _draftBeforeHistory = string.Empty;
-                _placeholderIndex = (_placeholderIndex + 1) % Placeholders.Length;
+                _placeholderIndex++;
+                LetGoOfDisplay();
                 SyncCore();
                 _onTypingShown();
             }
@@ -642,6 +969,7 @@ internal sealed class TopBarWindow : Window
     public void RecordCommandHistory(string cmd)
     {
         string trimmed = (cmd ?? string.Empty).Trim();
+        _state.NoteStatusTarget(trimmed);
         if (trimmed.Length == 0 || PrivacyRedactor.ContainsSecret(trimmed)) return;
         Dispatcher.UIThread.Post(() =>
         {
@@ -732,8 +1060,14 @@ internal sealed class TopBarWindow : Window
         _onVoiceTap();
     }
 
+    /// <summary>A click right as the card appears is ignored, so a stray click never approves a risky action.</summary>
+    private void AllowIfReady()
+    {
+        if ((DateTime.UtcNow - _confirmShownAt).TotalMilliseconds >= 300) _onResolveConfirmation(true);
+    }
+
     /// <summary>Buttons side by side, all equally wide.</summary>
-    private static Grid ConfirmButtons(params Button[] buttons)
+    internal static Grid ConfirmButtons(params Button[] buttons)
     {
         var grid = new Grid { ColumnSpacing = 8, Margin = new Thickness(0, 18, 0, 0) };
         for (int i = 0; i < buttons.Length; i++)
@@ -745,14 +1079,15 @@ internal sealed class TopBarWindow : Window
         return grid;
     }
 
-    private static Button ConfirmButton(string label, string fill, Action onClick)
+    internal static Button ConfirmButton(string label, string fill, Action onClick, bool isSmall = false)
     {
         var button = UiKit.Button(label, onClick);
         button.Background = UiKit.Hex(fill);
-        button.FontSize = 14;
+        button.FontSize = isSmall ? 12 : 14;
         button.FontWeight = FontWeight.SemiBold;
-        button.Height = 38;
-        button.CornerRadius = new CornerRadius(19);
+        button.Height = isSmall ? 26 : 38;
+        button.CornerRadius = new CornerRadius(isSmall ? 13 : 19);
+        if (isSmall) button.Padding = new Thickness(11, 0);
         button.HorizontalAlignment = HorizontalAlignment.Stretch;
         button.HorizontalContentAlignment = HorizontalAlignment.Center;
         button.VerticalContentAlignment = VerticalAlignment.Center;
@@ -807,7 +1142,10 @@ internal sealed class TopBarWindow : Window
         _disposed = true;
         _state.PropertyChanged -= OnStateChanged;
         _state.VoiceMeter.PropertyChanged -= OnVoiceMeter;
+        _state.LiveCaption.Changed -= OnHeardWords;
         _hideTimer.Stop();
+        _undoLineTimer.Stop();
+        _followTimer.Stop();
         try { Close(); } catch { }
     }
 }

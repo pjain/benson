@@ -2,6 +2,7 @@ using System.Text.Json;
 using Benson.Core.Abstractions;
 using Benson.Core.Accessibility;
 using Benson.Core.Brain;
+using Benson.Core.Models;
 using Benson.Core.Security;
 using Benson.Windows.Native;
 
@@ -72,34 +73,11 @@ public sealed class WindowsWindowTextReader : IWindowTextReader
         int cap = Math.Clamp(maxChars <= 0 ? WindowTextReaderHelpers.DefaultMaxChars : maxChars, 200, 32_000);
         var parsedScope = WindowTextReaderHelpers.ParseScope(scope);
 
-        var front = _ax.GetFrontmostApp();
-        if (front.Pid <= 0 || front.MainWindowHandle == IntPtr.Zero)
+        if (ReadableFront(privacyShieldEnabled, excludedApps) is not { } readable)
         {
             return null;
         }
-
-        string winTitle = Win32.ReadWindowText(front.MainWindowHandle);
-        var excludedSet = excludedApps is IReadOnlySet<string> existingSet
-            ? existingSet
-            : new HashSet<string>(excludedApps ?? Array.Empty<string>(), StringComparer.OrdinalIgnoreCase);
-
-        if (PrivacyAppPolicy.IsSystemSecurityOrSelf(front.ProcessName, front.Pid))
-        {
-            return null;
-        }
-
-        if (privacyShieldEnabled)
-        {
-            if (PrivacyAppPolicy.IsPrivacyBlocked(front.AppName, front.ProcessName, excludedSet) ||
-                (!string.IsNullOrEmpty(winTitle) && PrivacyAppPolicy.IsPrivacyBlocked(winTitle, front.ProcessName, excludedSet)))
-            {
-                return null;
-            }
-            if (_ax.IsSecureInputEnabled())
-            {
-                return null;
-            }
-        }
+        var (front, winTitle) = readable;
 
         string appLabel = !string.IsNullOrWhiteSpace(front.AppName) ? front.AppName : front.ProcessName;
 
@@ -161,6 +139,90 @@ public sealed class WindowsWindowTextReader : IWindowTextReader
         }
 
         return null;
+    }
+
+    /// <summary>The app in front and the title of its window. Null when it must not be read.</summary>
+    private (RunningAppInfo App, string Title)? ReadableFront(bool privacyShieldEnabled, IReadOnlyCollection<string>? excludedApps)
+    {
+        var front = _ax.GetFrontmostApp();
+        if (front.Pid <= 0 || front.MainWindowHandle == IntPtr.Zero)
+        {
+            return null;
+        }
+
+        string winTitle = Win32.ReadWindowText(front.MainWindowHandle);
+        var excludedSet = excludedApps is IReadOnlySet<string> existingSet
+            ? existingSet
+            : new HashSet<string>(excludedApps ?? Array.Empty<string>(), StringComparer.OrdinalIgnoreCase);
+
+        if (PrivacyAppPolicy.IsSystemSecurityOrSelf(front.ProcessName, front.Pid))
+        {
+            return null;
+        }
+
+        if (privacyShieldEnabled)
+        {
+            if (PrivacyAppPolicy.IsPrivacyBlocked(front.AppName, front.ProcessName, excludedSet) ||
+                (!string.IsNullOrEmpty(winTitle) && PrivacyAppPolicy.IsPrivacyBlocked(winTitle, front.ProcessName, excludedSet)))
+            {
+                return null;
+            }
+            if (_ax.IsSecureInputEnabled())
+            {
+                return null;
+            }
+        }
+        return (front, winTitle);
+    }
+
+    public async Task<IReadOnlyList<TextPassage.Piece>?> ReadPassagesAsync(bool privacyShieldEnabled, IReadOnlyCollection<string> excludedApps, CancellationToken ct = default)
+    {
+        if (ReadableFront(privacyShieldEnabled, excludedApps) is not { } readable) return null;
+        try
+        {
+            var pieces = await Task.Run(() => TextPassage.PiecesOf(PassageIn(Uia.ReadWhole(readable.App.MainWindowHandle))), ct).ConfigureAwait(false);
+            return pieces.Count == 0 ? null : pieces;
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            return null;
+        }
+    }
+
+    private static readonly TextPassage.Node Nothing = new(TextPassage.Part.Group);
+
+    /// <summary>What a control is to the text around it. Menus and the browser's own bars are left out, and what must not be read.</summary>
+    private static TextPassage.Node PassageIn(ControlNode el)
+    {
+        if (el.Type is UiaType.TitleBar or UiaType.MenuBar or UiaType.Menu or UiaType.ToolBar or UiaType.ScrollBar or UiaType.Thumb or UiaType.Separator ||
+            IsSensitive(el) || el is { IsPage: true, IsOffscreen: true }) return Nothing;
+        switch (el.Type)
+        {
+            case UiaType.Text: return new(TextPassage.Part.Text, el.Name);
+            case UiaType.Button or UiaType.SplitButton: return new(TextPassage.Part.Button, el.Name);
+            case UiaType.Image: return new(TextPassage.Part.Image, TextPassage.EmojiIn(el.Name));
+            case UiaType.Edit: return new(TextPassage.Part.Field, AllText(el) ?? el.Value ?? el.Name);
+        }
+
+        var children = el.Children.Select(PassageIn).ToList();
+        int length = children.Sum(Length);
+        string? whole = el.Type == UiaType.Document ? AllText(el) : null;
+        // An editor tells its text in one piece, and little or nothing of the parts it is made of.
+        if (whole is not null && whole.Length > 2 * length) return new(TextPassage.Part.Field, whole);
+        // Lists of older apps have only names.
+        if (length == 0 && (el.IsEntry || el.Type is UiaType.Hyperlink or UiaType.HeaderItem))
+            return new(el.Type == UiaType.Hyperlink ? TextPassage.Part.Link : TextPassage.Part.Field, el.Name);
+
+        bool isRow = el.Type == UiaType.DataItem && el.Children.Any(c => c.Type is UiaType.DataItem or UiaType.HeaderItem);
+        return new(el.Type == UiaType.Hyperlink ? TextPassage.Part.Link : isRow ? TextPassage.Part.Row : TextPassage.Part.Group) { Children = children, Whole = whole };
+    }
+
+    private static int Length(TextPassage.Node node) => node.Text.Length + node.Children.Sum(Length);
+
+    private static string? AllText(ControlNode el)
+    {
+        try { return Uia.TextOf(el, 400_000) is { Length: > 0 } text ? text.ReplaceLineEndings("\n") : null; }
+        catch { return null; }
     }
 
     private WindowTextReadResult? ReadViaUiAutomation(

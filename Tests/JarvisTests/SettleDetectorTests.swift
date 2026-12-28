@@ -122,6 +122,25 @@ final class SettleDetectorTests: XCTestCase {
         XCTAssertFalse(nothingChanged(reading(8, 8.01, cap: 140), after), "another limit")
     }
 
+    // MARK: - At rest after an opening
+
+    func testWhatHasLongBeenThereIsNotWaitedFor() {
+        // Opened while the user was still speaking, and nothing has moved since.
+        XCTAssertEqual(SettleDetector.restLeft(now: 12, opened: 10, changed: nil, isThere: true), 0)
+        XCTAssertEqual(SettleDetector.restLeft(now: 12, opened: 10, changed: nil, isThere: false), 0)
+        XCTAssertEqual(SettleDetector.restLeft(now: 12, opened: 10, changed: 11.5, isThere: true), 0)
+    }
+
+    func testWhatHasJustOpenedGetsTimeToAppearAndToComeToRest() {
+        XCTAssertEqual(SettleDetector.restLeft(now: 10, opened: 10, changed: nil, isThere: true), 0.16, accuracy: 0.001)
+        // Nothing says that it is there: its first change is waited for.
+        XCTAssertEqual(SettleDetector.restLeft(now: 10.2, opened: 10, changed: nil, isThere: false), 0.45, accuracy: 0.001)
+        // Still painting, however long ago it was opened.
+        for isThere in [true, false] {
+            XCTAssertEqual(SettleDetector.restLeft(now: 12, opened: 10, changed: 11.95, isThere: isThere), 0.11, accuracy: 0.001)
+        }
+    }
+
     func testUnknownRectsCountAsAChange() {
         XCTAssertEqual(SettleChangeClassifier.classify(rects: nil, pointerPath: [.zero], background: []), .pixels)
         XCTAssertEqual(SettleChangeClassifier.classify(rects: [], pointerPath: [.zero], background: []), .idle)

@@ -5,8 +5,8 @@ import JarvisCore
 /// run only by scripts/update_rehearsal.py, under its own bundle ID, so it can never touch an installed Benson.
 ///
 /// It keeps its files in "data" next to the app. `log.txt` says what happened. A file named `busy` stands for Benson
-/// working, `no` for automatic updates being off, `restart` presses "Restart to update", and `quit` asks for a normal
-/// quit.
+/// being used, `working` for a task that runs, `no` for automatic updates being off, `restart` presses "Restart to
+/// update", `now` presses "Update now", and `quit` asks for a normal quit.
 @MainActor
 final class Rehearsal: NSObject, NSApplicationDelegate {
     private let data = Bundle.main.bundleURL.deletingLastPathComponent().appendingPathComponent("data", isDirectory: true)
@@ -20,8 +20,10 @@ final class Rehearsal: NSObject, NSApplicationDelegate {
         switchIsOn = !has("no")
         AppUpdater.shared.start(automatic: switchIsOn, host: AppUpdater.Host(
             quietSecondsNeeded: { [weak self] in self.flatMap { $0.has("busy") ? nil : 3 } },
+            isWorking: { [weak self] in self?.has("working") == true },
             statusChanged: { [weak self] in self?.log("status \($0)") },
             showDownloadLink: { [weak self] in self?.log("link") },
+            updateNowFailed: { [weak self] in self?.log("update now failed, refused: \($0)") },
             log: { [weak self] in self?.log("updater: \($0)") },
             pollSeconds: 0.5
         ))
@@ -45,6 +47,10 @@ final class Rehearsal: NSObject, NSApplicationDelegate {
         if has("restart") {
             try? FileManager.default.removeItem(at: data.appendingPathComponent("restart"))
             AppUpdater.shared.installNow()
+        }
+        if has("now") {
+            try? FileManager.default.removeItem(at: data.appendingPathComponent("now"))
+            log("update now: \(AppUpdater.shared.updateNow())")
         }
         if has("quit") {
             try? FileManager.default.removeItem(at: data.appendingPathComponent("quit"))

@@ -62,4 +62,11 @@ final class TypedAddressTests: XCTestCase {
         XCTAssertTrue(text(true).contains(JarvisOrchestrator.newSessionFact))
         XCTAssertFalse(text(false).contains("NEW SESSION"))
     }
+
+    /// A size field that knows "120" makes that of a typed "12". It is told, not taken away: behind a name it can be the address.
+    func testWhatAnAppAddsIsTold() {
+        XCTAssertEqual(AddressBar.addition(field("12", "0"), typed: "12"), "0")
+        XCTAssertNil(AddressBar.addition(field("12", ""), typed: "12"))
+        XCTAssertTrue(AddressBar.addedDetail("0").contains("\"0\""))
+    }
 }

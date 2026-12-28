@@ -99,7 +99,7 @@ public struct PauseResumeButton: View {
             }
             .buttonStyle(.plain)
             .accessibilityLabel("Resume the paused task")
-            .help("Resume where Benson left off (or say \"continue\")")
+            .help("Resume where \(AssistantName.current) left off (or say \"continue\")")
         }
     }
 }

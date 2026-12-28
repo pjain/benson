@@ -1,5 +1,6 @@
 using Benson.Core.Models;
 using Benson.Core.State;
+using Benson.Core.Updates;
 using Drawing = System.Drawing;
 using Drawing2D = System.Drawing.Drawing2D;
 using Forms = System.Windows.Forms;
@@ -20,6 +21,12 @@ public sealed class TrayIconManager : IDisposable
     private readonly Forms.ContextMenuStrip _menu;
     private readonly Forms.ToolStripMenuItem _commandBarItem;
     private readonly Forms.ToolStripMenuItem _stopItem;
+    private readonly Forms.ToolStripMenuItem _quitItem;
+    private readonly Forms.ToolStripMenuItem _stopWatchingItem;
+    private readonly Forms.ToolStripMenuItem _updateItem;
+    private readonly Forms.ToolStripMenuItem _restartItem;
+    private readonly Forms.ToolStripSeparator _updateSeparator = new();
+    private readonly Forms.ToolStripItem[] _lastReplyItems;
     private readonly Drawing.Icon? _baseIcon;
 
     private Drawing.Icon? _currentIcon;
@@ -33,6 +40,10 @@ public sealed class TrayIconManager : IDisposable
         Action onShowCommandBar,
         Action onEmergencyStop,
         Action onNewSession,
+        Action onStopWatching,
+        Action<string> onShowUpdate,
+        Action onRestartToUpdate,
+        Action<string> onCopy,
         Action onQuit,
         WpfThreading.Dispatcher? dispatcher = null)
     {
@@ -52,15 +63,29 @@ public sealed class TrayIconManager : IDisposable
         _commandBarItem = new Forms.ToolStripMenuItem(string.Empty, null, (_, _) => onShowCommandBar());
         _stopItem = new Forms.ToolStripMenuItem(string.Empty, null, (_, _) => onEmergencyStop());
         var newSessionItem = new Forms.ToolStripMenuItem("New Session", null, (_, _) => onNewSession());
+        _stopWatchingItem = new Forms.ToolStripMenuItem("Stop Watching", null, (_, _) => onStopWatching());
         var settingsItem = new Forms.ToolStripMenuItem("Settings", null, (_, _) => onToggleSettings());
-        var quitItem = new Forms.ToolStripMenuItem("Quit Benson", null, (_, _) => onQuit());
+        _quitItem = new Forms.ToolStripMenuItem(string.Empty, null, (_, _) => onQuit());
 
+        _updateItem = new Forms.ToolStripMenuItem(string.Empty, null, (_, _) => { if (_appState.AvailableUpdateTag is { } tag) onShowUpdate(tag); });
+        _restartItem = new Forms.ToolStripMenuItem(string.Empty, null, (_, _) => onRestartToUpdate());
+        _menu.Items.AddRange(new Forms.ToolStripItem[] { _updateItem, _restartItem, _updateSeparator });
         _menu.Items.Add(_commandBarItem);
         _menu.Items.Add(_stopItem);
         _menu.Items.Add(newSessionItem);
+        _menu.Items.Add(_stopWatchingItem);
+        _lastReplyItems =
+        [
+            new Forms.ToolStripSeparator(),
+            new Forms.ToolStripMenuItem("Show Last Reply", null, (_, _) => _appState.RecallLastReply()),
+            new Forms.ToolStripMenuItem("Copy Last Reply", null, (_, _) => { if (_appState.LastReplyText is { } last) onCopy(last); })
+        ];
+        _menu.Items.AddRange(_lastReplyItems);
         _menu.Items.Add(new Forms.ToolStripSeparator());
         _menu.Items.Add(settingsItem);
-        _menu.Items.Add(quitItem);
+        _menu.Items.Add(new Forms.ToolStripMenuItem("Report a Bug\u2026", null, (_, _) => WpfHelpers.OpenInBrowser(AboutBenson.Bug, _appState)));
+        _menu.Items.Add(new Forms.ToolStripMenuItem("Send Feedback\u2026", null, (_, _) => WpfHelpers.OpenInBrowser(AboutBenson.Feedback, _appState)));
+        _menu.Items.Add(_quitItem);
 
         _notifyIcon = new Forms.NotifyIcon
         {
@@ -93,14 +118,25 @@ public sealed class TrayIconManager : IDisposable
     private void RefreshMenuLabelsCore()
     {
         if (_disposed) return;
-        _commandBarItem.Text = $"Command Bar ({_appState.CommandBarHotkey.DisplayName()} twice)";
-        _stopItem.Text = $"Stop ({_appState.AbortHotkey.DisplayName()})";
+        _commandBarItem.Text = _appState.TalkKeys is { } keys ? $"Command Bar ({keys.Name} twice)" : "Command Bar";
+        _stopItem.Text = $"Stop ({KeyCombo.StopName(_appState.StopKeys)})";
+        _quitItem.Text = $"Quit {AssistantName.Current}";
+        string? newTag = _appState.AvailableUpdateTag, ready = _appState.UpdateStatus is { State: UpdateState.Ready } update ? update.Version : null;
+        _updateItem.Visible = newTag is not null;
+        _updateItem.Text = $"Update Available: {newTag}\u2026";
+        _restartItem.Visible = ready is not null;
+        _restartItem.Text = $"Restart to Update to {ready}";
+        _updateSeparator.Visible = newTag is not null || ready is not null;
+        _stopWatchingItem.Visible = _appState.ActiveWatcherSummary is not null;
+        _stopWatchingItem.ToolTipText = _appState.ActiveWatcherSummary;
+        foreach (var item in _lastReplyItems) item.Visible = _appState.LastReplyText is not null;
     }
 
     private void UpdatePhaseCore(JarvisPhase phase, bool wakeEnabled, bool awake)
     {
         if (_disposed) return;
-        string key = $"{phase}|{(wakeEnabled ? 1 : 0)}|{(awake ? 1 : 0)}";
+        bool isMuted = _appState.IsMuted && phase == JarvisPhase.Sleeping;
+        string key = $"{phase}|{(wakeEnabled ? 1 : 0)}|{(awake ? 1 : 0)}|{(isMuted ? 1 : 0)}|{AssistantName.Current}";
         if (_lastIconKey == key) return;
         _lastIconKey = key;
 
@@ -109,7 +145,12 @@ public sealed class TrayIconManager : IDisposable
         if (!wakeEnabled)
         {
             dotColor = Drawing.Color.FromArgb(142, 142, 147); // Muted gray
-            tip = "Benson: Listening paused";
+            tip = "Listening paused";
+        }
+        else if (isMuted)
+        {
+            dotColor = Drawing.Color.FromArgb(142, 142, 147);
+            tip = "Microphone muted";
         }
         else
         {
@@ -117,33 +158,34 @@ public sealed class TrayIconManager : IDisposable
             {
                 case JarvisPhase.Listening:
                     dotColor = Drawing.Color.FromArgb(58, 199, 255); // Cyan
-                    tip = "Benson: Listening";
+                    tip = "Listening";
                     break;
                 case JarvisPhase.Thinking:
                     dotColor = Drawing.Color.FromArgb(130, 142, 255); // Indigo
-                    tip = "Benson: Thinking";
+                    tip = "Thinking";
                     break;
                 case JarvisPhase.Acting:
                     dotColor = Drawing.Color.FromArgb(46, 148, 255); // Azure
-                    tip = "Benson: Working";
+                    tip = "Working";
                     break;
                 case JarvisPhase.Confirming:
                     dotColor = Drawing.Color.FromArgb(255, 179, 64); // Amber
-                    tip = "Benson: Waiting for you";
+                    tip = "Waiting for you";
                     break;
                 case JarvisPhase.Error:
                     dotColor = Drawing.Color.FromArgb(255, 82, 82); // Red
-                    tip = "Benson: Error";
+                    tip = "Error";
                     break;
                 default:
                     dotColor = awake
                         ? Drawing.Color.FromArgb(56, 208, 118)  // Bright green (awake session)
                         : Drawing.Color.FromArgb(48, 180, 96);  // Green (standby)
-                    tip = awake ? "Benson: Active session" : "Benson: Standby";
+                    tip = awake ? "Active session" : "Standby";
                     break;
             }
         }
 
+        tip = $"{AssistantName.Current}: {tip}";
         _notifyIcon.Text = tip.Length <= 63 ? tip : tip[..63];
         SwapIcon(RenderStatusIcon(dotColor, !wakeEnabled));
     }

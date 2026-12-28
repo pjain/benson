@@ -45,6 +45,10 @@ public sealed class ControlNode
     public bool? IsExpanded { get; init; }
     /// <summary>The amount of a slider or number field.</summary>
     public double? Number { get; init; }
+    /// <summary>The smallest and the largest number that a number field takes. It is asked for only when somebody wants to know.</summary>
+    public (double Min, double Max)? Range => _range ??= AskRange?.Invoke();
+    private (double Min, double Max)? _range;
+    public Func<(double Min, double Max)?>? AskRange { get; init; }
     public bool CanInvoke { get; init; }
     /// <summary>It gives its text piece by piece, as an editor or a page does.</summary>
     public bool HasText { get; init; }

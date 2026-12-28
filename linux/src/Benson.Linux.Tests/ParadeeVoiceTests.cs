@@ -20,7 +20,7 @@ public class ParadeeVoiceTests
         if (!OperatingSystem.IsMacOS()) return;
         string native = Path.Combine(AppContext.BaseDirectory, "runtimes", $"osx-{RuntimeInformation.OSArchitecture.ToString().ToLowerInvariant()}", "native");
         NativeLibrary.SetDllImportResolver(typeof(InferenceSession).Assembly, (name, _, _) =>
-            name == "onnxruntime" ? NativeLibrary.Load(Path.Combine(native, "libonnxruntime.1.17.1.dylib")) : IntPtr.Zero);
+            name == "onnxruntime" ? NativeLibrary.Load(Path.Combine(native, "libonnxruntime.dylib")) : IntPtr.Zero);
     }
 
     [TestCase(DarianVoiceChoice.Heart)]

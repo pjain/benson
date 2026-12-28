@@ -1,8 +1,11 @@
 using System.ComponentModel;
+using System.Diagnostics;
 using Avalonia;
 using Avalonia.Controls;
+using Avalonia.Controls.Documents;
 using Avalonia.Layout;
 using Avalonia.Media;
+using Avalonia.Styling;
 using Avalonia.Threading;
 using Benson.Core.Models;
 using Benson.Core.State;
@@ -11,7 +14,7 @@ namespace Benson.Linux.UI;
 
 /// <summary>
 /// Benson's spoken and written replies: a card under the top bar that streams the reply as it arrives,
-/// pauses its auto-hide while hovered, scrolls long answers, and offers the reply's one-click action.
+/// pauses its auto-hide while hovered, moves long answers on as they are read, and offers the reply's one-click action.
 /// </summary>
 internal sealed class ReplyCardWindow : Window
 {
@@ -22,6 +25,12 @@ internal sealed class ReplyCardWindow : Window
     private readonly TextBlock _text;
     private readonly Button _action;
     private readonly Button _copy;
+    private readonly Button _close;
+    private readonly ScrollViewer _scroll;
+    private readonly ReadingScroll _reading = new();
+    private readonly DispatcherTimer _readingTimer;
+    private long _lastStep;
+    private string _shown = string.Empty;
     private bool _disposed;
 
     public ReplyCardWindow(AppState state, Func<RectD?> barRect, Action<string> copyToClipboard)
@@ -48,15 +57,16 @@ internal sealed class ReplyCardWindow : Window
             a?.Invoke();
         }, primary: true);
         _copy = UiKit.Button("Copy", () => copyToClipboard(_state.ReplyText ?? string.Empty));
-        var close = UiKit.Button("Close", () => _state.DismissReply());
+        _close = UiKit.Button("Close", () => _state.DismissReply());
         var buttons = new StackPanel
         {
             Orientation = Orientation.Horizontal,
             Spacing = 6,
             HorizontalAlignment = HorizontalAlignment.Right,
             Margin = new Thickness(0, 8, 0, 0),
-            Children = { _copy, _action, close }
+            Children = { _copy, _action, _close }
         };
+        _scroll = new ScrollViewer { MaxHeight = 320, Content = _text, VerticalScrollBarVisibility = Avalonia.Controls.Primitives.ScrollBarVisibility.Auto };
         _card = new Border
         {
             Width = CardWidth,
@@ -68,16 +78,19 @@ internal sealed class ReplyCardWindow : Window
             {
                 Children =
                 {
-                    new ScrollViewer { MaxHeight = 320, Content = _text, VerticalScrollBarVisibility = Avalonia.Controls.Primitives.ScrollBarVisibility.Auto },
+                    _scroll,
                     buttons
                 }
             }
         };
         _card.PointerEntered += (_, _) => _state.SetReplyHoverPaused(true);
         _card.PointerExited += (_, _) => _state.SetReplyHoverPaused(false);
+        _readingTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(50) };
+        _readingTimer.Tick += (_, _) => MoveOn();
         Content = _card;
         Closing += (_, e) => { if (!_disposed) e.Cancel = true; };
         WindowHints.SetWindowType(this, "NOTIFICATION");
+        WindowHints.KeepOnEveryDesktop(this);
         _state.PropertyChanged += OnStateChanged;
     }
 
@@ -86,11 +99,14 @@ internal sealed class ReplyCardWindow : Window
         switch (e.PropertyName)
         {
             case nameof(AppState.ReplyText):
+            case nameof(AppState.TopBarPlace):
+            case nameof(AppState.IsReplyOnlySpoken):
             case nameof(AppState.IsReplyStreaming):
             case nameof(AppState.ReplyUseLightSurface):
             case nameof(AppState.IsReplyError):
             case nameof(AppState.ReplyActionLabel):
             case nameof(AppState.PendingConfirmation):
+            case nameof(AppState.AnsweredQuestion):
                 Dispatcher.UIThread.Post(Sync);
                 break;
         }
@@ -99,18 +115,28 @@ internal sealed class ReplyCardWindow : Window
     public void Sync()
     {
         if (_disposed) return;
-        string? text = _state.PendingConfirmation is null ? _state.ReplyText : null;
+        string? text = _state.QuestionOnScreen is null ? _state.ReplyCardText : null;
         if (string.IsNullOrWhiteSpace(text))
         {
+            _readingTimer.Stop();
+            _shown = string.Empty;
             if (IsVisible) Hide();
             _state.SetReplyHoverPaused(false);
             return;
         }
+        ReadFrom(text);
         bool light = _state.ReplyUseLightSurface;
         _card.Background = light ? UiKit.Hex("#F7FAFAFC") : UiKit.Hex("#F2121317");
         _card.BorderBrush = _state.IsReplyError ? UiKit.ErrorBorder : light ? UiKit.Hex("#22000000") : UiKit.Hairline;
         _text.Foreground = light ? UiKit.Hex("#FF15161A") : UiKit.White;
-        _text.Text = text.Trim() + (_state.IsReplyStreaming ? " \u2026" : string.Empty);
+        // The theme colours a button under the pointer, so it has to know which card it is on.
+        RequestedThemeVariant = light ? ThemeVariant.Light : ThemeVariant.Dark;
+        foreach (var button in (Button[])[_copy, _close])
+        {
+            button.Foreground = _text.Foreground;
+            button.Background = UiKit.Hex(light ? "#14000000" : "#22FFFFFF");
+        }
+        Write(ReplyMarkup.Parse(text.Trim() + (_state.IsReplyStreaming ? " \u2026" : string.Empty)));
         _action.IsVisible = !string.IsNullOrWhiteSpace(_state.ReplyActionLabel) && _state.ReplyAction is not null;
         if (_action.IsVisible) _action.Content = _state.ReplyActionLabel;
         _copy.IsVisible = !_state.IsReplyStreaming;
@@ -118,24 +144,66 @@ internal sealed class ReplyCardWindow : Window
         if (!IsVisible) Show();
     }
 
+    private void Write(IReadOnlyList<ReplyRun> runs)
+    {
+        _text.Inlines?.Clear();
+        if (_text.Inlines is not { } inlines || runs is [{ Look: ReplyLook.Plain }])
+        {
+            _text.Text = ReplyMarkup.Plain(runs);
+            return;
+        }
+        // Text that is still there would be put in front of the first of them.
+        _text.Text = null;
+        foreach (var run in runs)
+        {
+            var words = new Run(run.Text);
+            if (run.Look.HasFlag(ReplyLook.Bold)) words.FontWeight = FontWeight.Bold;
+            if (run.Look.HasFlag(ReplyLook.Italic)) words.FontStyle = FontStyle.Italic;
+            if (run.Look.HasFlag(ReplyLook.Code)) words.FontFamily = new FontFamily("monospace");
+            if (run.Look.HasFlag(ReplyLook.Struck)) words.TextDecorations = TextDecorations.Strikethrough;
+            inlines.Add(words);
+        }
+    }
+
+    /// <summary>Another reply starts at its beginning. One that is still coming in goes on where it is.</summary>
+    private void ReadFrom(string text)
+    {
+        if (text == _shown) return;
+        bool isContinuation = _shown.Length > 0 && (text.StartsWith(_shown, StringComparison.Ordinal) || _shown.StartsWith(text, StringComparison.Ordinal));
+        _shown = text;
+        _reading.SecondsToRead = ReadingTime.Seconds(text);
+        if (isContinuation) return;
+        _scroll.Offset = default;
+        _reading.Restart();
+        _lastStep = Stopwatch.GetTimestamp();
+        _readingTimer.Start();
+    }
+
+    private void MoveOn()
+    {
+        double passed = Stopwatch.GetElapsedTime(_lastStep).TotalSeconds;
+        _lastStep = Stopwatch.GetTimestamp();
+        if (_reading.Step(passed, _scroll.Offset.Y, _scroll.Extent.Height, _scroll.Viewport.Height, _card.IsPointerOver) is { } down)
+            _scroll.Offset = new Vector(0, down);
+    }
+
+    // Above the bar it grows upwards, so it is placed again whenever its height changes.
+    protected override void OnPropertyChanged(AvaloniaPropertyChangedEventArgs change)
+    {
+        base.OnPropertyChanged(change);
+        if (change.Property == ClientSizeProperty && IsVisible && _state?.TopBarPlace is { OpensAbove: true }) Place();
+    }
+
     private void Place()
     {
-        var screen = Screens.Primary ?? Screens.All.FirstOrDefault();
-        if (screen is null) return;
-        double scale = screen.Scaling;
-        var work = screen.WorkingArea;
+        if (_state.TopBarPlace is not { } place) return;
+        double scale = place.Screen.Scale;
+        var work = place.Screen.WorkArea;
         double width = (CardWidth + 24) * scale;
-        double x, y;
-        if (_barRect() is { } bar)
-        {
-            x = bar.MidX - width / 2;
-            y = bar.Bottom - 4 * scale;
-        }
-        else
-        {
-            x = work.X + (work.Width - width) / 2;
-            y = work.Y + 50 * scale;
-        }
+        double x = place.Bar.MidX - width / 2;
+        // Without the bar, the card takes its place.
+        double beside = _barRect() is null ? -place.Bar.Height : 6 * scale;
+        double y = place.OpensAbove ? place.Bar.Top - beside - ClientSize.Height * scale : place.Bar.Bottom + beside;
         x = Math.Clamp(x, work.X, Math.Max(work.X, work.Right - width));
         var target = new PixelPoint((int)Math.Round(x), (int)Math.Round(y));
         if (Position != target) Position = target;
@@ -144,13 +212,14 @@ internal sealed class ReplyCardWindow : Window
     public RectD? ScreenRect()
     {
         if (!IsVisible) return null;
-        double scale = Screens.Primary?.Scaling ?? 1.0;
+        double scale = _state.TopBarPlace?.Screen.Scale ?? 1.0;
         return new RectD(Position.X, Position.Y, ClientSize.Width * scale, ClientSize.Height * scale);
     }
 
     public void DisposeCard()
     {
         _disposed = true;
+        _readingTimer.Stop();
         _state.PropertyChanged -= OnStateChanged;
         try { Close(); } catch { }
     }

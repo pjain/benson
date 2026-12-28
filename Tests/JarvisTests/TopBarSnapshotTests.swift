@@ -120,6 +120,36 @@ final class TopBarSnapshotTests: XCTestCase {
                 s.phase = .acting
                 s.liveStatusText = "Waiting"
             },
+            // Muted while it works: the crossed-out microphone stands beside what it is doing.
+            Scenario(name: "working-muted", expectedForm: .full) { s in
+                s.phase = .acting
+                s.liveStatusText = "Waiting"
+                s.isMuted = true
+            },
+            Scenario(name: "working-muted-no-notch", display: .plain, expectedForm: .full) { s in
+                s.phase = .acting
+                s.liveStatusText = "Opening"
+                s.isMuted = true
+            },
+            Scenario(name: "muted", expectedForm: .full) { s in s.isMuted = true },
+            // Keeping an eye on a window, with the ✕ that ends it.
+            Scenario(name: "watching", expectedForm: .full) { s in s.activeWatcherSummary = "Watching until there is a new O on the board" },
+            Scenario(name: "watching-no-notch", display: .plain, expectedForm: .full) { s in s.activeWatcherSummary = "Watching until there is a new O on the board" },
+            Scenario(name: "watching-muted", expectedForm: .full) { s in
+                s.activeWatcherSummary = "Watching until the download is done"
+                s.isMuted = true
+            },
+            Scenario(name: "watching-awake", display: .plain, expectedForm: .full) { s in
+                s.activeWatcherSummary = "Watching until the download is done"
+                s.isSessionAwake = true
+            },
+            // Moved away from the notch it is no wider than under it.
+            Scenario(name: "moved-hover", spot: lowerRight, hovered: true, expectedForm: .full) { _ in },
+            Scenario(name: "moved-working", spot: lowerRight, expectedForm: .full) { s in
+                s.phase = .acting
+                s.liveStatusText = "Waiting"
+            },
+            Scenario(name: "moved-watching", spot: lowerRight, expectedForm: .full) { s in s.activeWatcherSummary = "Watching until the download is done" },
             Scenario(name: "paused", expectedForm: .full) { s in
                 s.pausedByUserTakeover = true
                 s.liveStatusText = PausePolicy.pausedStatusLabel
@@ -167,6 +197,25 @@ final class TopBarSnapshotTests: XCTestCase {
                     isMessage: true, isSensitive: true
                 )
             },
+            // The card about an update.
+            Scenario(name: "update-here", barOnly: false, expectedForm: .full) { s in
+                s.updateCard = UpdateCard(kind: .isHere, notes: .own(version: "1.2.0"))
+            },
+            Scenario(name: "update-out", display: .plain, barOnly: false, expectedForm: .full) { s in
+                s.updateCard = UpdateCard(kind: .isOut, notes: .own(version: "1.2.0"))
+            },
+            Scenario(name: "update-important", barOnly: false, expectedForm: .full) { s in
+                s.updateCard = UpdateCard(kind: .isOut, notes: UpdateNotes(version: "1.2.1", important: "It fixes a bug that could delete files."))
+            },
+            Scenario(name: "update-getting", barOnly: false, expectedForm: .full) { s in
+                s.updateCard = UpdateCard(kind: .updating, notes: UpdateNotes(version: "1.2.1"))
+            },
+            Scenario(name: "update-by-hand", barOnly: false, expectedForm: .full) { s in
+                s.updateCard = UpdateCard(kind: .byHand, notes: UpdateNotes(version: "1.2.1"))
+            },
+            Scenario(name: "update-moved", spot: lowerRight, barOnly: false, expectedForm: .full) { s in
+                s.updateCard = UpdateCard(kind: .isHere, notes: .own(version: "1.2.0"))
+            },
             // Lower half of the screen: cards open above the bar, and it grows upward.
             Scenario(name: "lower-half-confirm", spot: lowerRight, barOnly: false, expectedForm: .full) { s in
                 s.phase = .confirming
@@ -186,6 +235,7 @@ final class TopBarSnapshotTests: XCTestCase {
             .split(separator: ",").map(String.init) ?? []
         let selected = only.isEmpty ? scenarios : scenarios.filter { only.contains($0.name) }
         var report: [String] = []
+        var widths: [String: CGFloat] = [:]
         for appearance in [NSAppearance.Name.aqua, .darkAqua] {
             NSApp.appearance = NSAppearance(named: appearance)
             let mode = appearance == .aqua ? "light" : "dark"
@@ -218,6 +268,7 @@ final class TopBarSnapshotTests: XCTestCase {
                 if let cardRect = controller.snapshotCardRect {
                     XCTAssertTrue(screen.visibleFrame.contains(cardRect), "\(scenario.name): card \(cardRect) leaves the screen")
                 }
+                widths[scenario.name] = controller.snapshotBarRect?.width
                 let name = "topbar-\(scenario.name)-\(mode)"
                 guard let image = try save(window, as: name, in: folder) else { continue }
                 let check = Self.inspect(image, cornersSquareAtTop: controller.snapshotForm == .notch)
@@ -252,6 +303,10 @@ final class TopBarSnapshotTests: XCTestCase {
                 }
             }
         }
+        for (moved, inPlace) in [("moved-hover", "expanded-notch"), ("moved-working", "working"), ("moved-watching", "watching-muted")] {
+            if let one = widths[moved], let other = widths[inPlace] { XCTAssertEqual(one, other, "\(moved): as wide as \(inPlace)") }
+        }
+        report += widths.sorted { $0.key < $1.key }.map { "\($0.key): \($0.value) pt wide" }
         try report.joined(separator: "\n").write(to: folder.appendingPathComponent("topbar-checks.txt"), atomically: true, encoding: .utf8)
     }
 
@@ -276,6 +331,9 @@ final class TopBarSnapshotTests: XCTestCase {
         state.isSessionAwake = false
         state.isScreenRecording = false
         state.isWakeListeningEnabled = true
+        state.isMuted = false
+        state.activeWatcherSummary = nil
+        state.updateCard = nil
         VoiceMeterState.shared.update(0)
         LiveCaptionState.shared.clear()
         state.phase = .sleeping

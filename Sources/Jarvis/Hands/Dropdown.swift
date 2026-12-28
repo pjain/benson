@@ -55,6 +55,20 @@ public enum DropdownPolicy {
             : (true, "\(chose)\(option)\"; \(what) now reads \"\(reads.prefix(60))\"")
     }
 
+    /// The press on it was lost: the app says that it is still closed, and nothing has come.
+    static func opensAgain(afterMs ms: Int, isExpanded: Bool?, offered: Int, isAgain: Bool) -> Bool {
+        !isAgain && offered == 0 && isExpanded == false && ms >= 1_000
+    }
+
+    /// The list moved just before the press, so it says the one that came under the pointer.
+    static func tookAnother(_ option: String, reads: [String], was: [String], offered: [String]) -> Bool {
+        !says(reads, option: option) && reads.contains { offered.contains($0) && !was.contains($0) }
+    }
+
+    /// The edge of the list hides much of this entry. What an app tells of the place of such a bit can be a few points off, and
+    /// a click on it then goes to the entry next to it.
+    static func isCutOff(_ entry: CGRect, by list: CGRect) -> Bool { entry.intersection(list).height < entry.height * 0.75 }
+
     /// Whether a control is a list to choose from, not a field to type in.
     public static func isDropdown(role: String, hasPopup: Bool, isEditable: Bool, inWebPage: Bool) -> Bool {
         switch TargetResolver.normalizedRole(role) {
@@ -173,7 +187,7 @@ extension AccessibilityEngine {
     /// opened it already, and these are the names that were there until then.
     func choose(
         _ value: String, in box: AXUIElement, what: String, app: pid_t, backgroundOnly: Bool,
-        privacyShieldEnabled: Bool, excludedAppNames: Set<String>, openSince: [String: Int]? = nil, mayChoose: (String) -> Bool
+        privacyShieldEnabled: Bool, excludedAppNames: Set<String>, openSince: [String: Int]? = nil, isAgain: Bool = false, mayChoose: (String) -> Bool
     ) -> SetResult {
         func look() -> (names: [String: Int], nodes: [AXNodeSnapshot], elements: [Int: AXUIElement]) {
             let list = AsideList()
@@ -212,8 +226,14 @@ extension AccessibilityEngine {
             if let why = open(box, app: app, backgroundOnly: backgroundOnly) { return (false, frameNow(), why) }
         }
 
+        func again() -> SetResult {
+            choose(
+                value, in: box, what: what, app: app, backgroundOnly: backgroundOnly,
+                privacyShieldEnabled: privacyShieldEnabled, excludedAppNames: excludedAppNames, isAgain: true, mayChoose: mayChoose
+            )
+        }
         // The option: 2.5 s for one that fits, less once a list is there that stays as it is.
-        let end = ProcessInfo.processInfo.systemUptime + 2.5
+        let opened = ProcessInfo.processInfo.systemUptime, end = opened + 2.5
         var offered: [Option] = [], choice = DropdownPolicy.Choice.none, sameSince = 0.0
         while true {
             let found = options(in: look(), since: known)
@@ -225,33 +245,98 @@ extension AccessibilityEngine {
             if case .one(let index) = choice, NameMatching.fit(value, offered[index].name) == .same || time - sameSince >= 0.12 { break }
             if !offered.isEmpty, time - sameSince >= 0.3 { break }
             guard time < end else { break }
+            if openSince == nil, DropdownPolicy.opensAgain(afterMs: Int((time - opened) * 1_000), isExpanded: expanded(box), offered: offered.count, isAgain: isAgain) {
+                return again()
+            }
             usleep(40_000)
         }
-        let option: Option
-        switch choice {
-        case .one(let index): option = offered[index]
-        case .several(let found): return (false, frameNow(), "\(what): " + DropdownPolicy.severalDetail(asked: value, options: found.map { offered[$0].name }))
-        case .none: return (false, frameNow(), "\(what): " + DropdownPolicy.noneDetail(asked: value, options: offered.map(\.name)))
+        var names = offered.map(\.name), isOpen = true, goesOn = false, meant: Option?
+        if case .one(let index) = choice { meant = offered[index] }
+        // A longer name is only the one meant when the rest of the list has none that fits better.
+        let isCertain = meant.map { NameMatching.fit(value, $0.name) == .same } ?? false
+        if !isCertain, !backgroundOnly, let list = offered.first?.list, let walked = walk(list, for: value, in: app, beside: box, others: {
+            let now = look()
+            return now.nodes.map { ($0.frame, now.elements[$0.id]) }
+        }) {
+            (meant, names, isOpen, goesOn) = (walked.option, walked.names, false, walked.goesOn)
+            choice = DropdownPolicy.option(for: value, in: names)
+        }
+        guard let option = meant else {
+            let why = if case .several(let found) = choice { DropdownPolicy.severalDetail(asked: value, options: found.map { names[$0] }, isOpen: isOpen) }
+                else { DropdownPolicy.noneDetail(asked: value, options: names, isOpen: isOpen) }
+            return (false, frameNow(), "\(what): \(why)" + (goesOn ? " The list goes on after these." : ""))
         }
         guard mayChoose(option.name), !DropdownPolicy.isAnotherDeed(option.name, asked: value) else { return (false, frameNow(), "\(what): " + DropdownPolicy.needsPressDetail(option: option.name)) }
         let place = frameNow()
-        if let why = press(option, app: app, backgroundOnly: backgroundOnly) { return (false, place, "\(what): \(why)") }
+        let pressed = press(option, app: app, backgroundOnly: backgroundOnly)
+        if let why = pressed.why { return (false, place, "\(what): \(why)") }
 
-        // What it says now. A page may draw the control anew, so what is at its place counts too.
         let shown = String(option.name.prefix(60))
         var says: [String] = []
-        let readUntil = ProcessInfo.processInfo.systemUptime + 0.8
-        while true {
-            says = textsNow(of: box)
-            if says.isEmpty, let place, let there = dropdown(at: place) { says = textsNow(of: there) }
-            if DropdownPolicy.says(says, option: option.name) { return (true, place, "\(DropdownPolicy.chose)\(shown)\"; \(what) now says it") }
-            guard ProcessInfo.processInfo.systemUptime < readUntil else { break }
-            usleep(40_000)
+        /// What it says now. A page may draw the control anew, so what is at its place counts too.
+        func saysIt() -> Bool {
+            let readUntil = ProcessInfo.processInfo.systemUptime + 0.8
+            while true {
+                says = textsNow(of: box)
+                if says.isEmpty, let place, let there = dropdown(at: place) { says = textsNow(of: there) }
+                if DropdownPolicy.says(says, option: option.name) { return true }
+                guard ProcessInfo.processInfo.systemUptime < readUntil else { return false }
+                usleep(40_000)
+            }
         }
+        var isChosen = saysIt()
+        // The list is open still and has moved, so the click went beside the option. Pressing the dropdown would only close it.
+        if !isChosen, let at = pressed.at, expanded(box) == true, let now = frameAttr(option.element), !PressTargetPolicy.samePlace(at, now),
+           Self.extractBool(multiAttrs(option.element, [kAXSelectedAttribute] as CFArray, count: 1)[0]) != true, press(option, app: app, backgroundOnly: backgroundOnly).why == nil {
+            isChosen = saysIt()
+        }
+        if isChosen { return (true, place, "\(DropdownPolicy.chose)\(shown)\"; \(what) now says it") }
+        if !isAgain, DropdownPolicy.tookAnother(option.name, reads: says, was: saidBefore, offered: names) { return again() }
         // A menu of actions has a name and no value.
         guard let value = stringAttr(box, kAXValueAttribute) else { return (true, place, "\(DropdownPolicy.chose)\(shown)\" in \(what), which does not say what is chosen") }
         let told = DropdownPolicy.toldOtherwise(option: shown, what: what, was: saidBefore, reads: value)
         return (told.ok, place, told.detail)
+    }
+
+    /// Goes through a list that may tell only of what shows, until the option is there. nil when it tells of all it has, as the
+    /// menus of macOS do, or cannot be reached. `others`: what else is on the screen, and where.
+    private func walk(
+        _ list: AXUIElement, for value: String, in app: pid_t, beside box: AXUIElement, others: () -> [(frame: CGRect, element: AXUIElement?)]
+    ) -> (option: Option?, names: [String], goesOn: Bool)? {
+        guard stringAttr(list, kAXRoleAttribute) != kAXMenuRole as String, let whole = frameAttr(list) else { return nil }
+        func entries() -> [ListWalk.Entry] {
+            optionsIn(list).map { ListWalk.Entry(name: $0.name, frame: frameAttr($0.element) ?? .zero) }.sorted { $0.frame.minY < $1.frame.minY }
+        }
+        let first = entries().map(\.frame).filter { $0.height > 1 }
+        // The list can be as long as all its entries would be, with only a part of it in view.
+        let area = first.reduce(CGRect.null) { $0.union($1) }.intersection(whole).intersection(Self.desktopBounds() ?? .infinite), middle = CGPoint(x: area.midX, y: area.midY)
+        // One that has room left below its entries has no more of them.
+        guard !area.isNull, area.height >= 24, area.height + (first.map(\.height).max() ?? 0) > whole.height, refusal(toPressAt: middle, for: [app], bringForward: true) == nil else { return nil }
+        let outside = [box] + others().filter { !$0.frame.intersects(area) }.prefix(8).compactMap(\.element)
+        var places = outside.map(frameAttr), top = whole.minY, aim = middle
+        let hands = InputInjector.shared, wasActing = hands.isCurrentlyActing
+        hands.hover(at: aim)
+        // The pointer goes back to where the user had it.
+        defer { hands.scrollSmooth(totalPixelsY: 0, steps: 1, at: aim, preserveCursor: false) }
+        let walked = ListWalk(
+            read: entries,
+            turn: { hands.scrollSmooth(totalPixelsY: Int32(-$0), steps: 3, stepDelayUs: 8_000) },
+            pageWent: {
+                let now = outside.map(self.frameAttr)
+                let went = zip(places, now).compactMap { was, now in was.flatMap { was in now.map { was.minY - $0.minY } } }.filter { abs($0) > 2 }.sorted()
+                places = now
+                guard went.count * 2 > outside.count else { return 0 }
+                if let list = self.frameAttr(list), list.minY != top {
+                    (aim.y, top) = (aim.y + list.minY - top, list.minY)
+                    hands.hover(at: aim)
+                }
+                return went[went.count / 2]
+            },
+            isStopped: { wasActing && !hands.isCurrentlyActing },
+            nowMs: { Int(ProcessInfo.processInfo.systemUptime * 1_000) }, sleep: { usleep(UInt32($0) * 1_000) }
+        ).go(for: value, in: area)
+        guard case .found(let name) = walked.end else { return (nil, walked.names, walked.end == .goesOn) }
+        return (optionsIn(list).first { $0.name == name }, walked.names, false)
     }
 
     // MARK: - Steps
@@ -269,29 +354,30 @@ extension AccessibilityEngine {
         return nil
     }
 
-    /// Presses an option, scrolled to when the list is long. Gives the reason when it was not pressed.
-    private func press(_ option: Option, app: pid_t, backgroundOnly: Bool) -> String? {
-        if option.isPressable, pressOnce(option.element, in: app).outcome != .notPressed { return nil }
+    /// Presses an option, scrolled to when the list is long. Gives the reason when it was not pressed, and where it was clicked.
+    private func press(_ option: Option, app: pid_t, backgroundOnly: Bool) -> (why: String?, at: CGRect?) {
+        if option.isPressable, pressOnce(option.element, in: app).outcome != .notPressed { return (nil, nil) }
         AXUIElementSetMessagingTimeout(option.element, 0.3)
         func isShown() -> CGRect? {
             guard let frame = frameAttr(option.element), frame.width >= 4, frame.height >= 4 else { return nil }
             if let list = option.list.flatMap(frameAttr), !list.contains(CGPoint(x: frame.midX, y: frame.midY)) { return nil }
             return frame
         }
-        if isShown() == nil { AXUIElementPerformAction(option.element, "AXScrollToVisible" as CFString) }
+        let isCutOff = if let frame = frameAttr(option.element), let list = option.list.flatMap(frameAttr) { DropdownPolicy.isCutOff(frame, by: list) } else { false }
+        if isCutOff || isShown() == nil { AXUIElementPerformAction(option.element, "AXScrollToVisible" as CFString) }
         // The same place twice, 50 ms apart: a list may slide open.
         var last: CGRect?
         for _ in 0..<16 {
             let now = isShown()
             if let now, let last, PressTargetPolicy.samePlace(now, last) {
                 let point = CGPoint(x: now.midX, y: now.midY)
-                guard isAt(point, name: option.name) else { return "the option \"\(option.name.prefix(60))\" is covered, so \(PressTargetPolicy.refusedMark)" }
-                return clickReally(point, app: app, backgroundOnly: backgroundOnly)
+                guard isAt(point, name: option.name) else { return ("the option \"\(option.name.prefix(60))\" is covered, so \(PressTargetPolicy.refusedMark)", nil) }
+                return (clickReally(point, app: app, backgroundOnly: backgroundOnly), now)
             }
             last = now
             usleep(50_000)
         }
-        return PressTargetPolicy.outOfReachDetail("The option \"\(option.name.prefix(60))\"")
+        return (PressTargetPolicy.outOfReachDetail("The option \"\(option.name.prefix(60))\""), nil)
     }
 
     /// Whether what is at `point`, or something it is a part of, has this name.
@@ -357,9 +443,12 @@ extension AccessibilityEngine {
         return found
     }
 
-    private func isExpanded(_ element: AXUIElement) -> Bool {
+    private func isExpanded(_ element: AXUIElement) -> Bool { expanded(element) == true }
+
+    /// nil when it does not say.
+    private func expanded(_ element: AXUIElement) -> Bool? {
         var obj: CFTypeRef?
-        return AXUIElementCopyAttributeValue(element, kAXExpandedAttribute as CFString, &obj) == .success && (obj as? NSNumber)?.boolValue == true
+        return AXUIElementCopyAttributeValue(element, kAXExpandedAttribute as CFString, &obj) == .success ? (obj as? NSNumber)?.boolValue : nil
     }
 
     /// What a control says: its value first, then its names.

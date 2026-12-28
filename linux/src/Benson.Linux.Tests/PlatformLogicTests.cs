@@ -316,6 +316,17 @@ public sealed class SessionTests
         Assert.That(s.IsKde, Is.True);
     }
 
+    /// <summary>The window before the desktop's own question comes only when that question is going to come.</summary>
+    [TestCase("wayland", false, false, true)]
+    [TestCase("wayland", false, true, false)]
+    [TestCase("wayland", true, false, false)]
+    [TestCase("x11", false, false, false)]
+    public void TheDesktopsQuestionGetsAWordBeforeIt(string sessionType, bool isSetupDone, bool remembersAnswer, bool expected)
+    {
+        var session = LinuxSession.Detect(Env(("XDG_SESSION_TYPE", sessionType), ("DISPLAY", ":0")));
+        Assert.That(Benson.Linux.UI.DesktopQuestionWindow.IsNeeded(session, isSetupDone, remembersAnswer), Is.EqualTo(expected));
+    }
+
     [Test]
     public void BackendOverrideAndHeadless()
     {
@@ -366,7 +377,7 @@ public sealed class SessionTests
         {
             var state = new AppState(new Benson.Core.Security.InMemorySecretStore(), false, Path.Combine(dir, "s.json"), Path.Combine(dir, "e.log"));
             LinuxDefaults.ApplyFirstRun(state);
-            Assert.That(state.CommandBarHotkey, Is.EqualTo(CommandBarHotkey.CtrlShiftSpace));
+            Assert.That(state.TalkKeys, Is.EqualTo(KeyCombo.CtrlShiftSpace));
             Assert.That(state.ExcludedPrivacyApps, Does.Contain("Passwords and Keys"));
             Assert.That(state.ExcludedPrivacyApps, Does.Contain("KeePassXC"));
             Assert.That(state.ExcludedPrivacyApps, Does.Not.Contain("Windows Security"));
@@ -496,6 +507,27 @@ public sealed class AudioAndOcrTests
         		device.form_factor = "headset"
         """;
 
+    [TestCase("Mute: no", "Volume: front-left: 26214 /  40% / -23.88 dB,   front-right: 26214 /  40% / -23.88 dB", false)]
+    [TestCase("Mute: no", "Volume: mono: 65536 / 100% / 0.00 dB", false)]
+    [TestCase("Mute: yes", "Volume: mono: 65536 / 100% / 0.00 dB", true)]
+    [TestCase("Mute: no", "Volume: front-left: 0 /   0% / -inf dB,   front-right: 0 /   0% / -inf dB", true)]
+    [TestCase(null, null, true)]
+    public void KnowsWhenNobodyWouldHearAReply(string? mute, string? volume, bool isOff) =>
+        Assert.That(PulseAudioDevices.SoundIsOff(mute, volume), Is.EqualTo(isOff));
+
+    /// <summary>"Mute" alone is about Benson only while no other app plays something.</summary>
+    [Test]
+    public void KnowsWhetherAnotherAppPlaysSomething()
+    {
+        static string Stream(int number, string corked, int pid) =>
+            $"Sink Input #{number}\n\tDriver: PipeWire\n\tCorked: {corked}\n\tMute: no\n\tProperties:\n\t\tapplication.name = \"Some app\"\n\t\tapplication.process.id = \"{pid}\"\n\n";
+        Assert.That(PulseAudioDevices.PlaysSomething(string.Empty, 7), Is.False);
+        Assert.That(PulseAudioDevices.PlaysSomething(Stream(1, "no", 42), 7), Is.True);
+        Assert.That(PulseAudioDevices.PlaysSomething(Stream(1, "yes", 42), 7), Is.False, "paused");
+        Assert.That(PulseAudioDevices.PlaysSomething(Stream(1, "no", 7) + Stream(2, "yes", 42), 7), Is.False, "Benson's own voice");
+        Assert.That(PulseAudioDevices.PlaysSomething(Stream(1, "no", 7) + Stream(2, "no", 42), 7), Is.True);
+    }
+
     [Test]
     public void ParsesPactlSources_SkippingMonitors()
     {
@@ -547,8 +579,27 @@ public sealed class PortalAndShortcutTests
     [Test]
     public void PortalTriggerSyntax()
     {
-        Assert.That(PortalShortcutsMonitor.PortalTrigger(new HotkeyBinding(HotkeyId.CommandBar, KeySyms.Space, true, false, true, false)), Is.EqualTo("CTRL+SHIFT+space"));
-        Assert.That(PortalShortcutsMonitor.PortalTrigger(new HotkeyBinding(HotkeyId.Abort, KeySyms.Escape, false, true, false, false)), Is.EqualTo("ALT+Escape"));
+        Assert.That(PortalShortcutsMonitor.PortalTrigger(new HotkeyBinding(ShortcutUse.Talk, KeySyms.Space, true, false, true, false)), Is.EqualTo("CTRL+SHIFT+space"));
+        Assert.That(PortalShortcutsMonitor.PortalTrigger(new HotkeyBinding(ShortcutUse.Stop, KeySyms.Escape, false, true, false, false)), Is.EqualTo("ALT+Escape"));
+        Assert.That(PortalShortcutsMonitor.PortalTrigger(new HotkeyBinding(ShortcutUse.Talk, 0xffc2, false, false, false, true)), Is.EqualTo("LOGO+F5"));
+        Assert.That(PortalShortcutsMonitor.PortalTrigger(new HotkeyBinding(ShortcutUse.Talk, ';', true, false, false, false)), Is.EqualTo("CTRL+semicolon"));
+        var ids = GnomeShortcuts.Shortcuts.Select(s => PortalShortcutsMonitor.IdFor(s.Use)).ToList();
+        Assert.That(ids, Is.Unique.And.Contains("command-bar"), "the desktop knows them by these names already");
+    }
+
+    [Test]
+    public void GnomeGetsTheKeysTheUserChose()
+    {
+        var keys = new Dictionary<ShortcutUse, KeyCombo>
+        {
+            [ShortcutUse.Talk] = KeyCombo.CtrlShiftSpace,
+            [ShortcutUse.Stop] = KeyCombo.Parse("Win+F4")!,
+            [ShortcutUse.OnOff] = KeyCombo.Parse("Ctrl+Alt+J")!
+        };
+        Assert.That(GnomeShortcuts.Shortcuts.Select(s => GnomeShortcuts.Binding(keys, s.Use)),
+            Is.EqualTo(new[] { "<Control><Shift>space", "<Super>F4", "<Control><Alt>j", "" }), "and none for what has no key");
+        foreach (var shortcut in GnomeShortcuts.Shortcuts)
+            Assert.That(Benson.Linux.App.InstanceChannel.CommandForArgs([shortcut.Flag]), Is.EqualTo(shortcut.Flag[2..]), "the running app knows it");
     }
 
     [Test]
@@ -558,8 +609,8 @@ public sealed class PortalAndShortcutTests
         var existing = GnomeShortcuts.ParseList("['/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/custom0/']");
         var list = GnomeShortcuts.WithBensonEntries(existing);
         Assert.That(list[0], Does.EndWith("custom0/"));
-        Assert.That(list, Has.Count.EqualTo(3));
-        Assert.That(GnomeShortcuts.WithBensonEntries(list), Has.Count.EqualTo(3));
+        Assert.That(list, Has.Count.EqualTo(5));
+        Assert.That(GnomeShortcuts.WithBensonEntries(list), Has.Count.EqualTo(5));
         string formatted = GnomeShortcuts.FormatList(list);
         Assert.That(GnomeShortcuts.ParseList(formatted), Is.EqualTo(list));
         Assert.That(formatted, Does.StartWith("['/org/gnome"));

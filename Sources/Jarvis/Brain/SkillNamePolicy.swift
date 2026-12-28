@@ -18,7 +18,7 @@ public enum SkillNamePolicy {
             switch self {
             case .empty: return "What should I call it?"
             case .tooLong: return "That is a long name. What should I call it, in a few words?"
-            case .alreadyACommand: return "\(shown) already does something in Benson. What else should I call it?"
+            case .alreadyACommand: return "\(shown) already does something in \(AssistantName.current). What else should I call it?"
             case .voiceShortcut: return "\(shown) is already one of your voice shortcuts. What else should I call it?"
             }
         }
@@ -66,7 +66,7 @@ public enum SkillNamePolicy {
         if JarvisOrchestrator.parseTabIndexDigit(from: low) != nil || JarvisOrchestrator.resolveDirectSearchURL(from: low) != nil
             || JarvisOrchestrator.parsePageFindQuery(from: low) != nil { return true }
         if DesktopCommand.matches(low) || DesktopCommand.isDesktopTarget(low) || SwitchBackCommand.matches(low) { return true }
-        if LocalWatcherManager.isCancelWatchersCommand(low) || LocalWatcherManager.parseWatchCommand(low) != nil { return true }
+        if WatchOrder.isStop(low) { return true }
         if JarvisMemoryStore.parseVoiceCommand(low) != nil || JarvisShortcutStore.parseVoiceCommand(low) != nil { return true }
         if ScreenRecorderEngine.parseCommand(low) != nil || ElementHintSession.parseOverlayTrigger(low) != nil { return true }
         if WakeAndSTTManager.parseLiveScroll(from: low, lastDirection: nil, inScrollFlow: false)?.isPureScroll == true { return true }

@@ -105,26 +105,37 @@ final class BuiltInActionTests: XCTestCase {
             XCTAssertNil(risk(app, front: front, said: said), said)
             XCTAssertNil(risk(app, front: front, said: said, tainted: false), said)
         }
+        // Nobody named these. Closing an app does no harm: it asks itself about what is not saved.
         for (app, front, said) in [
-            ("Mail", "Safari", "summarise this article"), ("Mail", "Safari", "close that and open the news"), ("Notes", "Notes", "don't close Notes, just read it"),
-            ("Safari", "Safari", "close that tab"), ("Safari", "Safari", "close the other page"), ("Google Chrome", "Finder", "close chest dot com"),
-            ("Slack", "Safari", "close this tab and reply to Anna"), ("Slack", "Safari", "leave a comment on this"), ("Slack", "Safari", ""), ("Notes", "Notes", "write that down for me")
+            ("Mail", "Safari", "summarise this article"), ("Mail", "Safari", "close that and open the news"), ("Slack", "Safari", "close this tab and reply to Anna"),
+            ("Slack", "Safari", "leave a comment on this"), ("Slack", "Safari", ""), ("Notes", "Notes", "write that down for me")
+        ] {
+            XCTAssertNil(risk(app, front: front, said: said), said)
+        }
+        // A browser holds many pages, a terminal may be at work, and who says not to close something is believed.
+        for (app, front, said) in [
+            ("Notes", "Notes", "don't close Notes, just read it"), ("Safari", "Safari", "close that tab"), ("Safari", "Safari", "close the other page"),
+            ("Google Chrome", "Finder", "close chest dot com"), ("Safari", "Safari", ""), ("Terminal", "Safari", "summarise this article"), ("Terminal", "Notes", "")
         ] {
             XCTAssertNotNil(risk(app, front: front, said: said), said)
         }
-        XCTAssertNotNil(risk("Mail", front: "Safari", said: "summarise this article", tainted: false))
+        XCTAssertNotNil(risk("Safari", front: "Finder", said: "summarise this article", tainted: false))
     }
 
-    func testQuittingByKeyboardFollowsTheSameRule() {
-        func risk(_ said: String) -> SafetyRisk? {
-            SafetyGate.evaluateRisk(for: ActionStep(op: "hotkey", keys: ["cmd", "q"]), frontmostApp: "Notes", webTainted: true,
-                                    outbound: SafetyOutboundContext(userCommand: said))
+    func testQuittingByKeyboardOrMenuFollowsTheSameRule() {
+        func risks(_ said: String, in app: String) -> [SafetyRisk?] {
+            [ActionStep(op: "hotkey", keys: ["cmd", "q"]), ActionStep(op: "ax_menu", target: "\(app) > Quit \(app)")].map {
+                SafetyGate.evaluateRisk(for: $0, frontmostApp: app, webTainted: true, outbound: SafetyOutboundContext(userCommand: said))
+            }
         }
-        XCTAssertNil(risk("close Notes and go back to the video"))
-        XCTAssertNil(risk("quit this app"))
-        XCTAssertNotNil(risk("read me this page"))
-        XCTAssertNotNil(risk("close that tab"))
-        XCTAssertNotNil(risk(""))
+        for said in ["close Notes and go back to the video", "quit this app", "read me this page", ""] {
+            for risk in risks(said, in: "Notes") { XCTAssertNil(risk, said) }
+        }
+        for risk in risks("don't close Notes yet", in: "Notes") { XCTAssertNotNil(risk) }
+        for said in ["read me this page", "close that tab", ""] {
+            for risk in risks(said, in: "Safari") { XCTAssertNotNil(risk, said) }
+        }
+        for risk in risks("quit Safari", in: "Safari") { XCTAssertNil(risk) }
     }
 
     /// Anything more stays a script, with the rules for scripts.

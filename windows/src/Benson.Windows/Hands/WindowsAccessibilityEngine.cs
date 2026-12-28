@@ -1,5 +1,4 @@
 using System.Diagnostics;
-using System.Runtime.InteropServices;
 using Benson.Core.Abstractions;
 using Benson.Core.Accessibility;
 using Benson.Core.Brain;
@@ -198,6 +197,22 @@ public sealed partial class WindowsAccessibilityEngine : IAccessibilityEngine
         }
     }
 
+    public AddressField? ReadAddressBar()
+    {
+        try
+        {
+            if (FocusedElementIfReadable() is not { } focused || focused.Type is not (UiaType.Edit or UiaType.ComboBox) || focused.Value is not { } value) return null;
+            const int highest = 40;
+            if (Uia.Upwards(focused).Take(highest).Any(static n => n.Type == UiaType.Document)) return null;
+            string selected = value.Length is > 0 and <= MaxFieldChars ? Uia.SelectedText(focused, value.Length) ?? string.Empty : string.Empty;
+            return new AddressField(value, value.EndsWith(selected, StringComparison.Ordinal) ? selected : string.Empty);
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
     public string? ReadSelectedTextIfSafe()
     {
         try
@@ -236,10 +251,10 @@ public sealed partial class WindowsAccessibilityEngine : IAccessibilityEngine
             if (focused.IsPage) return false;
             return ControlTree.RoleOf(focused) switch
             {
-                "Edit" or "Spinner" or "ComboBox" => true,
+                "Edit" or "Spinner" or "ComboBox" or DateField.Role => true,
                 "Document" => Uia.IsTextReadOnly(focused) is { } fixedText ? !fixedText : null,
                 "Button" or "SplitButton" or "CheckBox" or "RadioButton" or "Hyperlink" or "MenuItem" or "TabItem" or "Slider" or "Image" => false,
-                _ => null
+                _ => KeyTargetPolicy.IsFileManager(GetFrontmostApp()) ? false : null
             };
         }
         catch
@@ -555,77 +570,6 @@ public sealed partial class WindowsAccessibilityEngine : IAccessibilityEngine
     }
 
     // ---------------- windows ----------------
-
-    public ToolExecResult ArrangeFrontmostWindow(WindowTileLayout layout)
-    {
-        var front = GetFrontmostApp();
-        IntPtr hwnd = front.MainWindowHandle;
-        if (hwnd == IntPtr.Zero) return new ToolExecResult(false, "No active window");
-
-        var excluded = GetLiveExcludedApps();
-        string title = Win32.ReadWindowText(hwnd);
-        if (PrivacyAppPolicy.IsSystemSecurityOrSelf(front.ProcessName, front.Pid) ||
-            PrivacyAppPolicy.IsPrivacyBlocked(front.AppName, front.ProcessName, excluded) ||
-            (!string.IsNullOrEmpty(title) && PrivacyAppPolicy.IsPrivacyBlocked(title, front.ProcessName, excluded)))
-        {
-            return new ToolExecResult(false, "Refused to resize protected or Benson window");
-        }
-
-        try
-        {
-            Drawing.Rectangle work = Forms.Screen.FromHandle(hwnd).WorkingArea;
-            if (work.Width <= 0 || work.Height <= 0)
-            {
-                return new ToolExecResult(false, "Unable to determine screen working area");
-            }
-
-            if (Win32.IsIconic(hwnd) || Win32.IsZoomed(hwnd))
-            {
-                Win32.ShowWindow(hwnd, Win32.SW_RESTORE);
-            }
-
-            int halfW = work.Width / 2;
-            Drawing.Rectangle target = layout switch
-            {
-                WindowTileLayout.LeftHalf => new Drawing.Rectangle(work.Left, work.Top, halfW, work.Height),
-                WindowTileLayout.RightHalf => new Drawing.Rectangle(work.Left + halfW, work.Top, work.Width - halfW, work.Height),
-                WindowTileLayout.Maximize => work,
-                _ => work
-            };
-
-            int padL = 0, padT = 0, padR = 0, padB = 0;
-            if (Win32.GetWindowRect(hwnd, out var wr) &&
-                Win32.DwmGetWindowAttribute(hwnd, Win32.DWMWA_EXTENDED_FRAME_BOUNDS, out Win32.RECT ext, Marshal.SizeOf<Win32.RECT>()) == 0)
-            {
-                padL = Math.Clamp(ext.Left - wr.Left, 0, 24);
-                padT = Math.Clamp(ext.Top - wr.Top, 0, 24);
-                padR = Math.Clamp(wr.Right - ext.Right, 0, 24);
-                padB = Math.Clamp(wr.Bottom - ext.Bottom, 0, 24);
-            }
-
-            bool ok = Win32.SetWindowPos(
-                hwnd,
-                IntPtr.Zero,
-                target.Left - padL,
-                target.Top - padT,
-                target.Width + padL + padR,
-                target.Height + padT + padB,
-                Win32.SWP_NOZORDER | Win32.SWP_NOACTIVATE | Win32.SWP_SHOWWINDOW);
-
-            if (!ok && layout == WindowTileLayout.Maximize)
-            {
-                ok = Win32.ShowWindow(hwnd, Win32.SW_MAXIMIZE);
-            }
-
-            return ok
-                ? new ToolExecResult(true, $"Arranged window: {layout}")
-                : new ToolExecResult(false, $"Failed to arrange window: {layout}");
-        }
-        catch (Exception ex)
-        {
-            return new ToolExecResult(false, $"Arrange window failed: {ex.Message}");
-        }
-    }
 
     public bool FillFrontmostWindowIfCompact(int pid)
     {
@@ -985,30 +929,40 @@ public sealed partial class WindowsAccessibilityEngine : IAccessibilityEngine
         return (procName, appName);
     }
 
+    /// <summary>What to paint over in a picture of the screen: what shows of the windows that must not be in it.</summary>
     internal static List<Drawing.Rectangle> EnumerateExcludedWindowRects(
         IReadOnlySet<string> excludedAppNames,
         bool includePrivacyBlocked,
         bool skipSelfProcess = true)
     {
-        var rects = new List<Drawing.Rectangle>();
-        int selfPid = Environment.ProcessId;
-
+        var fromTop = new List<IntPtr>();
+        var hidden = new HashSet<IntPtr>();
         Win32.EnumWindows((hwnd, _) =>
         {
-            if (!Win32.IsWindowVisible(hwnd) || Win32.IsIconic(hwnd) || Win32.IsWindowCloaked(hwnd))
-            {
-                return true;
-            }
+            if (!Win32.IsWindowVisible(hwnd) || Win32.IsIconic(hwnd) || Win32.IsWindowCloaked(hwnd)) return true;
+            fromTop.Add(hwnd);
+            if (IsHidden(hwnd)) hidden.Add(hwnd);
+            return true;
+        }, IntPtr.Zero);
+        if (hidden.Count == 0) return [];
 
+        var windows = new List<WindowOnScreen>();
+        foreach (var window in fromTop)
+            if (Win32.TryGetVisibleWindowBounds(window, out var r) && r is { Width: > 0, Height: > 0 })
+                windows.Add(new WindowOnScreen(new RunningAppInfo(0, string.Empty, string.Empty, window), new RectD(r.Left, r.Top, r.Width, r.Height), Covers: Win32.HidesWhatIsBehind(window)));
+        return [.. WindowsInView.PartsOf(windows, w => hidden.Contains(w.App.MainWindowHandle)).Select(static p => new Drawing.Rectangle((int)p.X, (int)p.Y, (int)p.Width, (int)p.Height))];
+
+        bool IsHidden(IntPtr hwnd)
+        {
             var (pid, procName, appName) = ResolveEffectiveWindowProcess(hwnd);
-            if (pid <= 0) return true;
-            if (pid == selfPid)
+            if (pid <= 0) return false;
+            if (pid == Environment.ProcessId)
             {
-                if (skipSelfProcess) return true;
+                if (skipSelfProcess) return false;
                 if (Win32.GetWindowDisplayAffinity(hwnd, out uint affinity) &&
                     affinity == Win32.WDA_EXCLUDEFROMCAPTURE)
                 {
-                    return true;
+                    return false;
                 }
                 // Keep full-monitor click-through transparent HUD overlays unmasked when stealth is off,
                 // while still masking SettingsWindow and the non-stealth StatusPillWindow (the top bar).
@@ -1016,31 +970,13 @@ public sealed partial class WindowsAccessibilityEngine : IAccessibilityEngine
                 if ((exStyle & (Win32.WS_EX_TRANSPARENT | Win32.WS_EX_LAYERED | Win32.WS_EX_NOACTIVATE)) ==
                     (Win32.WS_EX_TRANSPARENT | Win32.WS_EX_LAYERED | Win32.WS_EX_NOACTIVATE))
                 {
-                    return true;
+                    return false;
                 }
             }
-
-            bool blocked = PrivacyAppPolicy.IsSystemSecurityOrSelf(procName, pid);
-            if (!blocked && includePrivacyBlocked)
-            {
-                blocked = PrivacyAppPolicy.IsPrivacyBlocked(appName, procName, excludedAppNames);
-                if (!blocked)
-                {
-                    string title = Win32.ReadWindowText(hwnd);
-                    if (!string.IsNullOrEmpty(title))
-                    {
-                        blocked = PrivacyAppPolicy.IsPrivacyBlocked(title, procName, excludedAppNames);
-                    }
-                }
-            }
-
-            if (blocked && Win32.TryGetVisibleWindowBounds(hwnd, out var r) && r.Width > 0 && r.Height > 0)
-            {
-                rects.Add(new Drawing.Rectangle(r.Left, r.Top, r.Width, r.Height));
-            }
-            return true;
-        }, IntPtr.Zero);
-
-        return rects;
+            if (PrivacyAppPolicy.IsSystemSecurityOrSelf(procName, pid)) return true;
+            if (!includePrivacyBlocked) return false;
+            if (PrivacyAppPolicy.IsPrivacyBlocked(appName, procName, excludedAppNames) || SensitiveSiteGuard.Shared.IsPaintedOver(hwnd)) return true;
+            return Win32.ReadWindowText(hwnd) is { Length: > 0 } title && PrivacyAppPolicy.IsPrivacyBlocked(title, procName, excludedAppNames);
+        }
     }
 }

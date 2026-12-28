@@ -39,6 +39,11 @@ jobs:
           BENSON_UPDATE_PRIVATE_KEY: ${{ secrets.BENSON_UPDATE_PRIVATE_KEY }}
         run: node scripts/update_feeds.mjs check-key
 
+      # The card that everybody sees after the update. A pre-release is never offered, so nobody sees one.
+      - name: Check what the card about this version says
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-')
+        run: node scripts/update_feeds.mjs check-notes --version "${RELEASE_TAG#v}"
+
   # A tag never publishes unless the same commit builds and passes every test suite
   # (which include the offline voice regression harness and the shared golden vectors).
   mac-test:
@@ -184,14 +189,6 @@ jobs:
           rm -f "${PROBE}" "${PROBE_LOG}"
           echo "Developer ID certificate imported and usable."
           echo "mode=signed" >> "$GITHUB_OUTPUT"
-
-      # The same pinned llama-server goes into every release. CI on main builds it once; without that copy it is
-      # built here.
-      - name: Reuse the built llama-server
-        uses: actions/cache/restore@v4
-        with:
-          path: Vendor/llama.cpp
-          key: llama-server-${{ runner.arch }}-${{ hashFiles('scripts/build_llama_server.sh') }}
 
       - name: Build Benson.app (arm64)
         env:

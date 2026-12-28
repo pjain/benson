@@ -157,6 +157,15 @@ final class SkillTalkTests: XCTestCase {
         XCTAssertEqual(store.lookupByName("plan the week")?.steps.count, 3)
     }
 
+    func testAFilledInFieldSurvivesAChangeByVoice() async throws {
+        let fill = SemanticStep(op: "fill", label: "Title", role: "field", text: "Weekly review", app: "Calendar")
+        store.saveSkill(name: "plan the week", steps: [SemanticStep(op: "open_app", target: "Calendar"), fill])
+        let shown = SkillMaker.json(store.lookupByName("plan the week")!.steps)
+        _ = await save("plan the week", String(shown.dropLast()) + #",{"op":"open_app","target":"Notes"}]"#, said: ["plan the week"])
+        XCTAssertEqual(store.lookupByName("plan the week")?.steps.map(\.op), ["open_app", "fill", "open_app"])
+        XCTAssertEqual(store.lookupByName("plan the week")?.steps[1], fill)
+    }
+
     func testANameTheUserNeverSaidIsShownFirst() async {
         yes = false
         let made = await save("wire money", Self.gym, said: ["read me this page"])

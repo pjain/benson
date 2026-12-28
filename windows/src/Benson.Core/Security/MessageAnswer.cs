@@ -34,13 +34,15 @@ public readonly record struct MessageAnswer(MessageAnswerKind Kind, string Said 
     /// Benson cannot tell whether something plays, so a yes needs its name, except for the words that approve every card.
     /// </param>
     /// <param name="filterSideTalk">Drop what sounds like talk to someone else. Off for what was typed to Benson.</param>
+    /// <param name="modelTellsSideTalk">The model is asked what was meant, and says whether it was for Benson at all.</param>
     public static MessageAnswer Read(
         string? heard,
         string wakeWord,
         VoiceLexicon.Resolved lexicon,
         bool isHeldForMedia = false,
         bool yesNeedsName = false,
-        bool filterSideTalk = true)
+        bool filterSideTalk = true,
+        bool modelTellsSideTalk = false)
     {
         string raw = heard ?? string.Empty;
         bool isNamed = VoiceTurnPolicy.ExtractAfterWakeWord(raw, wakeWord, requireDirectAddress: true, lexicon) is not null;
@@ -68,12 +70,20 @@ public readonly record struct MessageAnswer(MessageAnswerKind Kind, string Said 
         bool isMutter = words.All(Mutters.Contains) || WakeWordMatcher.LooksLikeAsrHallucinationLoop(said);
         string line = string.Join(' ', words) + ' ';
         bool isAboutIt = words.Count <= 4 || (words.Count <= 8 && OpinionLeads.Any(o => line.StartsWith(o, StringComparison.Ordinal)));
-        if (isMutter || (!isNamed && !isAboutIt && VoiceTurnPolicy.ShouldDropOpenMicCommand(said, filterSideTalk, answerWindowOpen: true, lexicon)))
+        if (isMutter || (!modelTellsSideTalk && !isNamed && !isAboutIt && VoiceTurnPolicy.ShouldDropOpenMicCommand(said, filterSideTalk, answerWindowOpen: true, lexicon)))
         {
             return new(MessageAnswerKind.NotForBenson);
         }
         return new(MessageAnswerKind.Words, said, OutboundSendPolicy.MayMeanYes(said) && (!yesNeedsName || isNamed));
     }
+
+    /// <summary>
+    /// "Send it", "allow", "post that": a yes that tells Benson to go, which nobody starts another sentence with as they do
+    /// with a plain "yes". It needs no long wait for what may follow.
+    /// </summary>
+    public static bool IsGoAhead(string? heard, string wakeWord, VoiceLexicon.Resolved lexicon, bool yesNeedsName = false) =>
+        Read(heard, wakeWord, lexicon, yesNeedsName: yesNeedsName).Kind == MessageAnswerKind.Yes &&
+        VoiceTurnPolicy.MatchesAnyPhrase(heard, lexicon.ConfirmWords.Concat(["send", "post"]).ToHashSet(StringComparer.Ordinal));
 
     /// <summary>The words in small letters, "don't" as "dont".</summary>
     private static List<string> Words(string? text) =>

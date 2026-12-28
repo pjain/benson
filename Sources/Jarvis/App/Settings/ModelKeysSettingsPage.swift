@@ -1,8 +1,8 @@
 import Security
 import SwiftUI
 
-/// Provider (Anthropic, OpenAI, OpenRouter, or a local or custom endpoint), API keys (saved to the Keychain and
-/// checked right away), model and effort. Show advanced holds the click scale for custom models, the one
+/// Provider (Anthropic, OpenAI by key or on a ChatGPT plan, OpenRouter, or a local or custom endpoint), API keys (saved to
+/// the Keychain and checked right away), model and effort. Show advanced holds the click scale for custom models, the one
 /// provider-specific option of the provider in use, and the optional helper keys.
 struct ModelKeysSettingsPage: View {
     @ObservedObject var appState: AppState
@@ -34,6 +34,7 @@ struct ModelKeysSettingsPage: View {
     @State private var endpointStatusNote = ""
     @State private var isDetectingModels = false
     @StateObject private var openRouterSignIn = OpenRouterSignInController()
+    @StateObject private var chatGPTSignIn = ChatGPTSignInController()
 
     var body: some View {
         SettingsForm(page: .modelAndKeys) {
@@ -69,6 +70,7 @@ struct ModelKeysSettingsPage: View {
         .onReceive(NotificationCenter.default.publisher(for: .bensonSettingsWindowClosed)) { _ in
             cancelPendingKeyVerification()
             openRouterSignIn.cancel()
+            chatGPTSignIn.cancel()
             openAIInput = ""
             openRouterInput = ""
             anthropicInput = ""
@@ -119,7 +121,7 @@ struct ModelKeysSettingsPage: View {
 
     private var providerSection: some View {
         Section {
-            Picker(selection: $appState.providerChoice) {
+            Picker(selection: Binding(get: { appState.providerChoice.listed }, set: { appState.pickProvider($0) })) {
                 Text("Anthropic").tag(LLMProviderChoice.anthropic)
                 Text("OpenAI").tag(LLMProviderChoice.openAI)
                 Text("OpenRouter").tag(LLMProviderChoice.openRouter)
@@ -128,8 +130,8 @@ struct ModelKeysSettingsPage: View {
                 SettingLabel(
                     title: "Provider",
                     detail: appState.providerChoice == .custom
-                        ? "Any OpenAI-compatible server, such as Ollama, LM Studio, MLX or vLLM. Benson is tuned best for Claude Haiku 5.5."
-                        : "Benson is tuned best for Claude Haiku 5.5."
+                        ? "Any OpenAI-compatible server, such as Ollama, LM Studio, MLX or vLLM. Experimental."
+                        : "Recommended: OpenRouter with DeepSeek V4.1 Flash."
                 )
             }
             .accessibilityLabel("Provider")
@@ -137,11 +139,13 @@ struct ModelKeysSettingsPage: View {
             .onChange(of: appState.providerChoice) { _, _ in
                 cancelPendingKeyVerification()
                 openRouterSignIn.cancel()
+                chatGPTSignIn.cancel()
                 keyStatusNote = ""
                 openRouterInput = ""
                 dismissFocus()
             }
 
+            if appState.providerChoice.listed == .openAI { openAIAccessRow }
             switch appState.providerChoice {
             case .openRouter:
                 if !appState.hasOpenRouterKey {
@@ -153,7 +157,7 @@ struct ModelKeysSettingsPage: View {
                 OpenRouterModelPicker(selection: $appState.openRouterModelID, listHeight: 190)
                     .settingAnchor(SettingsIndex.openRouterModel)
             case .openAI:
-                SettingsRow(title: "Model", detail: "The OpenAI model Benson uses.") {
+                SettingsRow(title: "Model", detail: "The OpenAI model \(AssistantName.current) uses.") {
                     SettingsStatusBadge(text: "GPT-6 Luna", tint: .secondary)
                 }
                 SettingsKeyRow(
@@ -175,10 +179,12 @@ struct ModelKeysSettingsPage: View {
                     }
                 )
                 keyStatusRow(.main)
+            case .chatGPT:
+                ChatGPTPlanRows(appState: appState, signIn: chatGPTSignIn)
             case .custom:
                 EmptyView()
             default:
-                SettingsRow(title: "Model", detail: "The model Benson is tuned for.") {
+                SettingsRow(title: "Model", detail: "The Claude model \(AssistantName.current) uses.") {
                     SettingsStatusBadge(text: "Claude Haiku 5.5", tint: .accentColor)
                 }
                 SettingsKeyRow(
@@ -201,9 +207,26 @@ struct ModelKeysSettingsPage: View {
                 )
                 keyStatusRow(.main)
             }
+            if showsJevKeyWithProvider { jevKeyRow(note: .main) }
         } header: {
             Text("Provider")
         }
+    }
+
+    /// OpenAI by key or on the user's own plan. Only the rows of the one that is chosen show below.
+    private var openAIAccessRow: some View {
+        Picker(selection: $appState.providerChoice) {
+            Text("API key").tag(LLMProviderChoice.openAI)
+            Text("ChatGPT plan").tag(LLMProviderChoice.chatGPT)
+        } label: {
+            SettingLabel(
+                title: "Use OpenAI with",
+                detail: appState.providerChoice == .chatGPT ? "Beta. Counts toward ChatGPT Plus or Pro. No API key." : "You pay OpenAI for what \(AssistantName.current) uses."
+            )
+        }
+        .pickerStyle(.segmented)
+        .accessibilityLabel("Use OpenAI with")
+        .settingAnchor(SettingsIndex.chatGPTSignIn)
     }
 
     /// The main way to connect OpenRouter: one browser approval instead of copying a key.
@@ -293,7 +316,7 @@ struct ModelKeysSettingsPage: View {
                 }
             }
         } label: {
-            SettingLabel(title: "Quick pick", detail: "DeepSeek costs more per task. Zero data retention: it runs only at American companies that store nothing, never at DeepSeek itself.")
+            SettingLabel(title: "Quick pick", detail: "DeepSeek runs on OpenRouter\u{2019}s ultrafast tier, so it is the fastest and costs a little more per task. Zero data retention: it runs only at American companies that store nothing, never at DeepSeek itself.")
         }
     }
 
@@ -399,7 +422,7 @@ struct ModelKeysSettingsPage: View {
             Section("Anthropic") {
                 SettingsToggle(
                     title: "Server-side web search",
-                    detail: "Experimental. Search results arrive in the same reply for $10 per 1,000 searches on top of tokens. Benson's own search works without it.",
+                    detail: "Experimental. Search results arrive in the same reply for $10 per 1,000 searches on top of tokens. \(AssistantName.current)'s own search works without it.",
                     isOn: $appState.anthropicServerWebSearch,
                     entry: SettingsIndex.serverWebSearch
                 )
@@ -412,6 +435,17 @@ struct ModelKeysSettingsPage: View {
                         detail: "Experimental. Labels controls on screenshots so this model can click by number.",
                         isOn: $appState.numberedMarksForCustomModels,
                         entry: SettingsIndex.numberedMarks
+                    )
+                }
+            }
+        case .chatGPT:
+            if let model = appState.chatGPTModel, model.offersFastMode {
+                Section("ChatGPT plan") {
+                    SettingsToggle(
+                        title: "Fast mode",
+                        detail: "\(model.name) answers sooner and uses your plan faster.",
+                        isOn: $appState.chatGPTFastMode,
+                        entry: SettingsIndex.chatGPTFastMode
                     )
                 }
             }
@@ -451,43 +485,51 @@ struct ModelKeysSettingsPage: View {
                     dismissFocus()
                 }
             )
-            SettingsKeyRow(
-                title: "Jev Turbo",
-                detail: appState.hasJevKey
-                    ? "On: ~90 ms icon finder, side-talk filter and injection guard" + (appState.jevCallsCount > 0 ? " (\(appState.jevCallsCount) calls)." : ".")
-                    : "Optional. Finds unlabeled icons faster, filters side talk and checks for prompt injection.",
-                placeholder: "TypeSafe Jev key",
-                isSaved: appState.hasJevKey,
-                input: $jevKeyInput,
-                focus: $focusedField,
-                field: .jevKey,
-                onSave: {
-                    cancelPendingKeyVerification()
-                    let status = KeychainStore.saveWithStatus(jevKeyInput, for: .jev)
-                    if status == errSecSuccess {
-                        jevKeyInput = ""
-                        appState.refreshKeychainStatus()
-                        setNote("Jev Turbo key saved.", .helpers)
-                        dismissFocus()
-                    } else {
-                        setNote("Could not save key: \(KeychainStore.describeError(status))", .helpers)
-                    }
-                },
-                onClear: {
-                    cancelPendingKeyVerification()
-                    KeychainStore.delete(.jev)
-                    appState.refreshKeychainStatus()
-                    setNote("Jev Turbo key removed.", .helpers)
-                    dismissFocus()
-                }
-            )
+            if !showsJevKeyWithProvider { jevKeyRow(note: .helpers) }
             keyStatusRow(.helpers)
         } header: {
             Text("Helper keys")
         } footer: {
-            Text("Optional keys that make Benson faster and more accurate. With one saved, Benson also starts the model while it checks open-mic speech. Each key stays in your Keychain.")
+            Text("Optional keys that make \(AssistantName.current) faster and more accurate. With one saved, \(AssistantName.current) also starts the model while it checks open-mic speech. Each key stays in your Keychain.")
                 .foregroundStyle(.secondary)
         }
+    }
+
+    /// OpenRouter has the same small model with its own key, and a server of the user's own is meant to stay by itself.
+    private var showsJevKeyWithProvider: Bool { ![.openRouter, .custom].contains(appState.providerChoice) }
+
+    private func jevKeyRow(note: NoteContext) -> some View {
+        SettingsKeyRow(
+            title: "Jev key",
+            detail: appState.hasJevKey
+                ? "On: tells when you mean \(AssistantName.current) and finds icons faster" + (appState.jevCallsCount > 0 ? " (\(appState.jevCallsCount) calls)." : ".")
+                : (showsJevKeyWithProvider ? "Recommended" : "Optional") + ". Helps \(AssistantName.current) tell when you mean it while other people talk. From typesafe.ai.",
+            placeholder: "TypeSafe Jev key",
+            isSaved: appState.hasJevKey,
+            input: $jevKeyInput,
+            focus: $focusedField,
+            field: .jevKey,
+            entry: SettingsIndex.jevKey,
+            onSave: {
+                cancelPendingKeyVerification()
+                let status = KeychainStore.saveWithStatus(jevKeyInput, for: .jev)
+                if status == errSecSuccess {
+                    jevKeyInput = ""
+                    appState.refreshKeychainStatus()
+                    setNote("Jev key saved.", note)
+                    dismissFocus()
+                } else {
+                    setNote("Could not save key: \(KeychainStore.describeError(status))", note)
+                }
+            },
+            onClear: {
+                cancelPendingKeyVerification()
+                KeychainStore.delete(.jev)
+                appState.refreshKeychainStatus()
+                setNote("Jev key removed.", note)
+                dismissFocus()
+            }
+        )
     }
 
     // MARK: - Custom endpoint key handlers

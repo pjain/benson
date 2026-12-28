@@ -127,6 +127,7 @@ Setup has a switch for automatic updates. It is on, and you can turn it off ther
 
 - [Guide](docs/guide.md): setup, costs, shortcuts, updates and troubleshooting
 - [How it works](docs/how-it-works.md): models, voice, privacy and the MCP server
+- [Use Benson from T3 Code or another MCP client](docs/mcp-setup.md) (Mac)
 - [Build from source](docs/building.md), and the [Windows](windows/README.md) and [Linux](linux/README.md) apps
 
 [Report a bug](https://github.com/kenveroworks/benson/issues/new?template=bug.yml) or [send feedback](https://github.com/kenveroworks/benson/issues/new?template=feedback.yml). Pull requests are welcome too.

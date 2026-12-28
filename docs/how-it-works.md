@@ -16,13 +16,15 @@ Models, voice, interface, privacy and the MCP server, in detail. This page is ab
 - **Native macOS UI and grounding:** One floating bar at the top of the screen for voice (`Option + Space`), typing (the same shortcut twice) and status. `Option + B` turns Benson on and off and `Option + M` mutes the microphone; all keys can be changed in Settings. It names the action and a known app or site but never your words or screen text, is hidden from Benson's own screenshots, and can be dragged to the left, center or right. Also warm glass chimes, a voice-reactive open-mic indicator, an active watcher indicator, draining countdown bars on Undo and Confirm, live-streaming adaptive light/dark reply cards (safe inline Markdown, 1-click actions, recall/copy last reply from the menu bar, hover to pause, scroll long replies), stronger grounding (AX BFS + 2x Retina zoom), OCR-snapped semantic on-screen drawings, interactive step-by-step guides, optional **Launch at Login**, VoiceOver labels, and a keyless **Try Demo** preview.
 - **Private and secure by default:**
   - Hardened **Local Privacy Shield** excludes password managers and custom blocked apps from ScreenCaptureKit, Accessibility, and OCR, and masks password fields, API keys, JWTs, PEM keys, SSNs, and credit cards locally before upload.
-  - The browser in front is treated like a hidden app while its tab is on a bank, payment or password manager site (not yet for another AI that uses the MCP server, see below).
+  - The browser in front is treated like a hidden app while its tab is on a bank, payment or password manager site.
   - A message Benson wrote is shown to you before it goes out. A daily spending limit asks before paid models go over it.
   - API keys and the ChatGPT sign-in are stored only in macOS Keychain.
   - Hardened OS-level **SafetyGate** blocks credential/system tampering, confirms destructive actions, leaves macOS's own questions (like "Benson wants access to control Safari") for you to answer, pauses with a **Resume** button when you move your mouse, and includes instant hard-stop kill-switches (`"STOP"`, `Option + Esc`, or `Esc × 2`).
   - Listening pauses while the Mac is locked or the display is asleep.
 - **Shared voice data:** Control words, wake and endpoint timings, localized stop/confirm/cancel words (Spanish, French, German, Italian, Portuguese, Dutch) and golden test vectors live in `Resources/Shared/*.json`, so the macOS and Windows apps load the same data.
-- **Hardened MCP server (`Benson --mcp`):** Drive macOS from Claude Code, Codex or Grok Build (formerly Cursor) with `benson_*` tools (legacy `jarvis_*` aliases still accepted), covered by macOS PR CI. Steps that would need your yes are refused. Password managers and apps you hide are left out here too, but tabs on bank, payment and password manager sites are not yet: close them first.
+- **Hardened MCP server (`Benson --mcp`):** Drive macOS from Claude Code, Codex or Grok Build (formerly Cursor) with `benson_*` tools (legacy `jarvis_*` aliases still accepted), covered by macOS PR CI. Steps that would need your yes are refused. Password managers, apps you hide and browsers on a bank, payment or password manager site are left out here too.
+
+  See [MCP setup](mcp-setup.md) for T3 Code and other local clients.
 
 The Windows and Linux apps' equivalents are described in the [Windows README](../windows/README.md) and the [Linux README](../linux/README.md).
 

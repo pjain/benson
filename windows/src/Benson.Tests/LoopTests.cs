@@ -280,7 +280,8 @@ public sealed partial class LoopTests
 
         string harder = says ? "Thinking harder" : "Thinking";
         Assert.That(shown, Is.EqualTo(new[] { "Thinking", "Thinking", "Thinking", harder, harder }), desk.Told());
-        Assert.That(desk.State.LiveStatusText, Is.Not.EqualTo("Thinking harder"), "back to normal when the task is over");
+        // The task is reported as over a moment before the bar is reset.
+        await desk.Until(() => desk.State.LiveStatusText != "Thinking harder");
     }
 
     /// <summary>Settings were in front, and "Blocked" ended the task. The step is left out, and the model brings the right app forward.</summary>
@@ -3357,6 +3358,23 @@ public sealed partial class LoopTests
         Assert.That(desk.App.Pressed, Is.EqualTo(new[] { "Save" }), "what was planned behind it is planned again");
         Assert.That(desk.Questions, Is.Empty);
         Assert.That(task.Outcome, Is.EqualTo(TaskRunOutcome.Completed), task.Detail);
+    }
+
+    /// <summary>Benson waited eight seconds for the window of a settings page that does not exist.</summary>
+    [TestCase("""{"op":"open_system_settings","target":"nowhere"}""", "Unknown settings page")]
+    [TestCase("""{"op":"open_app","target":"Nowhere"}""", "did not start")]
+    [CancelAfter(30_000)]
+    public async Task NothingIsWaitedFor_WhenItDidNotOpen(string step, string told)
+    {
+        using var desk = new Desk(n => n == 1 ? Plan(step, done: false) : [new(0, Finished)]);
+        desk.App.Set(Button("Save", 100, 100));
+        desk.Tools.WhenAppOpened = name => new ToolExecResult(false, $"{name} did not start");
+
+        long start = Environment.TickCount64;
+        await desk.Do("open it");
+
+        Assert.That(desk.Model.Asked(2), Does.Contain(told), desk.Told());
+        Assert.That(Environment.TickCount64 - start, Is.LessThan(ScreenWatch.WindowMs / 2));
     }
 
     // ---------------- helpers ----------------

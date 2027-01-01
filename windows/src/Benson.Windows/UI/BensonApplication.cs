@@ -3,6 +3,7 @@ using System.Diagnostics;
 using Benson.Core.Abstractions;
 using Benson.Core.Audio;
 using Benson.Core.Brain;
+using Benson.Core.Images;
 using Benson.Core.Models;
 using Benson.Core.Networking;
 using Benson.Core.Security;
@@ -60,6 +61,8 @@ public sealed partial class BensonApplication : IOverlayHost, IDisposable
 
     private readonly StatusPillWindow _statusPill;
     private readonly HudOverlayManager _hud;
+    private readonly ImageDesk _images;
+    private readonly ImageWindow _image;
     private SettingsWindow _settings;
     private string _settingsName;
     private readonly TrayIconManager _tray;
@@ -77,7 +80,7 @@ public sealed partial class BensonApplication : IOverlayHost, IDisposable
     private int _lastGuardFrontPid;
 
     private readonly LiveScreenBuffer _liveScreen;
-    private bool _lastParakeetShouldLoad;
+    private readonly VoicePackResidency _voicePackStay;
     private CancellationTokenSource? _parakeetDownloadCts;
     private CancellationTokenSource? _unlockRetryCts;
     private bool _wasListeningBeforeLock;
@@ -134,8 +137,11 @@ public sealed partial class BensonApplication : IOverlayHost, IDisposable
             _cues,
             hasRunningTask: () => _orchestrator is { HasRunningTask: true });
         _wakeStt.ConfigureInputDevice(_state.SelectedAudioInputDeviceId, _state.PreferBuiltInMicOverBluetooth);
-        _wakeStt.IsOpenMicHeldForMedia = () => _audioDevices.IsLikelyPlayingThroughSpeakers();
+        var calls = new CallWatch(WindowsAudioInputDevices.IsAnotherAppInCall);
+        _wakeStt.IsOpenMicHeldForMedia = () => calls.IsInCall() || _audioDevices.IsLikelyPlayingThroughSpeakers();
         _wakeStt.VoiceModel = _voiceModel;
+        var everyday = new WindowsEverydayWords();
+        var ownWords = _wakeStt.OwnWords = new OwnWords(() => _state.OwnWords, words => _state.OwnWords = words, everyday, _state.AppendLog);
 
         OpenRouterPrivacyStore.Begin();
         if (_state.ProviderChoice == LLMProviderChoice.OpenRouter) _ = OpenRouterPrivacyStore.Shared.RefreshIfStale();
@@ -167,6 +173,7 @@ public sealed partial class BensonApplication : IOverlayHost, IDisposable
         _orchestrator.OpenedSites = new OpenedSites(BensonPaths.OpenedSitesFilePath);
         _orchestrator.Conversation = new ConversationMemory(BensonPaths.ConversationFilePath, () => _state.RemembersConversation);
         _orchestrator.Shortcuts = new VoiceShortcutStore();
+        _orchestrator.EverydayWords = everyday;
         _orchestrator.Skills = new(new SkillStore(BensonPaths.SkillsFilePath, () => _state.UsesSkills), new SkillRecorder(() => _state.UsesSkills))
         {
             Habits = new SkillHabits(BensonPaths.SkillHabitsFilePath, () => _state.SuggestsSkills)
@@ -179,6 +186,7 @@ public sealed partial class BensonApplication : IOverlayHost, IDisposable
         _orchestrator.IsScreenLocked = () => _isSessionLocked;
         _wakeStt.GetReadyWith(_orchestrator);
 
+        _voicePackStay = new VoicePackResidency(LoadVoicePack, UnloadVoicePack);
         _liveScreen = new LiveScreenBuffer(
             start: () => _vision.StartLiveBuffer(_state.EnableSystemAudioEar, _state.SystemAudioBufferSeconds, _state.ExcludedAppNameSet()),
             stop: _vision.StopLiveBuffer,
@@ -206,6 +214,7 @@ public sealed partial class BensonApplication : IOverlayHost, IDisposable
             onSubmitCommand: cmd =>
             {
                 _wakeStt.CancelPendingCaptureForExternalCommand();
+                ownWords.Typed(cmd);
                 _orchestrator.HandleUserCommand(cmd, fromOpenSession: false);
             },
             onSteerCommand: note => _orchestrator.InjectSteeringNote(note, fromOpenSession: false),
@@ -233,6 +242,10 @@ public sealed partial class BensonApplication : IOverlayHost, IDisposable
         });
 
         _hud = new HudOverlayManager(_state, _guide, _dispatcher, () => _input.IsCurrentlyActing);
+        _orchestrator.Images = _images = new ImageDesk(_state, _secrets, DownloadsFolder.Find(), new WindowsWallpaper());
+        _image = new ImageWindow(_state, _images, file => _ = _tools.ShowInFolderAsync(file)) { Moved = _hud.KeepOffImage };
+        _hud.ImageRect = _image.ScreenRect;
+        _hud.ImageUnderBar = _image.SmallRect;
 
         _settings = BuildSettings();
         _settingsName = AssistantName.Current;
@@ -240,6 +253,7 @@ public sealed partial class BensonApplication : IOverlayHost, IDisposable
         _tray = new TrayIconManager(
             _state,
             onToggleSettings: () => CurrentSettings().ToggleWindow(),
+            onShowSettings: ShowSettingsWindow,
             onShowCommandBar: () =>
             {
                 _settings.HideWindow();
@@ -511,6 +525,7 @@ public sealed partial class BensonApplication : IOverlayHost, IDisposable
         _state.IsComputerSilent = WindowsSystemToolsEngine.IsSoundOff;
         _state.Announce = _statusPill.Announce;
         _state.DrawingsChanged += OnDrawingsChanged;
+        _ = new Benson.Core.Ink.MarkFollower(_state, _ax, RunOnUiThread);
         _state.ReplySpeakRequested += OnReplySpeakRequested;
         _state.ReplyGoesSilent += _tts.EndStreamingReplySilently;
         _state.VoiceReplyDisabled += OnVoiceReplyDisabled;
@@ -954,6 +969,7 @@ public sealed partial class BensonApplication : IOverlayHost, IDisposable
         {
             case nameof(AppState.Phase):
                 _vision.SetActingHighFps(_state.Phase == JarvisPhase.Acting);
+                FullSpeed.Ask(_state.Phase != JarvisPhase.Sleeping);
                 if (_state.Phase == JarvisPhase.Thinking) _tts.WarmUp(_state.VoiceReplyChoice);
                 SyncLiveVisionBuffer();
                 _tray.UpdatePhase(_state.Phase, _state.IsWakeListeningEnabled && !_state.IsListeningPausedForLock, _state.IsSessionAwake);
@@ -1032,7 +1048,7 @@ public sealed partial class BensonApplication : IOverlayHost, IDisposable
                 _state.ParakeetStatusNote = string.Empty;
                 _state.IsParakeetInstalled = _parakeet.IsModelDownloaded;
                 _state.IsParakeetLoadedInRam = _parakeet.IsLoadedInRam;
-                _lastParakeetShouldLoad = false;
+                _voicePackStay.Forget();
                 _state.AppendLog($"Voice pack follows the language: {choice.ShortName()} ({(_state.IsParakeetInstalled ? "cached" : "not downloaded")})");
                 SyncParakeetResidency();
                 break;
@@ -1046,28 +1062,17 @@ public sealed partial class BensonApplication : IOverlayHost, IDisposable
         _liveScreen.Sync(_state.IsSessionAwake, _state.Phase, settings, staysOn: _state.EnableSystemAudioEar);
     }
 
-    private void SyncParakeetResidency()
-    {
-        bool shouldLoad = _state.IsSessionAwake
-                          && _state.NeedsParakeet
-                          && _parakeet.IsModelDownloaded;
-        if (shouldLoad == _lastParakeetShouldLoad) return;
-        _lastParakeetShouldLoad = shouldLoad;
+    private void SyncParakeetResidency() =>
+        _voicePackStay.Sync(_state.IsSessionAwake, _state.NeedsParakeet && _parakeet.IsModelDownloaded);
 
-        if (shouldLoad)
-        {
-            _ = _parakeet.WarmLoadIfInstalledAsync().ContinueWith(_ =>
-            {
-                _state.IsParakeetLoadedInRam = _parakeet.IsLoadedInRam;
-                if (!_parakeet.IsLoadedInRam && SherpaLibrary.Note is { } note) _state.ParakeetStatusNote = note;
-            });
-        }
-        else
-        {
-            _ = _parakeet.UnloadFromMemoryAsync().ContinueWith(_ =>
-                _state.IsParakeetLoadedInRam = _parakeet.IsLoadedInRam);
-        }
-    }
+    private void LoadVoicePack() => _ = _parakeet.WarmLoadIfInstalledAsync().ContinueWith(_ =>
+    {
+        _state.IsParakeetLoadedInRam = _parakeet.IsLoadedInRam;
+        if (!_parakeet.IsLoadedInRam && SherpaLibrary.Note is { } note) _state.ParakeetStatusNote = note;
+    });
+
+    private void UnloadVoicePack() => _ = _parakeet.UnloadFromMemoryAsync().ContinueWith(_ =>
+        _state.IsParakeetLoadedInRam = _parakeet.IsLoadedInRam);
 
     private void StartWakeListenerSafe()
     {
@@ -1243,7 +1248,7 @@ public sealed partial class BensonApplication : IOverlayHost, IDisposable
         {
             await _parakeet.UnloadFromMemoryAsync().ConfigureAwait(false);
             _parakeet.RemoveDownloadedModel();
-            _lastParakeetShouldLoad = false;
+            _voicePackStay.Forget();
             _state.IsParakeetInstalled = false;
             _state.IsParakeetLoadedInRam = false;
             _state.ParakeetStatusNote = "Parakeet model removed.";
@@ -1307,7 +1312,7 @@ public sealed partial class BensonApplication : IOverlayHost, IDisposable
     public void RecordCommandHistory(string command) => _statusPill.RecordCommandHistory(command);
 
     public Task<T> WithStatusPillDodgeAsync<T>(PointD globalPoint, Func<Task<T>> action) =>
-        _statusPill.WithTemporaryDodgeAsync(globalPoint, _errandCards is { } cards ? () => cards.WithDodgeAsync(globalPoint, action) : action);
+        _statusPill.WithTemporaryDodgeAsync(globalPoint, () => _image.WithDodgeAsync(globalPoint, _errandCards is { } cards ? () => cards.WithDodgeAsync(globalPoint, action) : action));
 
     public void SyncStatusPillNow() => _statusPill.SyncNow();
 
@@ -1481,7 +1486,7 @@ public sealed partial class BensonApplication : IOverlayHost, IDisposable
         }
         try { _wakeStt.Stop(); } catch { }
         try { _input.StopHardwareMonitor(); } catch { }
-        try { _vision.PurgeSystemAudio(); _liveScreen.Dispose(); _vision.StopLiveBuffer(); } catch { }
+        try { _vision.PurgeSystemAudio(); _liveScreen.Dispose(); _voicePackStay.Dispose(); _vision.StopLiveBuffer(); } catch { }
         var dlCts = Interlocked.Exchange(ref _parakeetDownloadCts, null);
         if (dlCts is not null)
         {
@@ -1492,6 +1497,8 @@ public sealed partial class BensonApplication : IOverlayHost, IDisposable
         try { _ = _parakeet.UnloadFromMemoryAsync(); } catch { }
 
         try { CloseWebViews(); } catch { }
+        try { _image.End(); } catch { }
+        try { _images.Dispose(); } catch { }
         try { _tray.Dispose(); } catch { }
         try { _statusPill.HideImmediately(); _statusPill.Dispose(); } catch { }
         try { _hud.Dispose(); } catch { }

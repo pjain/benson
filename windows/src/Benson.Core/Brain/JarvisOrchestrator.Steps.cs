@@ -568,6 +568,12 @@ public sealed partial class JarvisOrchestrator
                 return Refuse(run, step, $"not done: {hidden} are switched off for the rest of this task. {OtherWay}");
             if (verdict.Risk is not { HardBlocked: true } && (CannotWait(step) ?? DirectStepFirst.CannotRun(step, _state.AllowShellCommands, _state.EnableBrowserCdp)) is { } never)
                 return Refuse(run, step, never);
+            if (!isSaved && step.Op == "shell" && verdict.Risk is not { HardBlocked: true }
+                && _state.Drop.StepInstead(step.Command, wouldAsk: verdict.Risk is not null && !run.Tracker.SentToReadFile) is { } instead)
+            {
+                (run.Tracker.SentToReadFile, run.Tracker.TurnedScriptDown) = (true, true);
+                return Refuse(run, step, instead);
+            }
             if (verdict.Risk is not { } risk) break;
             if (!risk.HardBlocked && (!SafetyGate.ShouldAsk(risk, _state.RequireVoiceConfirmation) || SafetyGate.RiskKey(risk) == agreed)) break;
             // Nothing was done, and the model can say it better.
@@ -602,6 +608,7 @@ public sealed partial class JarvisOrchestrator
             var answer = await AskAsync(run, step, risk.WithTargetRect(verdict.Place), ct).ConfigureAwait(false);
             if (answer != StepEnd.Next) return answer;
             agreed = SafetyGate.RiskKey(risk);
+            if (step.Op == "read_file") _state.Drop.Allow(step.Path ?? step.Target ?? step.Url);
             // Answering takes a moment, and the screen may be another by now.
             target = await FindTargetAsync(run, step, ct).ConfigureAwait(false);
         }
@@ -648,7 +655,9 @@ public sealed partial class JarvisOrchestrator
         if (touches)
         {
             _safety.NoteStep();
-            watch.AfterInput(res.Instead);
+            // An app, a settings page or an address that did not open brings no window and no page to wait for.
+            watch.AfterInput(res.Instead ?? (!res.Ok && step.Op is ("open_app" or "open_system_settings" or "open_url") ? Expected.Change : null));
+            if (step.Op is "shell" or "applescript" && CommandFacts.MayOpenAWindow(step, saidNothing: res.Output == CommandRun.Nothing)) watch.MayStillOpen();
             if (res.Ok && (step.Op == "ax_menu" ? NameMatching.AsksForMore(step.Target ?? step.Label) || NameMatching.AsksForMore(res.Output) : PressesSomething(step.Op) && NameMatching.AsksForMore(target.Control?.Title)))
                 watch.AsksInDialog();
             run.Last = target.Control;
@@ -1794,7 +1803,7 @@ public sealed partial class JarvisOrchestrator
     {
         var watch = run.Watch;
         string name = $"'{ScreenReceipt.NameFor(list)}'";
-        if (NameMatching.Fit(words, list.Value) == NameFit.Same) return new(true, $"{name} already reads '{list.Value}'");
+        if (IsSetTo(words, list.Value)) return new(true, $"{name} already reads '{list.Value}'");
 
         // A list with a single entry may be filled only when it opens.
         if (_ax.OptionsOf(list) is { Count: > 1 } told)
@@ -1802,7 +1811,7 @@ public sealed partial class JarvisOrchestrator
             var known = told.Where(o => o.CanBeUsed).ToList();
             // Some are called what they are set to.
             if (string.IsNullOrEmpty(list.Value) && known.Exists(o => o.Title == list.Title)) list = list with { Value = list.Title };
-            if (NameMatching.Fit(words, list.Value) == NameFit.Same) return new(true, $"{name} already reads '{list.Value}'");
+            if (IsSetTo(words, list.Value)) return new(true, $"{name} already reads '{list.Value}'");
             if (TargetResolver.OptionCalled(words, known, anywhere: true) is not { Ties: 0, Node: var called }) return new(false, $"{name}: {NoOption(words, [.. known.Select(o => o.Title)])}");
             if (NotCalledThat(words, called) is { } problem) return problem;
             if (await TakeOptionAsync(run, list, called, bg, ct).ConfigureAwait(false) is { } taken) return taken;
@@ -1860,6 +1869,9 @@ public sealed partial class JarvisOrchestrator
             Trace?.Invoke("step", $"the wheel was turned by {clicks} over the open list");
         }
     }
+
+    private static bool IsSetTo(string words, string? value) =>
+        NameMatching.Fit(words, value) == NameFit.Same || (value is not null && ListDates.Choose(words, [value]) is { IsCertain: true });
 
     /// <summary>The user was asked about the words of the step, and not about a longer name that says that it commits to something.</summary>
     private static SingleExecResult? NotCalledThat(string words, AXNodeSnapshot option) =>

@@ -18,6 +18,8 @@ public struct PlaybackInterval: Equatable, Sendable {
     public var end: Double?
     /// The app, for the activity log.
     public var app: String?
+    /// The app has the microphone too: what is said may be for the people in a call, also with headphones on.
+    public var isCall = false
     /// What came through, when Benson hears what the Mac plays. Nil when it only knows that a stream is open.
     public var sound: Sound?
 
@@ -93,6 +95,12 @@ public enum OpenMicMediaPolicy {
         return .open
     }
 
+    /// Whether somebody who begins to speak now could be what the speakers play. What played while the last command was
+    /// given, and has stopped since, does not matter for that.
+    static func playsNow(_ playback: [PlaybackInterval], now: Double) -> Bool {
+        verdict(speechStart: now, now: now, playback: playback) == .held
+    }
+
     /// Playback as it stands after Benson itself pressed pause at `pausedAt`: over, once the microphone stayed
     /// quiet from then until this speech began. `onsets` are the times it heard speech begin since the pause.
     public static func afterOwnPause(
@@ -106,7 +114,7 @@ public enum OpenMicMediaPolicy {
         let soundSince = onsets.contains { $0 > pausedAt + 0.4 && $0 < speechStart - 0.05 }
         guard !soundSince else { return playback }
         return playback.map { interval in
-            guard interval.start <= pausedAt, (interval.end ?? .infinity) > pausedAt else { return interval }
+            guard !interval.isCall, interval.start <= pausedAt, (interval.end ?? .infinity) > pausedAt else { return interval }
             var over = interval
             over.end = pausedAt
             return over
@@ -163,7 +171,7 @@ struct PlaybackHistory: Sendable {
 
     /// Records one look at the speakers. `isLoud`: whether sound came through, nil when Benson cannot hear it. True when
     /// playing started or stopped.
-    mutating func record(playing: Bool, app: String?, isLoud: Bool? = nil, now: Double) -> Bool {
+    mutating func record(playing: Bool, app: String?, isLoud: Bool? = nil, isCall: Bool = false, now: Double) -> Bool {
         defer { lastSampleAt = now }
         let changed = playing != isPlaying
         if playing {
@@ -172,6 +180,8 @@ struct PlaybackHistory: Sendable {
                 intervals.append(PlaybackInterval(start: lastSampleAt ?? 0, app: app))
             }
             intervals[intervals.count - 1].end = nil
+            intervals[intervals.count - 1].isCall = isCall
+            if isCall { intervals[intervals.count - 1].app = app }
             hear(isLoud, isNew: changed, now: now)
         } else if changed {
             intervals[intervals.count - 1].end = intervals[intervals.count - 1].sound?.last ?? now
@@ -224,11 +234,13 @@ public final class MediaPlaybackMonitor: @unchecked Sendable {
         public var app: String?
         /// Whether sound comes through right now. Nil when Benson cannot hear what the Mac plays.
         public var isLoud: Bool?
+        public var isCall = false
 
-        public init(playing: Bool, app: String? = nil, isLoud: Bool? = nil) {
+        public init(playing: Bool, app: String? = nil, isLoud: Bool? = nil, isCall: Bool = false) {
             self.playing = playing
             self.app = app
             self.isLoud = isLoud
+            self.isCall = isCall
         }
     }
 
@@ -286,11 +298,13 @@ public final class MediaPlaybackMonitor: @unchecked Sendable {
 
     func tick(now: Double = ProcessInfo.processInfo.systemUptime) {
         let sample = hooks.withLock { $0.look }()
-        let didChange = history.withLock { $0.record(playing: sample.playing, app: sample.app, isLoud: sample.isLoud, now: now) }
+        let didChange = history.withLock { $0.record(playing: sample.playing, app: sample.app, isLoud: sample.isLoud, isCall: sample.isCall, now: now) }
         if didChange { hooks.withLock { $0.changed }?(sample.playing) }
     }
 
     public var isPlaying: Bool { history.withLock { $0.isPlaying } }
+    /// The user is in a call: then only the name counts, not even "pause" or "next tab" without it.
+    var isInCall: Bool { history.withLock { $0.isPlaying && $0.intervals.last?.isCall == true } }
 
     public func playback() -> [PlaybackInterval] { history.withLock { $0.intervals } }
 }
@@ -395,7 +409,7 @@ final class AudioOutputProbe: @unchecked Sendable {
 
     private let state = OSAllocatedUnfairLock(initialState: State())
     private struct State: Sendable {
-        var lastLoudAt = -1.0
+        var loudness = Loudness()
         var browserPlaysSound = false
         var askedBrowserAt = -1.0
         var trust = TapTrust(isProven: UserDefaults.standard.bool(forKey: AudioOutputProbe.tapProvenKey))
@@ -410,20 +424,53 @@ final class AudioOutputProbe: @unchecked Sendable {
 
     func sample() -> MediaPlaybackMonitor.Sample {
         let now = ProcessInfo.processInfo.systemUptime
-        guard let app = Self.audibleApp() else { return .init(playing: false) }
+        // Quiet moments belong to a call, so nobody listens for sound here.
+        var outputs: [RunningOutput]?
+        if #available(macOS 14.2, *) { outputs = Self.runningOutputs() }
+        if let outputs, let call = Self.call(in: outputs, ownPID: ProcessInfo.processInfo.processIdentifier) {
+            return .init(playing: true, app: call.isEmpty ? nil : call, isCall: true)
+        }
+        guard let app = Self.audibleApp(outputs) else { return .init(playing: false) }
         // With echo cancellation on, what the Mac plays is already here: an open but silent stream does not count.
         let loopback = SystemAudioLoopback.shared
         if loopback.isRunning, trusts(loopback, now: now) {
-            let loud = loopback.readRecent(count: Int(Self.listenSeconds * 16_000)).rms >= 0.002
-            let heard = state.withLock { s -> Bool in
-                if loud { s.lastLoudAt = now }
-                return now - s.lastLoudAt <= Self.quietSeconds
-            }
+            let loud = Self.isLoudBesidesBenson(loopback, now: now)
+            let heard = state.withLock { s in s.loudness.look(loud: loud, now: now) }
             guard heard else { return .init(playing: false) }
-            return .init(playing: true, app: app.isEmpty ? nil : app, isLoud: loud)
+            return .init(playing: true, app: app.isEmpty ? nil : app, isLoud: loud ?? false)
         }
         return .init(playing: true, app: app.isEmpty ? nil : app)
     }
+
+    /// How long ago something was last loud. While nobody can say, that does not change.
+    struct Loudness: Equatable, Sendable {
+        private var lastLoudAt = -1.0
+        private var lastLook = -1.0
+
+        /// `loud`: nil when nobody can say. Whether it still counts as playing.
+        mutating func look(loud: Bool?, now: Double) -> Bool {
+            if loud == true { lastLoudAt = now } else if loud == nil, lastLook >= 0 { lastLoudAt += now - lastLook }
+            lastLook = now
+            return now - lastLoudAt <= AudioOutputProbe.quietSeconds
+        }
+    }
+
+    /// Whether something other than Benson makes a sound right now. Nil: Benson makes one it has no samples of.
+    private static func isLoudBesidesBenson(_ loopback: SystemAudioLoopback, now: Double) -> Bool? {
+        guard !OthersSound.isUnknown(at: now) else { return nil }
+        let count = Int(listenSeconds * 16_000), late = Int(ownSoundDelay * 16_000)
+        guard OthersSound.hasBensonSpoken(since: now - listenSeconds - ownSoundDelay) else { return loopback.readRecent(count: count).rms >= leastLevel }
+        // Benson speaks too. Its own samples come in blocks, after they were played: this looks as far back as they are known.
+        let mix = Array(loopback.readRecent(count: count + late).samples.dropLast(late))
+        guard mix.count == count else { return nil }
+        let own = TalkOverMonitor.shared.playedSamples(from: ReplyReference.position(now) - Int64(count + late + OthersSound.reach),
+                                                       count: count + 2 * OthersSound.reach)
+        return OthersSound.level(in: mix, own: own) >= leastLevel
+    }
+
+    private static let leastLevel: Float = 0.002
+    /// By then Benson's own samples are here: a block is a tenth of a second.
+    private static let ownSoundDelay = 0.2
 
     private func trusts(_ loopback: SystemAudioLoopback, now: Double) -> Bool {
         let carriedSound = loopback.hasCarriedSound
@@ -461,10 +508,16 @@ final class AudioOutputProbe: @unchecked Sendable {
         outputs.contains { !$0.isListening && !isIgnored(bundleID: $0.bundleID, pid: $0.pid, ownPID: ownPID) }
     }
 
-    /// The app playing sound into the room (an empty name when unknown), or nil.
-    private static func audibleApp() -> String? {
+    /// The app with a call: it plays sound and has the microphone open. An app that only listens is no call, such as
+    /// one that records the screen while the user shows what Benson does.
+    static func call(in outputs: [RunningOutput], ownPID: Int32) -> String? {
+        outputs.first { $0.isListening && !isIgnored(bundleID: $0.bundleID, pid: $0.pid, ownPID: ownPID) }?.bundleID
+    }
+
+    /// The app playing sound into the room (an empty name when unknown), or nil. `outputs`: nil where macOS does not say.
+    private static func audibleApp(_ outputs: [RunningOutput]?) -> String? {
         let fallbackDevice = objectProperty(systemObject, kAudioHardwarePropertyDefaultOutputDevice)
-        guard #available(macOS 14.2, *) else {
+        guard let outputs else {
             // Only the device can be asked here. It cannot tell Benson's own sound from others', so while Benson
             // itself runs the device nothing is assumed.
             guard let device = fallbackDevice,
@@ -474,7 +527,7 @@ final class AudioOutputProbe: @unchecked Sendable {
             return ""
         }
         let own = ProcessInfo.processInfo.processIdentifier
-        for process in runningOutputs() where !isIgnored(bundleID: process.bundleID, pid: process.pid, ownPID: own) {
+        for process in outputs where !isIgnored(bundleID: process.bundleID, pid: process.pid, ownPID: own) {
             let devices = process.devices.isEmpty ? [fallbackDevice].compactMap { $0 } : process.devices
             if devices.contains(where: { isHeardInTheRoom(describe($0)) }) { return process.bundleID }
         }
